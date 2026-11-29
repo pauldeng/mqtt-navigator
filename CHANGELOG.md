@@ -4,6 +4,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-11-29
+
 ### Added
 
 - **Clear messages**: a trash button after **Pause** and the command palette entry **Messages: Clear…**. After a confirmation, it removes all messages, the topic tree, the topic History and the dropped count on screen. The connection, the subscriptions, the filters, **Pause** and the composer stay. A message that the app received before you chose **Clear** does not show. **Clear retained…** for a topic that the broker told the app about shows again when the broker sends its retained message again.
@@ -289,7 +291,8 @@ First version.
 - The `ms-mqtt-client` library has no limit for the packet size. The app uses a local patch.
 - Software rendering is only partly tested. On Linux the app starts with the Mesa lavapipe driver. Windows WARP, virtual machines and remote desktops are not tested.
 
-[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.8...HEAD
+[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.9...HEAD
+[0.2.9]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.5...v0.2.6
