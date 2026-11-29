@@ -888,7 +888,7 @@ impl TopicStore {
     }
 
     /// The "Clear" of the UI: like [`take`](Self::take), and the new store also keeps the
-    /// records of our own retained publishes (the broker still holds them) and the pause. A
+    /// records of our own retained publishes (their results can still come) and the pause. A
     /// paused new store has a finished empty snapshot, so its tree and list are empty at once.
     pub fn take_messages(&mut self) -> TopicStore {
         let pending = std::mem::take(&mut self.pending_retained);

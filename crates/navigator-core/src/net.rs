@@ -727,11 +727,14 @@ impl Shared {
     }
 
     /// Connecting or Reconnecting to Connected. Does nothing if `token` is not the active
-    /// attempt, or if a stop request already moved the state on.
-    fn set_connected(&self, generation: u64, token: u64) -> bool {
+    /// attempt, or if a stop request already moved the state on. Returns the sequence number of
+    /// the transition. The number comes before the new status shows, so a Clear that sees
+    /// Connected has a boundary at or above it.
+    fn set_connected(&self, generation: u64, token: u64) -> Option<u64> {
         if self.active.get() != token {
-            return false;
+            return None;
         }
+        let mut seq = None;
         self.status.send_if_modified(|s| {
             let ok = s.generation == generation
                 && matches!(
@@ -739,11 +742,13 @@ impl Shared {
                     ConnState::Connecting | ConnState::Reconnecting { .. }
                 );
             if ok {
+                seq = Some(self.stats.next_seq());
                 s.state = ConnState::Connected;
                 s.attempt = token;
             }
             ok
-        })
+        });
+        seq
     }
 
     /// True if the log has room for the results of all work that can be in flight.
@@ -1422,9 +1427,9 @@ async fn session(
         unsubs: removed,
         blocked: false,
     };
-    if shared.set_connected(generation, ctx.token) {
+    if let Some(seq) = shared.set_connected(generation, ctx.token) {
         tracing::info!(generation, reconnect = ctx.reconnect, "connected");
-        resub.announce = ctx.reconnect.then(|| shared.stats.next_seq());
+        resub.announce = ctx.reconnect.then_some(seq);
         // The app keeps only the details of the latest connection. They wait here, outside
         // the attempt, for room in the event log. A newer connection replaces them.
         shared
@@ -1643,8 +1648,11 @@ impl Ingest {
         if s.active.get() != self.token {
             return;
         }
+        // The number comes first: a message that the net thread has read before a Clear must not
+        // get a number above its boundary while it is built.
+        let seq = s.stats.next_seq();
         let mut message = make(self.generation);
-        message.seq = s.stats.next_seq();
+        message.seq = seq;
         let cost = queue_cost(&message);
         // Only this thread adds to the counter, so check-then-add is safe.
         let fits =
@@ -2472,7 +2480,7 @@ mod tests {
         });
         shared.set_status(1, ConnState::Connecting);
         shared.active.set(2); // attempt 2 is the active one
-        assert!(!shared.set_connected(1, 1), "attempt 1 is stale");
+        assert!(shared.set_connected(1, 1).is_none(), "attempt 1 is stale");
         assert_eq!(status_rx.borrow().state, ConnState::Connecting);
 
         let publish = |g: u64| Incoming {
@@ -2499,12 +2507,12 @@ mod tests {
         live.queue(publish);
         assert!(incoming_rx.try_recv().is_ok());
 
-        assert!(shared.set_connected(1, 2));
+        assert!(shared.set_connected(1, 2).is_some());
         assert_eq!(status_rx.borrow().state, ConnState::Connected);
         // A cancel (active = 0) also blocks the attempt.
         shared.set_status(1, ConnState::Connecting);
         shared.active.set(0);
-        assert!(!shared.set_connected(1, 2));
+        assert!(shared.set_connected(1, 2).is_none());
     }
 
     /// The queue length counter goes up on a queued message and never counts a dropped one.

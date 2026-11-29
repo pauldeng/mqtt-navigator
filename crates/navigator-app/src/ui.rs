@@ -1856,10 +1856,8 @@ impl Navigator {
             }
             self.net.release(&msg);
             self.counts.dequeued += 1;
-            if msg.seq <= self.clear_seq {
-                // Received before "Clear": released above, not stored.
-                self.counts.stale += 1;
-            } else if self.gate.accept(msg.generation) {
+            // A message from before "Clear" or from an old connection is released and not stored.
+            if msg.seq > self.clear_seq && self.gate.accept(msg.generation) {
                 let pick = self.autoselect.as_deref() == Some(&*msg.topic);
                 if let Insert::Stored(id) = store.insert(msg) {
                     self.counts.admitted += 1;
@@ -3922,9 +3920,10 @@ impl Navigator {
                                     .child(n.subtree_msgs.to_string()),
                             )
                             .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
-                                v.list_focus.focus(window, cx);
-                                // As in `select`: a topic with subtopics opens no sheet.
+                                // A click on a row of an old store does nothing, not even the focus.
                                 if v.select(id, generation, epoch, ev.click_count() == 2, cx) {
+                                    v.list_focus.focus(window, cx);
+                                    // As in `select`: a topic with subtopics opens no sheet.
                                     v.want_sheet = v.narrow && !parent;
                                 }
                             }))

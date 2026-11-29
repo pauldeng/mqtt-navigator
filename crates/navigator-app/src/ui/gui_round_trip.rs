@@ -2228,6 +2228,7 @@ fn a_broker_message_for_the_shown_topic_updates_the_pane(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn clear_drops_what_came_before_it_and_keeps_the_rest(cx: &mut TestAppContext) {
     use navigator_core::net::{Command, Outgoing};
+    use navigator_core::store::DirectionFilter;
     use navigator_core::{MsgProps, Qos};
     let (mut cx, nav) = start(cx);
     let cx = &mut cx;
@@ -2256,8 +2257,12 @@ fn clear_drops_what_came_before_it_and_keeps_the_rest(cx: &mut TestAppContext) {
     let epoch = nav.update(cx, |v, cx| {
         v.toggle_pause(cx);
         let epoch = v.store.epoch();
+        v.set_direction(DirectionFilter::Received, cx);
         v.clear_messages(true, cx);
-        assert!(v.store.epoch() > epoch);
+        assert!(
+            v.direction == DirectionFilter::Received,
+            "Clear keeps the filters"
+        );
         assert!(v.store.is_paused(), "Clear keeps the pause");
         assert_eq!((v.store.list_len(), v.store.stats().topics), (0, 0));
         epoch
@@ -2286,6 +2291,8 @@ fn clear_drops_what_came_before_it_and_keeps_the_rest(cx: &mut TestAppContext) {
         received(cx, &nav).len() == 1
     });
     assert_eq!(received(cx, &nav), [(topic.clone(), "after".to_owned())]);
+    // The filter "Received" stays: the Sent row of the same publish is hidden.
+    assert_eq!(nav.read_with(cx, |v, _| rows(v)).len(), 1);
 
     // The button asks first. Cancel keeps the rows, and Enter chooses Clear.
     click(cx, "clear-messages");
@@ -2306,9 +2313,11 @@ fn clear_drops_what_came_before_it_and_keeps_the_rest(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn clear_keeps_the_broker_state_and_ignores_what_came_before_it(cx: &mut TestAppContext) {
     use navigator_core::net::{Event, Protocol, PublishResult};
-    use navigator_core::store::Insert;
+    use navigator_core::store::{Insert, SendStatus};
     use navigator_core::{Incoming, MsgProps, Qos};
     use std::sync::atomic::Ordering;
+
+    use crate::messages::status_text;
     let (mut cx, nav) = open(cx);
     let cx = &mut cx;
     nav.update(cx, |v, cx| {
@@ -2340,8 +2349,13 @@ fn clear_keeps_the_broker_state_and_ignores_what_came_before_it(cx: &mut TestApp
             panic!("not stored");
         };
         let epoch = v.store.epoch();
+        v.last_result = Some((1, status_text(&SendStatus::Sending)));
         v.clear_messages(true, cx);
         assert_eq!(v.store.stats().list_rows, 0);
+        assert!(
+            v.last_result.is_some(),
+            "the composer keeps its result line"
+        );
         let Insert::Stored(new) = v.store.insert(msg("a/b")) else {
             panic!("not stored");
         };
@@ -2364,6 +2378,10 @@ fn clear_keeps_the_broker_state_and_ignores_what_came_before_it(cx: &mut TestApp
         assert!(v.store.has_retained_topic("kept/topic"));
         assert!(!v.store.has_retained_topic("plain/topic"));
         assert_eq!(v.store.stats().list_rows, 1, "a late result adds no row");
+        assert_eq!(
+            v.last_result,
+            Some((1, status_text(&SendStatus::Acknowledged)))
+        );
 
         // Drops: the net counter is not reset, so the screen shows the difference.
         v.clear_messages(true, cx);
@@ -2376,8 +2394,8 @@ fn clear_keeps_the_broker_state_and_ignores_what_came_before_it(cx: &mut TestApp
         // A "Reconnected" event that the net thread made before Clear adds no marker. One after
         // it does.
         let boundary = v.clear_seq;
-        for seq in [boundary, boundary + 1] {
-            let at = std::time::SystemTime::now();
+        let (before, after) = (std::time::UNIX_EPOCH, std::time::SystemTime::now());
+        for (at, seq) in [(before, boundary), (after, boundary + 1)] {
             v.on_event(
                 Event::Reconnected {
                     generation: 0,
@@ -2388,5 +2406,8 @@ fn clear_keeps_the_broker_state_and_ignores_what_came_before_it(cx: &mut TestApp
             );
         }
         assert_eq!(v.store.stats().list_rows, 1);
+        assert!(
+            matches!(v.store.list_row(0), Some(RowView::Reconnected { at, .. }) if at == after)
+        );
     });
 }

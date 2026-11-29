@@ -239,18 +239,18 @@ Each active Show only or direction filter is a tag under the header. Its **×** 
 ### Pause and Follow
 
 - **Follow** has no switch. It is on when the list opens, and the newest row stays in view. If you scroll away from the top or select a row, Follow turns off. The reading position then stays still, and a **Jump to newest (N)** button shows over the list. N is the number of messages that arrived since Follow turned off. Select the button to go to the top and turn Follow on. The selection stays.
-- **Pause** freezes the view. The button then reads **Resume**. The app still receives messages inside the memory limit. The header shows how many are new, for example "Paused · 1 240 new". **Jump to newest** does not show while you pause. **Resume** returns to the Follow state from before the pause.
+- **Pause** freezes the view. The button then reads **Resume**. The app still receives messages inside the memory limit. The header shows how many are new, for example "Paused · 1 240 new". **Jump to newest** does not show while you pause. **Resume** returns to the Follow state from before the pause, unless you cleared the messages meanwhile.
 - If the memory limit removed messages while you paused, a marker row says "Older messages were removed (memory limit)".
 
 ### Clear messages
 
 **Clear messages** (the trash button after **Pause**, or **Messages: Clear…** in the command palette) removes all received and sent messages of the connection. It asks first. It removes the message list, the topic tree, the topic History, the selection and the details, the "Reconnected" markers and the dropped count on screen. A message that the app received before you chose **Clear** does not show, also when it was still in the receive queue.
 
-These stay: the connection, the subscriptions, the filters, **Pause** (a paused view is empty at once), the composer with its Drafts and Sent, and the message rate.
+These stay: the connection, the subscriptions, the filters, **Pause** (a paused view is empty at once), the composer with its Drafts and Sent, and the message rate. **Follow** turns on again.
 
 The button is off when there is nothing to clear.
 
-Limit: the app learns which topics have a retained message from the broker. **Clear** removes this knowledge with the topics. **Clear retained…** shows for a topic again when the broker sends its retained message again, at the next subscribe or reconnect. The broker keeps its retained messages. **Clear** does not change them.
+Limit: the app learns which topics have a retained message from the messages that the broker sends. **Clear** removes this knowledge with the topics. It keeps the records of your own retained publishes. **Clear retained…** shows for a topic again when the broker sends its retained message again. The broker keeps its retained messages. **Clear** does not change them.
 
 ### Details pane
 

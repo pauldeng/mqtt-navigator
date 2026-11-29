@@ -6,7 +6,7 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Added
 
-- **Clear messages**: a trash button after **Pause** and the command palette entry **Messages: Clear…**. After a confirmation, it removes all messages, the topic tree, the topic History and the dropped count on screen. The connection, the subscriptions, the filters, **Pause** and the composer stay. A message that the app received before you chose **Clear** does not show. After a Clear, **Clear retained…** shows for a topic again when the broker sends its retained message again.
+- **Clear messages**: a trash button after **Pause** and the command palette entry **Messages: Clear…**. After a confirmation, it removes all messages, the topic tree, the topic History and the dropped count on screen. The connection, the subscriptions, the filters, **Pause** and the composer stay. A message that the app received before you chose **Clear** does not show. **Clear retained…** for a topic that the broker told the app about shows again when the broker sends its retained message again.
 
 ## [0.2.8] - 2026-11-26
 
