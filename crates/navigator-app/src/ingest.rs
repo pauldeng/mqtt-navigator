@@ -166,6 +166,7 @@ mod tests {
             props: MsgProps::default(),
             received_at: SystemTime::now(),
             protocol: Protocol::V5,
+            seq: 0,
         }
     }
 

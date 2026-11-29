@@ -57,6 +57,7 @@ fn main() {
             props,
             received_at: SystemTime::now(),
             protocol: Protocol::V5,
+            seq: 0,
         });
     }
     let st = store.stats();

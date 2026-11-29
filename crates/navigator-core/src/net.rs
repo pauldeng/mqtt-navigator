@@ -180,6 +180,8 @@ pub enum Event {
     Reconnected {
         generation: u64,
         at: std::time::SystemTime,
+        /// Taken at the Connected transition, from the counter of [`Incoming::seq`].
+        seq: u64,
     },
     /// SUBACK result: granted QoS, or the reason as text.
     Subscribed {
@@ -268,6 +270,15 @@ pub struct NetStats {
     /// Events dropped because the event log was full. This stays 0 while the UI drains the log
     /// (see [`EVENTS_CAP`]). It can grow only if the UI stops draining during many reconnects.
     pub event_drops: AtomicU64,
+    /// The last sequence number. The net thread gives the next number to each queued message and
+    /// to each `Reconnected` event. "Clear" in the UI reads it as its boundary (see [`Net::seq`]).
+    pub seq: AtomicU64,
+}
+
+impl NetStats {
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
 }
 
 /// Queue limits of the net thread.
@@ -653,6 +664,12 @@ impl Net {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 Some(v.saturating_sub(1))
             });
+    }
+
+    /// The last sequence number that the net thread gave out. A message or a `Reconnected` event
+    /// with a number at or below it came before this call.
+    pub fn seq(&self) -> u64 {
+        self.stats.seq.load(Ordering::Acquire)
     }
 
     /// Messages in `incoming` that the UI has not released yet.
@@ -1400,14 +1417,14 @@ async fn session(
         removed
     };
     let mut resub = Resub {
-        announce: false,
+        announce: None,
         pending: filters.into(),
         unsubs: removed,
         blocked: false,
     };
     if shared.set_connected(generation, ctx.token) {
         tracing::info!(generation, reconnect = ctx.reconnect, "connected");
-        resub.announce = ctx.reconnect;
+        resub.announce = ctx.reconnect.then(|| shared.stats.next_seq());
         // The app keeps only the details of the latest connection. They wait here, outside
         // the attempt, for room in the event log. A newer connection replaces them.
         shared
@@ -1519,7 +1536,8 @@ async fn session(
 /// What the session still has to send after the CONNACK: the `Reconnected` event and the
 /// subscribe of every desired filter.
 struct Resub {
-    announce: bool,
+    /// The `Reconnected` event to send, with its sequence number.
+    announce: Option<u64>,
     pending: VecDeque<Want>,
     /// Filters to remove from a resumed session (see [`SessionSubs`]).
     unsubs: VecDeque<String>,
@@ -1555,7 +1573,7 @@ impl Resub {
                 });
             }
         }
-        if self.announce {
+        if let Some(seq) = self.announce {
             if !shared.has_room() {
                 self.blocked = true;
                 return;
@@ -1563,8 +1581,9 @@ impl Resub {
             shared.event(Event::Reconnected {
                 generation,
                 at: SystemTime::now(),
+                seq,
             });
-            self.announce = false;
+            self.announce = None;
         }
         // These removals make no event, so they need no room in the log.
         while ops.len() < MAX_PENDING_OPS / 2
@@ -1624,7 +1643,8 @@ impl Ingest {
         if s.active.get() != self.token {
             return;
         }
-        let message = make(self.generation);
+        let mut message = make(self.generation);
+        message.seq = s.stats.next_seq();
         let cost = queue_cost(&message);
         // Only this thread adds to the counter, so check-then-add is safe.
         let fits =
@@ -2162,6 +2182,7 @@ mod tests {
             props: MsgProps::default(),
             received_at: SystemTime::now(),
             protocol: Protocol::V5,
+            seq: 0,
         };
         let mut heavy = empty.clone();
         heavy.topic = Arc::from("a/long/topic");
@@ -2463,6 +2484,7 @@ mod tests {
             props: MsgProps::default(),
             received_at: SystemTime::now(),
             protocol: Protocol::V5,
+            seq: 0,
         };
         let stale = Ingest {
             shared: shared.clone(),
@@ -2517,6 +2539,7 @@ mod tests {
             props: MsgProps::default(),
             received_at: SystemTime::now(),
             protocol: Protocol::V5,
+            seq: 0,
         };
         ingest.queue(publish);
         ingest.queue(publish); // the channel holds one message: this is a drop
