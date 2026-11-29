@@ -519,11 +519,12 @@ fn a_busy_topic_keeps_its_finished_text_while_the_next_one_formats(cx: &mut Test
                 props: MsgProps::default(),
                 received_at: std::time::SystemTime::UNIX_EPOCH,
                 protocol: Protocol::V5,
+                seq: 0,
             });
             let Insert::Stored(id) = r else {
                 panic!("not stored");
             };
-            v.select(id, v.gate.generation(), false, cx);
+            v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
         });
     };
     // The first render too: a message that comes while the first job runs must not cancel it.
@@ -598,11 +599,12 @@ fn send_payload(cx: &mut VisualTestContext, nav: &Entity<Navigator>, payload: Ve
             props: MsgProps::default(),
             received_at: std::time::SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
+            seq: 0,
         });
         let Insert::Stored(id) = r else {
             panic!("not stored");
         };
-        v.select(id, v.gate.generation(), false, cx);
+        v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
     });
     cx.update(|w, cx| {
         w.draw(cx).clear(cx);
@@ -762,11 +764,12 @@ fn the_show_more_button_stays_inside_the_details_pane(cx: &mut TestAppContext) {
             props: MsgProps::default(),
             received_at: std::time::SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
+            seq: 0,
         });
         let Insert::Stored(id) = r else {
             panic!("not stored");
         };
-        v.select(id, v.gate.generation(), false, cx);
+        v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
     });
     cx.update(|w, cx| {
         w.draw(cx).clear(cx);
@@ -808,6 +811,7 @@ fn a_history_row_shows_its_own_message_when_time_and_size_are_equal(cx: &mut Tes
                 props: MsgProps::default(),
                 received_at: at,
                 protocol: Protocol::V5,
+                seq: 0,
             });
             let Insert::Stored(n) = r else {
                 panic!("not stored");
@@ -815,7 +819,7 @@ fn a_history_row_shows_its_own_message_when_time_and_size_are_equal(cx: &mut Tes
             id = Some(n);
         }
         let id = id.expect("node");
-        v.select(id, v.gate.generation(), false, cx);
+        v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
         v.pane.update(cx, |p, cx| {
             p.insp.tab = DetailTab::History;
             cx.notify();
@@ -871,11 +875,12 @@ fn a_history_row_shows_its_own_message_when_time_and_size_are_equal(cx: &mut Tes
             props: MsgProps::default(),
             received_at: std::time::SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
+            seq: 0,
         });
         let Insert::Stored(id) = r else {
             panic!("not stored");
         };
-        v.select(id, v.gate.generation(), false, cx);
+        v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
         v.pane.update(cx, |p, cx| {
             p.insp.tab = DetailTab::History;
             cx.notify();
@@ -1937,12 +1942,13 @@ fn insert_msg(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topic: &str, 
             props: MsgProps::default(),
             received_at: std::time::SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
+            seq: 0,
         });
         let Insert::Stored(id) = r else {
             panic!("not stored");
         };
         if v.sel_topic.is_none() {
-            v.select(id, v.gate.generation(), false, cx);
+            v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
         }
         cx.notify();
     });
@@ -2014,7 +2020,7 @@ fn the_pane_has_the_new_selection_when_the_window_grows(cx: &mut TestAppContext)
     draw_twice(cx);
     nav.update(cx, |v, cx| {
         let id = v.store.find("t/b").expect("t/b");
-        v.select(id, v.gate.generation(), false, cx);
+        v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
     });
     draw_twice(cx);
     let before = nav.read_with(cx, |v, cx| v.pane.read(cx).drawn_topics.len());
@@ -2204,7 +2210,7 @@ fn a_broker_message_for_the_shown_topic_updates_the_pane(cx: &mut TestAppContext
     });
     nav.update(cx, |v, cx| {
         let id = v.store.find(&topic).expect("node");
-        v.select(id, v.gate.generation(), false, cx);
+        v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
     });
     wait(cx, "the first text in the pane", |cx| {
         nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full == "one")
@@ -2212,5 +2218,175 @@ fn a_broker_message_for_the_shown_topic_updates_the_pane(cx: &mut TestAppContext
     publish(cx, &topic, "two", false);
     wait(cx, "the second text in the pane", |cx| {
         nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full == "two")
+    });
+}
+
+/// Clear on a live connection, with a real broker. A message that waits in the net queue when
+/// the user clears is dropped, and its queue credit comes back. The subscription, the pause and
+/// the next messages stay. The button asks first, and Enter chooses Clear.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn clear_drops_what_came_before_it_and_keeps_the_rest(cx: &mut TestAppContext) {
+    use navigator_core::net::{Command, Outgoing};
+    use navigator_core::{MsgProps, Qos};
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let topic = format!("clear/{}", rid());
+    subscribe(cx, &nav, &topic);
+    publish(cx, &topic, "before", true);
+    wait(cx, "the first message", |cx| received(cx, &nav).len() == 1);
+
+    // A message that waits in the net queue: the test runs no task, so the merge cannot take it.
+    nav.update(cx, |v, _| {
+        let old = Outgoing {
+            op_id: u64::MAX,
+            topic: topic.clone(),
+            payload: "old".into(),
+            qos: Qos::AtMostOnce,
+            retain: false,
+            props: MsgProps::default(),
+        };
+        v.net.send(Command::Publish(Box::new(old))).expect("send");
+    });
+    let end = Instant::now() + Duration::from_secs(10);
+    while nav.read_with(cx, |v, _| v.net.queued_msgs()) == 0 {
+        assert!(Instant::now() < end, "the message did not reach the queue");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let epoch = nav.update(cx, |v, cx| {
+        v.toggle_pause(cx);
+        let epoch = v.store.epoch();
+        v.clear_messages(true, cx);
+        assert!(v.store.epoch() > epoch);
+        assert!(v.store.is_paused(), "Clear keeps the pause");
+        assert_eq!((v.store.list_len(), v.store.stats().topics), (0, 0));
+        epoch
+    });
+    wait(cx, "the queue to drain", |cx| {
+        nav.read_with(cx, |v, _| {
+            v.net.queued_msgs() == 0 && v.net.queued_bytes() == 0
+        })
+    });
+    nav.update(cx, |v, _| {
+        assert!(v.store.epoch() > epoch);
+        assert_eq!(v.store.stats().messages, 0, "the old message was stored");
+        assert!(v.store.is_paused() && v.store.rows().is_empty() && !v.can_clear());
+        assert!(
+            v.subs
+                .rows
+                .iter()
+                .any(|s| matches!(s.state, SubState::Active(_)))
+        );
+    });
+
+    // The pause ends: only the messages after Clear show.
+    nav.update(cx, |v, cx| v.toggle_pause(cx));
+    publish(cx, &topic, "after", false);
+    wait(cx, "the message after Clear", |cx| {
+        received(cx, &nav).len() == 1
+    });
+    assert_eq!(received(cx, &nav), [(topic.clone(), "after".to_owned())]);
+
+    // The button asks first. Cancel keeps the rows, and Enter chooses Clear.
+    click(cx, "clear-messages");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(nav.read_with(cx, |v, _| v.can_clear()));
+    click(cx, "clear-messages");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    wait(cx, "Clear", |cx| nav.read_with(cx, |v, _| !v.can_clear()));
+}
+
+/// Clear needs no connection for these. A late result of a cleared row is ignored, and the
+/// acknowledgement of our own retained publish still sets the retained state of the topic. A
+/// tree click that was drawn before Clear does nothing. The drops on screen start again at 0,
+/// and a drop alone enables Clear. A "Reconnected" event from before Clear adds no marker.
+#[gpui_kit::test]
+fn clear_keeps_the_broker_state_and_ignores_what_came_before_it(cx: &mut TestAppContext) {
+    use navigator_core::net::{Event, Protocol, PublishResult};
+    use navigator_core::store::Insert;
+    use navigator_core::{Incoming, MsgProps, Qos};
+    use std::sync::atomic::Ordering;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    nav.update(cx, |v, cx| {
+        // Two sent rows: a retained QoS 1 publish and a plain one.
+        for (op, topic, retain) in [(1, "kept/topic", true), (2, "plain/topic", false)] {
+            v.store.record_sent(
+                op,
+                topic,
+                "x".into(),
+                Qos::AtLeastOnce,
+                retain,
+                MsgProps::default(),
+                std::time::SystemTime::now(),
+                Protocol::V5,
+            );
+        }
+        let msg = |topic: &str| Incoming {
+            generation: 0,
+            topic: topic.into(),
+            payload: "v".into(),
+            qos: Qos::AtMostOnce,
+            retain: false,
+            props: MsgProps::default(),
+            received_at: std::time::SystemTime::UNIX_EPOCH,
+            protocol: Protocol::V5,
+            seq: 0,
+        };
+        let Insert::Stored(old) = v.store.insert(msg("a/b")) else {
+            panic!("not stored");
+        };
+        let epoch = v.store.epoch();
+        v.clear_messages(true, cx);
+        assert_eq!(v.store.stats().list_rows, 0);
+        let Insert::Stored(new) = v.store.insert(msg("a/b")) else {
+            panic!("not stored");
+        };
+        // The old tree row names the same slot, but its click is from the old store.
+        assert_eq!(old, new);
+        assert!(!v.select(old, v.gate.generation(), epoch, false, cx));
+        assert!(v.sel_topic.is_none());
+        assert!(v.select(new, v.gate.generation(), v.store.epoch(), false, cx));
+
+        for op_id in [1, 2] {
+            v.on_event(
+                Event::Published {
+                    generation: 0,
+                    op_id,
+                    result: PublishResult::Acknowledged,
+                },
+                cx,
+            );
+        }
+        assert!(v.store.has_retained_topic("kept/topic"));
+        assert!(!v.store.has_retained_topic("plain/topic"));
+        assert_eq!(v.store.stats().list_rows, 1, "a late result adds no row");
+
+        // Drops: the net counter is not reset, so the screen shows the difference.
+        v.clear_messages(true, cx);
+        assert_eq!((v.shown_drops(), v.can_clear()), (0, false));
+        v.net.stats.drops.fetch_add(2, Ordering::Relaxed);
+        assert_eq!((v.shown_drops(), v.can_clear()), (2, true));
+        v.clear_messages(true, cx);
+        assert_eq!((v.shown_drops(), v.can_clear()), (0, false));
+
+        // A "Reconnected" event that the net thread made before Clear adds no marker. One after
+        // it does.
+        let boundary = v.clear_seq;
+        for seq in [boundary, boundary + 1] {
+            let at = std::time::SystemTime::now();
+            v.on_event(
+                Event::Reconnected {
+                    generation: 0,
+                    at,
+                    seq,
+                },
+                cx,
+            );
+        }
+        assert_eq!(v.store.stats().list_rows, 1);
     });
 }

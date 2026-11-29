@@ -2,6 +2,7 @@
 //! background. Its result comes back as an event that calls one of these methods.
 
 use gpui_kit::component::WindowExt;
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::notification::Notification;
 use navigator_core::net::Transport;
 use navigator_core::profile::{dedupe_names, export_profiles, import_profiles};
@@ -395,8 +396,67 @@ impl Navigator {
     fn clear_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.banner_closed = false;
         self.cancel_connection();
+        self.clear_messages(false, cx);
+        self.reconnected_at = None;
+        self.last_result = None;
+        self.sub_error = None;
+        self.rate = Rate::default();
+        self.status = Status::default();
+        // The composer and History belong to the profile too.
+        self.comp.update(cx, |c, cx| c.reset(window, cx));
+        self.sub_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+    }
+
+    /// There is something to clear: a list row, a topic or a dropped count on screen. A filter or
+    /// a pause can hide all rows, so `list_len` does not tell.
+    pub(super) fn can_clear(&self) -> bool {
+        let s = self.store.stats();
+        s.list_rows > 0 || s.topics > 0 || self.shown_drops() > 0
+    }
+
+    /// Asks before "Clear" removes the messages.
+    pub(super) fn confirm_clear_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_clear() {
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let weak = weak.clone();
+            alert
+                .title("Clear all messages of this connection?")
+                .description(
+                    "This removes the message list, the topic tree and the topic History. \
+                     Subscriptions and the composer stay.",
+                )
+                .confirm()
+                .ok_text("Clear")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .on_ok(move |_, _, cx| {
+                    weak.update(cx, |v, cx| v.clear_messages(true, cx)).ok();
+                    true
+                })
+        });
+    }
+
+    /// Removes the messages: the store, the selection, the details and the scroll position. A
+    /// message or marker that came in before this call is dropped when the merge reaches it.
+    /// `keep_broker_state`: the connection stays (Clear), so the store keeps the records of our
+    /// own retained publishes. A profile switch drops them.
+    pub(super) fn clear_messages(&mut self, keep_broker_state: bool, cx: &mut Context<Self>) {
+        self.clear_seq = self.net.seq();
+        self.drops_base = self
+            .net
+            .stats
+            .drops
+            .load(std::sync::atomic::Ordering::Relaxed);
         // Dropping a full store (up to 128 MiB) takes long. A background thread does it.
-        let old = self.store.take();
+        let old = if keep_broker_state {
+            self.store.take_messages()
+        } else {
+            self.store.take()
+        };
         cx.background_executor()
             .spawn(async move { drop(old) })
             .detach();
@@ -408,17 +468,11 @@ impl Navigator {
         self.follow = Follow::default();
         self.list_scroll
             .scroll_to_item_strict(0, ScrollStrategy::Top);
-        self.reconnected_at = None;
-        self.last_result = None;
-        self.sub_error = None;
-        self.rate = Rate::default();
-        self.status = Status::default();
-        // The composer and History belong to the profile too.
         self.pane.update(cx, |p, cx| p.reset(cx));
         self.sync_details(cx);
-        self.comp.update(cx, |c, cx| c.reset(window, cx));
-        self.sub_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
+        // The net queue can hold messages from before the call: the merge drops them.
+        self.kick_work();
+        cx.notify();
     }
 
     /// The user chose another profile. While a connection is live, the app asks first.

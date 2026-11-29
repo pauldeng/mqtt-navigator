@@ -25,6 +25,27 @@ use navigator_core::Qos;
 use navigator_core::net::{ConnectConfig, Protocol, Transport};
 use navigator_core::settings::{self, Load};
 
+gpui_kit::assets::icon_assets!(ExtraIcons, [Trash]);
+
+/// The default icons of gpui-kit and the icons that only this app uses. `Assets::load` fails for
+/// a path that it does not have, so the extra icons come first (they return `None` for others).
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match ExtraIcons.load(path)? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        Ok(paths)
+    }
+}
+
 actions!(navigator, [Quit]);
 
 /// The Linux app id (Wayland `app_id`, X11 class). The desktop entry and the icons have this name.
@@ -74,7 +95,7 @@ fn main() {
     };
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             ui::init(cx);

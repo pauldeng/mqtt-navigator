@@ -26,6 +26,8 @@ pub enum Cmd {
     FocusFilter,
     Pause,
     Resume,
+    /// Asks, and then removes all messages of the connection.
+    ClearMessages,
     /// Scrolls to the newest message and turns Follow on.
     JumpToNewest,
     RowHeight1,
@@ -92,6 +94,8 @@ pub struct Facts {
     pub messages_view: bool,
     pub filters_active: bool,
     pub paused: bool,
+    /// There is a list row, a topic or a dropped count to clear.
+    pub can_clear: bool,
     pub follow: bool,
     pub two_lines: bool,
     pub details_open: bool,
@@ -260,6 +264,12 @@ pub static COMMANDS: &[Entry] = &[
     e("focus-filter", "Focus the filter", Cmd::FocusFilter, always),
     e("pause", "Pause", Cmd::Pause, |f| !f.paused),
     e("resume", "Resume", Cmd::Resume, |f| f.paused),
+    e(
+        "clear-messages",
+        "Messages: Clear…",
+        Cmd::ClearMessages,
+        |f| f.can_clear,
+    ),
     e("jump-to-newest", "Jump to newest", Cmd::JumpToNewest, |f| {
         f.messages_view && !f.follow && !f.paused
     }),
@@ -828,6 +838,16 @@ mod tests {
             .contains(&"jump-to-newest")
         );
         assert!(!ids(&Facts::default()).contains(&"jump-to-newest"));
+    }
+
+    #[test]
+    fn clear_messages_is_listed_only_when_there_is_something_to_clear() {
+        assert!(!ids(&Facts::default()).contains(&"clear-messages"));
+        let f = Facts {
+            can_clear: true,
+            ..Facts::default()
+        };
+        assert!(ids(&f).contains(&"clear-messages"));
     }
 
     #[test]

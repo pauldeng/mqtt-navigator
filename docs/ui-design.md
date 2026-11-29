@@ -75,7 +75,7 @@ The window has one place for each job. A control shows when it can act. Rare act
     - When you add a narrower filter while `#` exists, a hint asks "Remove # to receive only your filters?" with a **Remove #** button.
     - If the broker rejects `#`, the empty state says "The broker does not allow #. Subscribe to a narrower filter."
 - **Centre pane, received and sent messages:**
-  - One header row: the switch "Messages | Tree", the filter input, the direction menu (Messages only) and **Pause**.
+  - One header row: the switch "Messages | Tree", the filter input, the direction menu (Messages only), **Pause** and **Clear messages** (a ghost `Button` with a trash icon and the tooltip "Clear messages").
   - **Messages is the default**, because a newest-first stream answers "what is happening now". The app remembers the last choice.
   - **Messages**:
     - Each message has two lines. Line 1: the topic, `R` only if retained, and the time (right-aligned, muted). Line 2: the payload preview in the monospace font (muted).
@@ -92,6 +92,7 @@ The window has one place for each job. A control shows when it can act. Rare act
     - "Jump to newest" scrolls to the top, keeps the selection and turns Follow on again.
     - Pause freezes the view. Ingest continues inside the memory budget. The header shows "Paused · 1 240 new". "Jump to newest" does not show while paused. Resume returns to the Follow state from before the pause.
     - If the budget removed messages while paused, a marker row says "Older messages were removed (memory limit)".
+  - **Clear messages** asks first (a danger dialog): "Clear all messages of this connection? This removes the message list, the topic tree and the topic History. Subscriptions and the composer stay." The buttons are **Clear** (Enter) and **Cancel**. It removes the rows, the topics, the selection and the details, the markers and the dropped count on screen. It keeps the connection, the subscriptions, the filters, Pause (the paused view is empty at once), the composer, Drafts and Sent, and the message rate. The button and the palette entry **Messages: Clear…** are off when there is nothing to clear: no row, no topic and no dropped count.
   - **Filters** (section 3.2) show as `Tag`s only when active (Show only, direction), each with a clear button. The command palette and the empty state have **Clear filters**. The text filter shows in its own input.
 - **Bottom of the centre pane, Publish (major feature 2):**
   - The composer is **closed** by default. Then the bottom of the centre pane shows one text button, **New message** (`Ctrl/Cmd+Shift+N`). This is the only New message button.
@@ -206,12 +207,12 @@ This table lists what the app uses now.
 | Retain, verify TLS | `Switch` |
 | Connection editor | `open_sheet_at(Placement::Right, ..)` with `v_form` and `field`; `ListItem` rows for the saved connections |
 | Certificate files | GPUI `cx.prompt_for_paths(..)` (native file dialog). The path is read off the UI thread. |
-| Confirm (clear retained, delete profile, switch, discard) | `open_alert_dialog` and `open_dialog` |
+| Confirm (clear messages, clear retained, delete profile, switch, discard) | `open_alert_dialog` and `open_dialog` |
 | Messages to the user | `push_notification`. Errors stay until the user closes them. |
 | Command palette | `Command` in `open_dialog` |
 | Empty states | `Empty` with `EmptyHeader`, `EmptyTitle`, `EmptyDescription` and `EmptyContent` |
 | Status bar | `StatusBar` with `.left()` and `.right()`; `Popover` with a ghost `Button` trigger (Details) |
-| Icons | Lucide icons from `gpui_kit::assets::Assets`. Use one icon set only. Use icons, not text glyphs (chevrons, arrows, check marks). |
+| Icons | Lucide icons from `gpui_kit::assets::Assets`, and the few extra icons that the app embeds with `icon_assets!` (`main.rs`). Use one icon set only. Use icons, not text glyphs (chevrons, arrows, check marks). |
 
 Not used yet: `Spinner`, `Button::loading`, `Popover` with `TextView` (update notes), `Kbd`.
 
