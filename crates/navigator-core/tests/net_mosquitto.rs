@@ -1650,6 +1650,9 @@ async fn sequence_numbers_order_messages_and_reconnects() {
     proxy.cut();
     wait_state(&mut net, |s| matches!(s, ConnState::Reconnecting { .. })).await;
     let _proxy2 = CuttableProxy::start_on(port);
+    wait_state(&mut net, |s| s == &ConnState::Connected).await;
+    // The marker has its number when the status is Connected, before the UI reads the event.
+    let at_connected = net.seq();
     let (mut reconnected, mut subscribed) = (None, false);
     while reconnected.is_none() || !subscribed {
         match next_event(&mut net).await {
@@ -1659,7 +1662,7 @@ async fn sequence_numbers_order_messages_and_reconnects() {
         }
     }
     let marker = reconnected.expect("Reconnected");
-    assert!(marker > first.seq && marker <= net.seq());
+    assert!(marker > first.seq && marker <= at_connected);
     publish_plain(&topic, b"2".to_vec()).await;
     let second = next_incoming(&mut net).await;
     assert!(second.seq > marker);

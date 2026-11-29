@@ -440,8 +440,9 @@ impl Navigator {
         });
     }
 
-    /// Removes the messages: the store, the selection, the details and the scroll position. A
-    /// message or marker that came in before this call is dropped when the merge reaches it.
+    /// Removes the messages: the store, the selection, the details and the scroll positions. The
+    /// merge drops a message that came in before this call. The event handler adds no marker for
+    /// an older "Reconnected" event.
     /// `keep_broker_state`: the connection stays (Clear), so the store keeps the records of our
     /// own retained publishes. A profile switch drops them.
     pub(super) fn clear_messages(&mut self, keep_broker_state: bool, cx: &mut Context<Self>) {
@@ -451,7 +452,12 @@ impl Navigator {
             .stats
             .drops
             .load(std::sync::atomic::Ordering::Relaxed);
-        // Dropping a full store (up to 128 MiB) takes long. A background thread does it.
+        // A filter edit that waits for its timer goes to the old store now. A later change would
+        // restart the pause of the new store, and its new rows would show.
+        if self.debounce.take().is_some() {
+            self.apply_filters(cx);
+        }
+        // Dropping a full store takes long. A background thread does it.
         let old = if keep_broker_state {
             self.store.take_messages()
         } else {
@@ -468,10 +474,10 @@ impl Navigator {
         self.follow = Follow::default();
         self.list_scroll
             .scroll_to_item_strict(0, ScrollStrategy::Top);
+        self.tree_scroll
+            .scroll_to_item_strict(0, ScrollStrategy::Top);
         self.pane.update(cx, |p, cx| p.reset(cx));
         self.sync_details(cx);
-        // The net queue can hold messages from before the call: the merge drops them.
-        self.kick_work();
         cx.notify();
     }
 
