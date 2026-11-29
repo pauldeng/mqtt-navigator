@@ -325,8 +325,10 @@ async fn v5_write_timeout_alone_is_a_temporary_failure() {
         "{results:?}"
     );
     // Keep taking the results while we wait for the end: a late `Sent` can start the last write
-    // period, so the upper bound must count from the last `Sent` before the end.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(write + 4.0);
+    // period, so the upper bound must count from the last `Sent` before the end. Only a `Sent`
+    // moves the deadline, and the blocked write gives no more of them.
+    let period = Duration::from_secs_f64(write + 4.0);
+    let mut deadline = tokio::time::Instant::now() + period;
     let ended = loop {
         let now = net.status.borrow_and_update().clone();
         if now.state != ConnState::Connected {
@@ -335,7 +337,12 @@ async fn v5_write_timeout_alone_is_a_temporary_failure() {
         tokio::select! {
             changed = net.status.changed() => changed.expect("status"),
             event = net.events.recv() => match event {
-                Some(Event::Published { result, .. }) => results.push((started.elapsed(), result)),
+                Some(Event::Published { result, .. }) => {
+                    if result == PublishResult::Sent {
+                        deadline = deadline.max(tokio::time::Instant::now() + period);
+                    }
+                    results.push((started.elapsed(), result));
+                }
                 Some(_) => {}
                 None => panic!("events closed"),
             },
