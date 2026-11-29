@@ -4432,7 +4432,7 @@ mod tests {
             s.set_expanded(s.parent(id).expect("root"), true);
         }
         let t0 = Instant::now();
-        let mut worst = Duration::ZERO;
+        let mut samples = Vec::new();
         for i in 0..100_000u32 {
             // Shuffled order, so the inserts land all over the rows.
             let k = i.wrapping_mul(2_654_435_761) % 100_000;
@@ -4440,7 +4440,7 @@ mod tests {
             if i % 16 == 0 {
                 let a = Instant::now();
                 std::hint::black_box(s.rows().len());
-                worst = worst.max(a.elapsed());
+                samples.push(a.elapsed());
             }
         }
         let total = t0.elapsed();
@@ -4455,9 +4455,18 @@ mod tests {
         let toggle = a.elapsed();
         let full = s.rebuild_rows();
         assert_eq!(s.rows(), &full[..]);
-        eprintln!("rows splice: 100k inserts {total:?}, worst rows() {worst:?}, toggle {toggle:?}");
-        // The old code rebuilt all rows each time (about 10 ms per call at this size).
-        assert!(worst < Duration::from_millis(5), "worst rows() {worst:?}");
+        // One OS pause on a shared runner can make the worst sample slow, so the test checks the
+        // 99th percentile. The old code rebuilt all rows each time (about 10 ms per call at this
+        // size), so every sample was slow.
+        samples.sort_unstable();
+        let (worst, p99) = (
+            samples[samples.len() - 1],
+            samples[samples.len() * 99 / 100],
+        );
+        eprintln!(
+            "rows splice: 100k inserts {total:?}, worst rows() {worst:?}, p99 {p99:?}, toggle {toggle:?}"
+        );
+        assert!(p99 < Duration::from_millis(5), "p99 rows() {p99:?}");
     }
 
     #[test]
