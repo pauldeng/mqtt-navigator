@@ -1043,6 +1043,11 @@ pub struct Navigator {
     /// The message that woke the frame loop. Every allocation takes it before the queue, so the
     /// order of the messages does not change.
     held: Option<navigator_core::Incoming>,
+    /// The merge drops a message or a "Reconnected" event with a number at or below this one: it
+    /// came before the last "Clear" (see `Net::seq`).
+    clear_seq: u64,
+    /// The net drop counter at the last "Clear". The screen shows the drops since then.
+    drops_base: u64,
     /// Start of the last allocation. `allocate` uses it to keep one frame budget for the loop and
     /// the frame callbacks.
     last_alloc: Option<Instant>,
@@ -1071,7 +1076,7 @@ pub struct Navigator {
 struct IngestCounts {
     /// Messages that the merge took from the net queue.
     dequeued: u64,
-    /// Messages of an old connection generation. The merge rejects them.
+    /// Messages of an old connection generation, or from before "Clear". The merge rejects them.
     stale: u64,
     /// Messages that the store accepted (a row in the list and a node value).
     admitted: u64,
@@ -1274,6 +1279,8 @@ impl Navigator {
             backlog: ingest::Backlog::default(),
             incoming,
             held: None,
+            clear_seq: 0,
+            drops_base: 0,
             last_alloc: None,
             last_frame: None,
             armed: false,
@@ -1849,7 +1856,10 @@ impl Navigator {
             }
             self.net.release(&msg);
             self.counts.dequeued += 1;
-            if self.gate.accept(msg.generation) {
+            if msg.seq <= self.clear_seq {
+                // Received before "Clear": released above, not stored.
+                self.counts.stale += 1;
+            } else if self.gate.accept(msg.generation) {
                 let pick = self.autoselect.as_deref() == Some(&*msg.topic);
                 if let Insert::Stored(id) = store.insert(msg) {
                     self.counts.admitted += 1;
@@ -2118,13 +2128,16 @@ impl Navigator {
             return;
         }
         match ev {
-            Event::Reconnected { at, .. } => {
+            Event::Reconnected { at, seq, .. } => {
                 tracing::info!("Reconnected");
                 self.reconnected_at = Some(at);
-                // A new row at the top: keep the reading position (Follow off).
-                self.capture_anchor();
-                self.store.mark_reconnected(at);
-                self.restore_anchor();
+                // A reconnect before "Clear" adds no marker.
+                if seq > self.clear_seq {
+                    // A new row at the top: keep the reading position (Follow off).
+                    self.capture_anchor();
+                    self.store.mark_reconnected(at);
+                    self.restore_anchor();
+                }
             }
             Event::Subscribed {
                 filter,
@@ -2202,14 +2215,22 @@ impl Navigator {
     }
 
     /// Selects a topic of the tree, and with `toggle` (a double click) expands or collapses it.
-    /// `generation` is the data generation when the row was rendered. A click on a row of an
-    /// older generation does nothing, because its `NodeId` may now name another topic.
-    fn select(&mut self, id: NodeId, generation: u64, toggle: bool, cx: &mut Context<Self>) {
-        if generation != self.gate.generation() {
-            return;
+    /// `generation` and `epoch` are the data generation and the store epoch when the row was
+    /// rendered. A click on a row of an older one does nothing, because its `NodeId` may now name
+    /// another topic. Returns false when it did nothing.
+    fn select(
+        &mut self,
+        id: NodeId,
+        generation: u64,
+        epoch: u64,
+        toggle: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if generation != self.gate.generation() || epoch != self.store.epoch() {
+            return false;
         }
         let Some(node) = self.store.get(id) else {
-            return;
+            return false;
         };
         let (has_children, expanded) = (node.has_children, node.expanded);
         self.sel_topic = Some(id);
@@ -2228,6 +2249,7 @@ impl Navigator {
         }
         self.sync_details(cx);
         cx.notify();
+        true
     }
 
     /// Selects a message row of the list. The row can be gone, then nothing changes.
@@ -3263,6 +3285,16 @@ impl Navigator {
                     .label(if paused { "Resume" } else { "Pause" })
                     .on_click(cx.listener(|v, _, _, cx| v.toggle_pause(cx))),
             )
+            .child(
+                Button::new("clear-messages")
+                    .debug_selector(|| "clear-messages".into())
+                    .small()
+                    .ghost()
+                    .icon(gpui_kit::assets::IconName::Trash)
+                    .tooltip("Clear messages")
+                    .disabled(!self.can_clear())
+                    .on_click(cx.listener(|v, _, window, cx| v.confirm_clear_messages(window, cx))),
+            )
     }
 
     /// Active filters as small chips, each with a clear button. The text filter has its own
@@ -3816,6 +3848,7 @@ impl Navigator {
                 let theme = cx.theme().clone();
                 let focused = v.list_focus.contains_focused(window, cx);
                 let generation = v.gate.generation();
+                let epoch = v.store.epoch();
                 let ids: Vec<NodeId> = v.store.rows()[range].to_vec();
                 ids.into_iter()
                     .map(|id| {
@@ -3890,9 +3923,10 @@ impl Navigator {
                             )
                             .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
                                 v.list_focus.focus(window, cx);
-                                v.select(id, generation, ev.click_count() == 2, cx);
                                 // As in `select`: a topic with subtopics opens no sheet.
-                                v.want_sheet = v.narrow && !parent;
+                                if v.select(id, generation, epoch, ev.click_count() == 2, cx) {
+                                    v.want_sheet = v.narrow && !parent;
+                                }
                             }))
                             .into_any_element()
                     })
@@ -3979,15 +4013,21 @@ impl Navigator {
         u32::try_from(self.store.budget() / MIB).unwrap_or(u32::MAX)
     }
 
+    /// The dropped messages that the screen shows: the store drops and the net drops since the
+    /// last "Clear".
+    pub(super) fn shown_drops(&self) -> u64 {
+        let s = self.store.stats();
+        let net = self
+            .net
+            .stats
+            .drops
+            .load(std::sync::atomic::Ordering::Relaxed);
+        s.drops + s.topic_drops + net.saturating_sub(self.drops_base)
+    }
+
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.store.stats();
-        let drops = s.drops
-            + s.topic_drops
-            + self
-                .net
-                .stats
-                .drops
-                .load(std::sync::atomic::Ordering::Relaxed);
+        let drops = self.shown_drops();
         let details_button = self.details_button(drops, cx);
         let show = status_items(&StatusFacts {
             encrypted: self.profile.as_ref().map(|p| p.transport.is_encrypted()),

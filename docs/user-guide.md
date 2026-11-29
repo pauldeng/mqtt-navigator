@@ -208,7 +208,7 @@ The centre pane has two views. Switch with **Messages | Tree**, `Ctrl/Cmd+1` or 
 
 ### Messages
 
-- The header has one row: **Messages | Tree**, the filter field, the direction menu and **Pause**.
+- The header has one row: **Messages | Tree**, the filter field, the direction menu, **Pause** and **Clear messages** (the trash button).
 - The newest message is at the top. The order is always by time. There is no sorting.
 - Each message has two lines. Line 1 shows the topic, **R** if the message is retained, and the time. Line 2 shows a preview of the payload. QoS and size are in the details pane. If you have more than one subscription, a colour edge at the left shows the subscription.
 - Sent messages show in the same list, with an arrow. A sent message shows its result only when the result is not routine: "Sending…", "Rejected: <reason>", "Timed out" or "Connection closed". "Sent" and "Acknowledged" show in the details and in the composer.
@@ -241,6 +241,16 @@ Each active Show only or direction filter is a tag under the header. Its **×** 
 - **Follow** has no switch. It is on when the list opens, and the newest row stays in view. If you scroll away from the top or select a row, Follow turns off. The reading position then stays still, and a **Jump to newest (N)** button shows over the list. N is the number of messages that arrived since Follow turned off. Select the button to go to the top and turn Follow on. The selection stays.
 - **Pause** freezes the view. The button then reads **Resume**. The app still receives messages inside the memory limit. The header shows how many are new, for example "Paused · 1 240 new". **Jump to newest** does not show while you pause. **Resume** returns to the Follow state from before the pause.
 - If the memory limit removed messages while you paused, a marker row says "Older messages were removed (memory limit)".
+
+### Clear messages
+
+**Clear messages** (the trash button after **Pause**, or **Messages: Clear…** in the command palette) removes all received and sent messages of the connection. It asks first. It removes the message list, the topic tree, the topic History, the selection and the details, the "Reconnected" markers and the dropped count on screen. A message that the app received before you chose **Clear** does not show, also when it was still in the receive queue.
+
+These stay: the connection, the subscriptions, the filters, **Pause** (a paused view is empty at once), the composer with its Drafts and Sent, and the message rate.
+
+The button is off when there is nothing to clear.
+
+Limit: the app learns which topics have a retained message from the broker. **Clear** removes this knowledge with the topics. **Clear retained…** shows for a topic again when the broker sends its retained message again, at the next subscribe or reconnect. The broker keeps its retained messages. **Clear** does not change them.
 
 ### Details pane
 

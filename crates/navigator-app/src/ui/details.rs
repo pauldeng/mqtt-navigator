@@ -506,6 +506,7 @@ impl Navigator {
             messages_view: self.view == View::Messages,
             filters_active: self.filters_active(),
             paused: self.store.is_paused(),
+            can_clear: self.can_clear(),
             follow: self.follow.on,
             two_lines: self.two_lines(),
             details_open: self.details_visible(),
