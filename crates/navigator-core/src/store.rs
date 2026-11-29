@@ -729,6 +729,9 @@ pub struct TopicStore {
     topic_drops: u64,
     drops: u64,
     list_drops: u64,
+    /// Counts the stores that `take` replaced. A `NodeId` is valid only in the epoch that gave it
+    /// out (see [`TopicStore::epoch`]).
+    epoch: u64,
 
     // Message list.
     /// Oldest first. Ids are consecutive.
@@ -825,6 +828,7 @@ impl TopicStore {
             sent_retained: SentRetained::default(),
             drops: 0,
             list_drops: 0,
+            epoch: 0,
             list: VecDeque::new(),
             next_row: 0,
             ops: HashMap::new(),
@@ -873,7 +877,31 @@ impl TopicStore {
         fresh.tf = std::mem::take(&mut self.tf);
         fresh.subs = std::mem::take(&mut self.subs);
         fresh.sub_rev = self.sub_rev.wrapping_add(1).max(1);
+        fresh.epoch = self.epoch + 1;
         std::mem::replace(self, fresh)
+    }
+
+    /// The epoch of this store. `take` and `clear` raise it, and `NodeId`s restart in a new store.
+    /// A callback that keeps a `NodeId` also keeps the epoch, and ignores the id when it differs.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The "Clear" of the UI: like [`take`](Self::take), and the new store also keeps the
+    /// records of our own retained publishes (the broker still holds them) and the pause. A
+    /// paused new store has a finished empty snapshot, so its tree and list are empty at once.
+    pub fn take_messages(&mut self) -> TopicStore {
+        let pending = std::mem::take(&mut self.pending_retained);
+        let sent = std::mem::take(&mut self.sent_retained);
+        let paused = self.paused;
+        let old = self.take();
+        self.pending_retained = pending;
+        self.sent_retained = sent;
+        if paused {
+            self.paused = true;
+            self.cutoff = self.next_row;
+        }
+        old
     }
 
     // ---------------------------------------------------------------------------------------
@@ -2503,6 +2531,7 @@ mod tests {
             props,
             received_at: SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
+            seq: 0,
         }
     }
 
@@ -5295,6 +5324,43 @@ mod tests {
         assert!(s.has_retained(id), "the oldest delete was dropped");
         s.set_send_status(101, SendStatus::Acknowledged);
         assert!(!s.has_retained(id));
+    }
+
+    #[test]
+    fn take_messages_keeps_our_retained_records_and_the_pause() {
+        let mut s = TopicStore::new(big());
+        let sent = |s: &mut TopicStore, op, topic: &str| {
+            s.record_sent(
+                op,
+                topic,
+                Bytes::from_static(b"v"),
+                Qos::AtLeastOnce,
+                true,
+                MsgProps::default(),
+                SystemTime::UNIX_EPOCH,
+                Protocol::V5,
+            );
+        };
+        sent(&mut s, 1, "done");
+        s.set_send_status(1, SendStatus::Acknowledged);
+        sent(&mut s, 2, "open");
+        s.insert(msg("a/b", b"1"));
+        s.set_paused(true);
+        let epoch = s.epoch();
+        drop(s.take_messages());
+        assert_eq!(s.epoch(), epoch + 1);
+        assert_eq!((s.stats().topics, s.stats().list_rows), (0, 0));
+        // The pause stays, and it is empty at once: no snapshot job, and a new topic stays hidden.
+        assert!(s.is_paused() && !s.has_work());
+        s.insert(msg("c/d", b"1"));
+        assert!(s.rows().is_empty() && s.list_len() == 0);
+        assert!(s.has_retained_topic("done"));
+        // The record of the publish that is still open survives, and its result comes later.
+        s.set_send_status(2, SendStatus::Acknowledged);
+        assert!(s.has_retained_topic("open"));
+        // `take` and `clear` forget both records.
+        drop(s.take());
+        assert!(!s.has_retained_topic("done") && !s.is_paused());
     }
 
     #[test]

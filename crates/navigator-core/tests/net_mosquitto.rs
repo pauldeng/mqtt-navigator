@@ -1628,6 +1628,44 @@ async fn connection_details_come_once_for_each_connect() {
     net.shutdown().await;
 }
 
+/// The sequence number that the UI uses as its "Clear" boundary: it grows with each message and
+/// each Connected transition, and `Net::seq` reads the last one. A `Reconnected` event has the
+/// number of its transition, so it sits between the messages before and after the reconnect.
+#[tokio::test(flavor = "current_thread")]
+async fn sequence_numbers_order_messages_and_reconnects() {
+    require_broker();
+    let topic = format!("{}/seq", prefix());
+    let proxy = CuttableProxy::start();
+    let port = proxy.port;
+    let mut p = profile(&[&topic]);
+    p.port = port;
+    let mut net = Net::start(NetLimits::default());
+    connect(&mut net, p).await;
+    next_subscribed(&mut net).await;
+    publish_plain(&topic, b"1".to_vec()).await;
+    let first = next_incoming(&mut net).await;
+    assert!(first.seq > 0);
+    assert_eq!(net.seq(), first.seq);
+
+    proxy.cut();
+    wait_state(&mut net, |s| matches!(s, ConnState::Reconnecting { .. })).await;
+    let _proxy2 = CuttableProxy::start_on(port);
+    let (mut reconnected, mut subscribed) = (None, false);
+    while reconnected.is_none() || !subscribed {
+        match next_event(&mut net).await {
+            Event::Reconnected { seq, .. } => reconnected = Some(seq),
+            Event::Subscribed { result, .. } => subscribed = result.is_ok(),
+            _ => {}
+        }
+    }
+    let marker = reconnected.expect("Reconnected");
+    assert!(marker > first.seq && marker <= net.seq());
+    publish_plain(&topic, b"2".to_vec()).await;
+    let second = next_incoming(&mut net).await;
+    assert!(second.seq > marker);
+    net.shutdown().await;
+}
+
 /// A live Subscribe with the given options and `req`.
 fn live_subscribe(net: &Net, filter: &str, options: SubOptions, req: u64) {
     net.send(Command::Subscribe {

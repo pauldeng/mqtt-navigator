@@ -91,6 +91,9 @@ pub struct Incoming {
     pub received_at: SystemTime,
     /// The MQTT version of the connection that received the message.
     pub protocol: Protocol,
+    /// Sequence number from the net thread (see `NetStats::seq`). The UI drops a message at or
+    /// below the number that it read at "Clear". 0 until the net thread queues the message.
+    pub seq: u64,
 }
 
 #[cfg(test)]
