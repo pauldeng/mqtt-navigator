@@ -4,6 +4,14 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- **Schedule…** in the composer **⋯** menu and the command palette (**Publish: Schedule…**): publish the message of the composer every 100 ms to 24 h, with an optional **Stop after** N messages. The **Scheduled** section of the left pane shows each job with its state, its counts and its next time. A job can pause, resume, run now, open in the composer, change its schedule and be removed. The status bar shows "N scheduled". A job waits while the connection is down. After a reconnect it goes on with the next time and does not send the times that it missed. Jobs live for the session only. A switch to another connection asks first when jobs exist.
+
+### Changed
+
+- The net events of a burst (for example the results of many scheduled publishes) are handled in batches.
+
 ## [0.2.9] - 2026-11-29
 
 ### Added

@@ -71,6 +71,8 @@ Rules:
 - The msg/s display refreshes once a second, but only while messages arrive.
 - The reconnect timer runs only in the `Reconnecting` state.
 - A settings change starts a write after 500 ms of quiet.
+- Scheduled publish has one task, and only while a job is Running. It sleeps until the earliest due time (at most 60 s at a time), wakes at most 20 times a second, publishes the due jobs that the limits allow in one update (at most 1 ms of work) and sleeps again. With no Running job there is no task. A change of the jobs or of the connection drops the task and starts a new one.
+- The event task handles the net events in batches: the first event after a quiet time at once, and in a burst all waiting events in one update (at most 1 ms), after the coalescing wait.
 - The update check runs once at start, and when the user selects "Check for updates". It has no periodic timer.
 - The first call of `main()` is `navigator_update::startup()`. It applies a staged update, or rolls back a version that never opened a window, and starts the right copy again. It does no network work. See [ADR 0005](docs/adr/0005-release-and-update.md).
 

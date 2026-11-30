@@ -58,8 +58,8 @@ The window has one place for each job. A control shows when it can act. Rare act
   - The one primary action. It is "Connect" when disconnected, "Cancel" while connecting, and "Disconnect" when connected. Its tooltip names the target. During Disconnecting it says "Disconnecting…" and is off. With no active connection, it does not show.
   - A settings menu (gear icon, tooltip "Settings"). It holds: Commands… (`Ctrl/Cmd+K`), the submenus Appearance, Theme, Row height and Memory budget, Reset the layout, a renderer line (GPU or software, and the API) and a version line ("Version: 0.2.9"). These two lines are not actions. The checked items are in the submenus. The top level has no checked item and does not scroll, so it fits a small window. (A scrollable gpui-kit menu scrolls to its first checked item one frame after it opens. In a small window that looked like a flicker.)
   - The filter is in the centre header. The command palette has no button of its own.
-  - If you choose a different profile while disconnected or failed, the app only selects it. You then select **Connect**. If you choose a different profile while connected, connecting or reconnecting, the app asks "Disconnect from prod and connect to test? Messages from prod are removed.". It does not change the active broker silently.
-  - **A new connection that you save** becomes active when the state is Disconnected or Failed, no keyring read is pending and no Connect is outstanding. Else it is only saved.
+  - If you choose a different profile while disconnected or failed, the app only selects it. You then select **Connect**. If you choose a different profile while connected, connecting or reconnecting, the app asks "Disconnect from prod and connect to test? Messages from prod are removed.". It does not change the active broker silently. While scheduled jobs exist, the app asks also when it is not connected ("Switch to test?"), and the text adds "2 scheduled jobs stop.".
+  - **A new connection that you save** becomes active when the state is Disconnected or Failed, no keyring read is pending, no Connect is outstanding and no scheduled job exists. Else it is only saved.
   - **Data belongs to one profile.** Switching to another profile clears the received messages, the selection, the composer and History. A disconnect or a reconnect with the **same** profile keeps them, and the list shows a marker row "Reconnected 12:05:10".
 - **Left pane, Subscribe (major feature 1):**
   - One input: type a topic filter and press Enter. A small QoS select (`Q0 ▾`) is the suffix of the input. QoS 0 is the default. The filter is added with the shown QoS.
@@ -74,6 +74,12 @@ The window has one place for each job. A control shows when it can act. Rare act
   - A new profile starts with the subscription `#`, so messages appear at once.
     - When you add a narrower filter while `#` exists, a hint asks "Remove # to receive only your filters?" with a **Remove #** button.
     - If the broker rejects `#`, the empty state says "The broker does not allow #. Subscribe to a narrower filter."
+- **Left pane, Scheduled:**
+  - A section **Scheduled (N)** shows under the subscription input only while N is 1 or more. Its height is the header and the rows, at most 40% of the pane height (the window without the title bar and the status bar). It scrolls above that. The subscriptions keep the rest.
+  - The header has one ghost button: **Pause all** while a job is Running or Waiting, else **Resume all** while a job is Paused, else none.
+  - A row has the subscription row look: a status dot (green: Running; grey: Paused or Waiting; red: Stopped; none: Finished), the topic, a `Q1` tag for QoS 1, a warning tag "No properties" while the connection is MQTT 3.1.1 and the message has MQTT 5 properties (the tooltip says "MQTT 3.1.1: properties are not sent."), and an always-visible ghost `⋯` button. Line 2 is the schedule and the state, for example "Every 5 s · 42 sent · next 12:04:35", "Paused · 42 sent", "Waiting for connection · 42 sent", "Stopped: The broker rejected the message: NotAuthorized" (red) or "Finished: 100 sent". Rejected, unknown and skipped counts show when they are above 0. The tooltip shows the state and the message (QoS, retain, size and the first 200 characters of the payload).
+  - The `⋯` menu holds: **Pause**, **Resume** or **Restart** (Finished: the count starts again), **Run now** (off unless connected, and for a Stopped or Finished job), **Open in composer**, **Change schedule…** and **Remove** (after a separator).
+  - The counts and the next times redraw at most once a second. A change of a state redraws at once.
 - **Centre pane, received and sent messages:**
   - One header row: the switch "Messages | Tree", the filter input, the direction menu (Messages only), **Pause** and **Clear messages** (a ghost `Button` with a trash icon and the tooltip "Clear messages").
   - **Messages is the default**, because a newest-first stream answers "what is happening now". The app remembers the last choice.
@@ -99,7 +105,8 @@ The window has one place for each job. A control shows when it can act. Rare act
   - Closing keeps the editors and the draft. Opening restores them. Closing does not move the draft into History.
   - Edit and publish, Reply, Publish to this topic and a History recall open the composer too. The palette entry "Publish" opens a closed composer first. It does not send a draft that you cannot see.
   - The open composer has the topic, the payload, and one row: payload mode `Text | Hex | JSON` (always visible, because it changes the bytes that are sent), QoS `0 | 1`, Retain, a `⋯` menu and **Publish** (`Ctrl/Cmd+Enter`). JSON sends the text as is. It checks the text in the background: valid JSON gets tree-sitter highlighting ([ADR 0007](adr/0007-json-highlighting.md)), invalid JSON a warning line in the warning colour. The warning does not block Publish.
-  - The `⋯` menu holds: Beautify JSON, Minify JSON, Convert to Base64, Convert to Base64URL, History… and Properties (MQTT 5). A visible ✕ button at the end of the topic row closes the composer (also `Esc`). A menu item that is a state uses a checked item.
+  - The `⋯` menu holds: Beautify JSON, Minify JSON, Convert to Base64, Convert to Base64URL, Schedule…, History… and Properties (MQTT 5).
+  - **Schedule…** (also the palette entry "Publish: Schedule…", only while the composer is open) opens a dialog. It shows a summary of the message (topic, QoS, retain, size, properties), **Publish every** (a number and a unit select: ms, s, min, h; 5 s at first; from 100 ms to 24 h), **Stop after** N messages (empty: never) and the switch **Publish once now** (on at first; off and disabled while not connected). The dialog has no tab bar: it has one schedule kind only. An interval under 100 ms shows "The minimum is 100 ms (10 messages a second).". An interval under 1 s shows "Fast schedule: the message list fills quickly.". **Start** (Enter) and **Cancel** (`Esc`). A message that fails the publish checks shows its error in the dialog. **Start** works while disconnected: the job waits. **Change schedule…** opens the same dialog with the values of the job and the button **Save**. A visible ✕ button at the end of the topic row closes the composer (also `Esc`). A menu item that is a state uses a checked item.
   - **One close operation** serves the Close item, `Esc` and the palette. It moves the focus to the message list, so the focus never stays on a removed control.
   - The composer stays open after Publish. The last result shows under the payload ("Acknowledged", "Rejected: …"). Show long results on a maximum of three lines.
   - A "Properties (N)" tag shows next to the topic when any property is present. The count includes present-but-empty properties ("Send empty"). A click on the tag opens the section.
@@ -132,6 +139,7 @@ The window has one place for each job. A control shows when it can act. Rare act
   - **Clear retained** shows only for a topic that has a retained message. The store tracks the broker state for each topic: a retained message with a payload sets it, a retained message with an empty payload or our own acknowledged Clear ends it, and the Message Expiry Interval of the retained message ends it. A message without the Retain flag changes nothing.
 - **Status bar:**
   - Always: the broker URL, msg/s and the **Details** button. The Details button also shows when you are not connected.
+  - While a job is Running or Waiting: a ghost button with a timer icon and "N scheduled". A click moves the focus to the Scheduled section.
   - Only when it applies: a `Tag::warning()` "Not encrypted" (TCP and WS) or "Insecure TLS" (TLS verification off); drops above 0 (red, with text); memory above 80% of the budget; "Reconnect to apply your changes" with its **Reconnect** button.
   - The **Details** `Popover` shows: Connection details (only while connected, see the user guide), topics, memory used against the budget with the budget control, and drops.
   - While the view is paused, marker rows show the removed rows. When it is not paused, the status bar shows "N rows removed (memory limit)" while that count is above 0. This count is separate from the dropped incoming messages.
@@ -207,7 +215,8 @@ This table lists what the app uses now.
 | Retain, verify TLS | `Switch` |
 | Connection editor | `open_sheet_at(Placement::Right, ..)` with `v_form` and `field`; `ListItem` rows for the saved connections |
 | Certificate files | GPUI `cx.prompt_for_paths(..)` (native file dialog). The path is read off the UI thread. |
-| Confirm (clear messages, clear retained, delete profile, switch, discard) | `open_alert_dialog` and `open_dialog` |
+| Confirm (clear messages, clear retained, delete profile, switch, discard, remove all scheduled jobs) | `open_alert_dialog` and `open_dialog` |
+| Schedule dialog | `open_dialog` with an `Input`, a `Select` and a `Switch` |
 | Messages to the user | `push_notification`. Errors stay until the user closes them. |
 | Command palette | `Command` in `open_dialog` |
 | Empty states | `Empty` with `EmptyHeader`, `EmptyTitle`, `EmptyDescription` and `EmptyContent` |

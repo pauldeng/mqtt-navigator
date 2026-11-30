@@ -292,7 +292,7 @@ The result shows below the payload and, if it is not routine, in the list row. A
 
 - **Text, Hex or JSON:** the switch is always visible. A Hex payload sends exact bytes. Write the bytes as hex digits. Spaces are ignored.
 - **JSON** sends the same bytes as Text. The composer checks the payload: valid JSON gets syntax colours. Invalid JSON shows a warning under the payload, for example "The payload is not valid JSON: … Publish still sends it as is." You can still publish it. Text and JSON keep the same text when you switch between them.
-- The **⋯** menu of the composer has: **Beautify JSON**, **Minify JSON**, **Convert to Base64**, **Convert to Base64URL**, **History…** and **Properties** (MQTT 5).
+- The **⋯** menu of the composer has: **Beautify JSON**, **Minify JSON**, **Convert to Base64**, **Convert to Base64URL**, **Schedule…**, **History…** and **Properties** (MQTT 5).
 - **Beautify JSON** indents the JSON payload. **Minify JSON** removes all spaces and line breaks outside strings. Both keep the key order. They work up to 1 MiB, in Text and JSON mode.
 - **Convert to Base64** and **Convert to Base64URL** (in the composer **⋯** menu) encode the bytes that Publish would send now. For example, Hex `48 65 6c 6c 6f` becomes `SGVsbG8=` (Base64) or `SGVsbG8` (Base64URL, no padding). The text goes in the payload box, and the mode changes to Text. The focus returns to the payload box. The old draft goes to Drafts if it is unsent and not empty (a payload that you sent stays in Sent). The two items are off when the payload has no bytes, or when the Hex text is not valid. To go back, open the old draft in **History…**. The items work up to 256 KiB of text in the payload box (spaces in Hex count).
 - **Properties** (MQTT 5): a **Properties (N)** tag shows next to the topic when a property is present. Select it to open the section. The section shows only the properties that are present. Use **Add property** to add: **Payload format: UTF-8**, content type, response topic, correlation data (hex), message expiry or user property. **Send empty** keeps an empty property in the message. A property that you add stays visible while it is empty.
@@ -309,6 +309,28 @@ The result shows below the payload and, if it is not routine, in the list row. A
 | Edit and publish | The button in the details pane. Copies topic, exact payload bytes, QoS, retain and properties (MQTT 3.1.1: no properties). A payload that is not valid UTF-8 opens in Hex mode. Off when the full payload is not stored ("The full payload is not stored."). |
 | Reply | In the details **⋯** menu. Shows only when the message has a Response Topic. Sets that topic and copies the correlation data (MQTT 3.1.1: no correlation data). The payload is empty. |
 | Clear retained… | In the details **⋯** menu. Shows only while you are connected and the topic has a retained message. After you confirm, it sends an empty retained message at QoS 1. |
+
+### Publish on a schedule
+
+**Schedule…** (in the composer **⋯** menu, or **Publish: Schedule…** in the command palette while the composer is open) repeats the message of the composer at a fixed interval.
+
+1. Fill the composer as for a normal publish.
+2. Choose **Schedule…**.
+3. Set **Publish every**: a number and a unit (ms, s, min or h). The least interval is 100 ms (10 messages a second). The most is 24 h.
+4. Set **Stop after** to a number of messages, or leave it empty to run until you stop the job.
+5. Keep **Publish once now** on to send the first message at once. It is off while you are not connected.
+6. Select **Start**.
+
+The job keeps a copy of the message. A later change in the composer does not change the job. Each message of a job is a normal sent row in the message list, with its result.
+
+The **Scheduled** section of the left pane lists the jobs, with the state, the counts and the next time. The status bar shows "N scheduled" while a job runs or waits. The **⋯** menu of a row has **Pause**, **Resume**, **Restart**, **Run now**, **Open in composer**, **Change schedule…** and **Remove**. **Pause all**, **Resume all** and **Remove all…** are in the command palette (**Schedule: …**).
+
+- A job is **Running**, **Paused** (only you pause a job), **Waiting** (not connected), **Stopped** (an error, with the reason) or **Finished** (it reached **Stop after**). A job that waits for a connection never sends a message that it missed. It counts the missed times as skipped, and goes on at the next time after the connection returns. A reconnect does not resume a job that you paused.
+- Times are fixed to the start of the job: start + 1 × interval, start + 2 × interval and so on. A message that is more than 2 s late is skipped, not sent later. A job never sends a burst.
+- A job has one message in flight. The row counts **sent** (QoS 0: sent; QoS 1: acknowledged), **rejected** (the broker refused it), **unknown** (the broker may have it: no answer, or the connection closed) and **skipped** (not sent). A job stops after 3 broker rejections in a row, or when the message is not valid. **Stop after** counts sent, rejected and unknown messages.
+- Jobs live for the session only. The app does not save them, and it sends nothing at start. Jobs belong to the connection. If you switch to another connection or delete the active one, the jobs stop and the app asks first. A reconnect to the same connection keeps them. At most 16 jobs. The encoded message of a job (payload, topic and properties) can have at most 256 KiB, and its text in the composer at most 512 KiB. All jobs together can hold at most 4 MiB.
+- **Best effort.** The timer is not a real-time clock. A message can be late by one frame and by the timer of the system (about 16 ms on Windows). A late message does not move the later ones. All jobs together have at most 16 messages in flight, and at most 4 of them use QoS 1 (at most half of the broker receive window, and at least 1). A message that finds no place is skipped and counted. A QoS 1 publish of a job waits for the broker like a manual publish. If the broker does not answer for 10 s, the session ends, the jobs wait, and you connect again.
+- A job sends from the UI thread. At 100 ms it sends up to 10 messages a second. 16 jobs at 100 ms send up to 160 messages a second, and the list fills quickly.
 
 ## Memory limit
 
