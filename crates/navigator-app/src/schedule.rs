@@ -186,6 +186,15 @@ impl Job {
         self.counts.sent + self.counts.rejected + self.counts.unknown
     }
 
+    /// The due times from `next` up to `now`: they came while the connection was down.
+    fn outage_ticks(&self, now: Instant) -> u64 {
+        if self.next > now {
+            return 0;
+        }
+        let step = self.interval.as_nanos().max(1);
+        (now - self.next).as_nanos() as u64 / step as u64 + 1
+    }
+
     fn is_open(&self) -> bool {
         matches!(
             self.state,
@@ -314,6 +323,10 @@ impl JobList {
     /// New interval and stop condition for a job. The grid starts again now.
     pub fn change(&mut self, id: u64, interval: Duration, stop_after: Option<u32>, now: Instant) {
         if let Some(j) = self.job_mut(id) {
+            // The times of an outage that are missed so far stay counted (see `connection_changed`).
+            if j.state == State::Waiting {
+                j.counts.skipped += j.outage_ticks(now);
+            }
             j.interval = interval;
             j.stop_after = stop_after;
             j.start = now;
@@ -430,10 +443,7 @@ impl JobList {
                 // Also a Running job: the UI can see one `Connected` attempt after another.
                 (State::Running | State::Waiting, true) => {
                     // The times that came while the connection was down are skipped.
-                    if j.next <= now {
-                        let step = j.interval.as_nanos().max(1);
-                        j.counts.skipped += (now - j.next).as_nanos() as u64 / step as u64 + 1;
-                    }
+                    j.counts.skipped += j.outage_ticks(now);
                     j.state = State::Running;
                     j.next = next_due(j.start, j.interval, now);
                 }
@@ -471,7 +481,12 @@ impl JobList {
         let sent = if full || busy || over {
             None
         } else {
-            send(&self.list[idx].out).ok()
+            let sent = send(&self.list[idx].out).ok();
+            if sent.is_none() {
+                // A local refusal (like a full queue) ends a streak of rejections.
+                self.list[idx].rejects_in_row = 0;
+            }
+            sent
         };
         match sent {
             Some(op_id) => {
@@ -1200,6 +1215,38 @@ mod tests {
         r.jobs.connection_changed(false, r.t0 + ms(1010));
         r.jobs.resume(paused, false, r.t0 + ms(1020));
         assert_eq!(r.state(paused), State::Waiting);
+    }
+
+    #[test]
+    fn a_new_interval_keeps_the_ticks_missed_in_an_outage() {
+        let mut r = Rig::new();
+        let id = r.add(ms(100), Qos::AtMostOnce, None);
+        r.jobs.connection_changed(false, r.t0 + ms(10));
+        // 100 ms to 500 ms are missed when the interval changes.
+        r.jobs.change(id, ms(200), None, r.t0 + ms(550));
+        assert_eq!(r.counts(id).skipped, 5);
+        // The new grid starts at 550 ms: 750 ms and 950 ms are missed at 1000 ms.
+        r.jobs.connection_changed(true, r.t0 + ms(1000));
+        assert_eq!(r.counts(id).skipped, 7);
+    }
+
+    #[test]
+    fn a_local_refusal_of_the_send_ends_a_streak_of_rejections() {
+        let mut r = Rig::new();
+        let id = r.add(ms(100), Qos::AtLeastOnce, None);
+        let reject = PublishResult::Rejected("x".into());
+        for k in 1..=2u64 {
+            let op = r.tick(ms(100 * k))[0];
+            r.jobs.on_result(op, &reject);
+        }
+        // The queue is full: the send fails at once and the tick is skipped.
+        r.jobs.tick(r.t0 + ms(300), &mut |_| Err(Skip));
+        assert_eq!(r.counts(id).skipped, 1);
+        for k in 4..=5u64 {
+            let op = r.tick(ms(100 * k))[0];
+            r.jobs.on_result(op, &reject);
+        }
+        assert_eq!(r.state(id), State::Running);
     }
 
     #[test]

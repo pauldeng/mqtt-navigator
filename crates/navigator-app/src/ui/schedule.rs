@@ -272,6 +272,9 @@ impl Navigator {
                 cx.background_executor().timer(SECTION_REDRAW - since).await;
                 this.update(cx, |v, cx| {
                     v.sched.poke_due = false;
+                    if v.sched.jobs.list.is_empty() {
+                        return;
+                    }
                     v.sched.last_ui = Some(Instant::now());
                     v.sched_view.update(cx, |_, cx| cx.notify());
                 })
@@ -506,7 +509,8 @@ impl Navigator {
         let nav = cx.entity().downgrade();
         let has_profile = self.profile.is_some();
         let editing = form.edit.is_some();
-        let dialog = cx.new(|cx| ScheduleDialog::new(nav, form, has_profile, window, cx));
+        let comp = self.comp.clone();
+        let dialog = cx.new(|cx| ScheduleDialog::new(nav, comp, form, has_profile, window, cx));
         let first = std::cell::Cell::new(true);
         window.open_dialog(cx, move |d, window, cx| {
             if first.replace(false) {
@@ -880,6 +884,7 @@ struct ScheduleDialog {
 impl ScheduleDialog {
     fn new(
         nav: WeakEntity<Navigator>,
+        comp: Entity<super::compose::ComposerPane>,
         form: Form,
         has_profile: bool,
         window: &mut Window,
@@ -926,6 +931,14 @@ impl ScheduleDialog {
                     _ => {}
                 },
             ));
+        }
+        // Start schedules the live draft: a Beautify that ends while the dialog is open changes
+        // the size in the header.
+        if form.edit.is_none() {
+            subs.push(cx.observe(&comp, |d, comp, cx| {
+                d.summary = message_summary(&comp.read(cx).read_draft(cx));
+                cx.notify();
+            }));
         }
         Self {
             nav,
