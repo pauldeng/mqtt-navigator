@@ -44,7 +44,9 @@ pub fn status_from_result(result: PublishResult) -> SendStatus {
     match result {
         PublishResult::Sent => SendStatus::Sent,
         PublishResult::Acknowledged => SendStatus::Acknowledged,
-        PublishResult::Rejected(r) => SendStatus::Rejected(r),
+        PublishResult::Rejected(r) | PublishResult::Refused(r) | PublishResult::Invalid(r) => {
+            SendStatus::Rejected(r)
+        }
         PublishResult::TimedOut => SendStatus::TimedOut,
         PublishResult::LostOnDisconnect => SendStatus::LostOnDisconnect,
     }

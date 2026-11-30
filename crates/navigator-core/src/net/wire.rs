@@ -126,11 +126,11 @@ impl Wire {
     pub(super) async fn publish(&self, o: &Outgoing) -> PublishResult {
         // `Net::send` checked the message already. This is the guard for a direct caller.
         if let Err(why) = crate::publish::validate_outgoing(o, None) {
-            return PublishResult::Rejected(why);
+            return PublishResult::Invalid(why);
         }
         // The topic rules of the old client: no control or unassigned code points.
         if let Some(e) = crate::topic::topic_error(&o.topic) {
-            return PublishResult::Rejected(format!("Invalid topic: {e}"));
+            return PublishResult::Invalid(format!("Invalid topic: {e}"));
         }
         if let Some(e) = o
             .props
@@ -138,14 +138,14 @@ impl Wire {
             .as_deref()
             .and_then(crate::topic::topic_error)
         {
-            return PublishResult::Rejected(format!("Invalid response topic: {e}"));
+            return PublishResult::Invalid(format!("Invalid response topic: {e}"));
         }
         match self {
             Self::V5(s) => publish_v5(s, o).await,
             Self::V3(s, max_packet) => {
                 // The text names the limit before the send. The codec would refuse it too.
                 if let Err(why) = crate::publish::validate_v3_size(o, *max_packet) {
-                    return PublishResult::Rejected(why);
+                    return PublishResult::Invalid(why);
                 }
                 publish_v3(s, o).await
             }
@@ -287,7 +287,7 @@ async fn publish_v5(sink: &MqttSink, o: &Outgoing) -> PublishResult {
 fn send_failure(e: SendPacketError) -> PublishResult {
     match e {
         SendPacketError::Encode(_) => {
-            PublishResult::Rejected("The broker does not accept a message of this size.".into())
+            PublishResult::Invalid("The broker does not accept a message of this size.".into())
         }
         _ => PublishResult::LostOnDisconnect,
     }

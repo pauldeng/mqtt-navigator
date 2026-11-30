@@ -1310,7 +1310,7 @@ async fn a_v5_publish_over_the_local_limit_is_sent_when_the_broker_announces_non
         next_published(&mut net).await,
         (
             3,
-            PublishResult::Rejected("The message is larger than the MQTT limit (256 MiB).".into())
+            PublishResult::Invalid("The message is larger than the MQTT limit (256 MiB).".into())
         )
     );
     assert!(
