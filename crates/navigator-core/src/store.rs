@@ -1194,6 +1194,8 @@ impl TopicStore {
             self.drops += 1;
             return Insert::Dropped;
         }
+        // A sent row is new data: the batch eviction may run again (as after an insert).
+        self.stuck_mem = false;
         let truncated = stored_len < original_size;
         let payload = if truncated {
             Bytes::copy_from_slice(&payload[..stored_len])
@@ -1824,6 +1826,7 @@ impl TopicStore {
             self.snap_bytes = 0;
             self.snap_job = None;
             self.rows_dirty = true;
+            self.stuck_mem = false;
         }
     }
 

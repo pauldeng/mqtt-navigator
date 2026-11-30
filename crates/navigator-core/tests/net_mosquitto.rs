@@ -479,7 +479,7 @@ async fn pending_operations_are_capped() {
     while texts.len() < 400 - 256 {
         match tokio::time::timeout_at(deadline, net.events.recv()).await {
             Ok(Some(Event::Published {
-                result: PublishResult::Rejected(t),
+                result: PublishResult::Refused(t),
                 ..
             })) => texts.push(t),
             // One for each connect (S2d).
@@ -519,7 +519,7 @@ async fn slow_ui_still_gets_every_publish_result() {
         }
         | Event::Published {
             op_id,
-            result: PublishResult::Rejected(_),
+            result: PublishResult::Refused(_),
             ..
         } => {
             seen[op_id as usize] += 1;
@@ -590,7 +590,7 @@ async fn many_filters_and_a_slow_ui_lose_no_result() {
             } => pubs[op_id as usize] += 1,
             Event::Published {
                 op_id,
-                result: PublishResult::Rejected(why),
+                result: PublishResult::Refused(why),
                 ..
             } if why.contains("Too many") => pubs[op_id as usize] += 1,
             // One for each connect (S2d).
@@ -1271,7 +1271,7 @@ async fn v3_a_packet_of_one_mib_round_trips_and_one_byte_more_is_refused() {
     net.send(v3_message(2, &topic, MIB + 1)).expect("send");
     assert_eq!(
         published(&mut net, 2).await,
-        PublishResult::Rejected("MQTT 3.1.1 messages can be at most 1 MiB in this app.".into())
+        PublishResult::Invalid("MQTT 3.1.1 messages can be at most 1 MiB in this app.".into())
     );
     let nothing = tokio::time::timeout(Duration::from_secs(1), net.incoming.recv()).await;
     assert!(

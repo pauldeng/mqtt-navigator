@@ -167,8 +167,14 @@ pub enum PublishResult {
     Sent,
     /// QoS 1: PUBACK success (includes "no matching subscribers").
     Acknowledged,
-    /// QoS 1: PUBACK with an error reason, as text for the user.
+    /// QoS 1: PUBACK with an error reason, as text for the user. The broker refused the message.
     Rejected(String),
+    /// The app did not send the message, and a later try can pass: the net thread is not
+    /// connected, or a queue is full. The text is for the user.
+    Refused(String),
+    /// The app did not send the message, and no try can pass: the message breaks a rule of the
+    /// protocol or of the broker limit. The text is for the user.
+    Invalid(String),
     TimedOut,
     LostOnDisconnect,
 }
@@ -585,7 +591,7 @@ impl Net {
     /// A publish is checked first with [`crate::publish::validate_outgoing`] (and the broker's
     /// Maximum Packet Size, see [`Net::broker_max_packet`]). If the check fails, `send` returns
     /// `Ok(())`, does not queue the command, and gives [`Event::Published`] with
-    /// [`PublishResult::Rejected`] and the reason. The generation is the latest one that
+    /// [`PublishResult::Invalid`] and the reason. The generation is the latest one that
     /// [`Net::connect`] gave out.
     pub fn send(&self, cmd: Command) -> Result<(), SendError> {
         if let Command::Connect(config) = cmd {
@@ -604,7 +610,7 @@ impl Net {
                 .try_send(Event::Published {
                     generation: self.last_generation.load(Ordering::Relaxed),
                     op_id: o.op_id,
-                    result: PublishResult::Rejected(why),
+                    result: PublishResult::Invalid(why),
                 })
                 .map_err(|_| SendError::Full);
         }
@@ -1302,7 +1308,7 @@ fn reject(shared: &Shared, generation: u64, command: Command, why: &str) {
         Command::Publish(o) => shared.event(Event::Published {
             generation,
             op_id: o.op_id,
-            result: PublishResult::Rejected(why.into()),
+            result: PublishResult::Refused(why.into()),
         }),
         Command::Subscribe { filter, req, .. } => shared.event(Event::Subscribed {
             generation,
@@ -2069,7 +2075,7 @@ mod tests {
         match net.events.try_recv() {
             Ok(Event::Published {
                 op_id: 7,
-                result: PublishResult::Rejected(why),
+                result: PublishResult::Invalid(why),
                 ..
             }) => assert!(why.contains("wildcard"), "{why}"),
             other => panic!("unexpected {other:?}"),
@@ -2083,7 +2089,7 @@ mod tests {
             event,
             Some(Event::Published {
                 op_id: 8,
-                result: PublishResult::Rejected(_),
+                result: PublishResult::Refused(_),
                 ..
             })
         ));

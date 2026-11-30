@@ -730,7 +730,7 @@ async fn a_v5_publish_over_the_announced_maximum_packet_size_is_refused_before_t
             (1, PublishResult::Acknowledged),
             (
                 2,
-                PublishResult::Rejected(
+                PublishResult::Invalid(
                     "The message needs 4097 bytes. The broker accepts 4096 bytes at most.".into()
                 )
             ),
