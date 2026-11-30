@@ -60,6 +60,12 @@ pub enum Cmd {
     NewMessage,
     ComposerProperties,
     ComposerHistory,
+    /// Opens the Schedule dialog for the message in the composer.
+    ComposerSchedule,
+    SchedulePauseAll,
+    ScheduleResumeAll,
+    /// Asks, and then removes all scheduled jobs.
+    ScheduleRemoveAll,
     CloseComposer,
     /// The subscription in "Show only" (see `Facts::sub_qos`).
     SubQos(Qos),
@@ -133,6 +139,11 @@ pub struct Facts {
     /// The connection uses MQTT 5 (subscription options).
     pub v5: bool,
     pub composer_open: bool,
+    /// A scheduled job is Running or Waiting.
+    pub jobs_running: bool,
+    /// A scheduled job is Paused.
+    pub jobs_paused: bool,
+    pub jobs_any: bool,
 }
 
 /// One row of the table.
@@ -515,6 +526,30 @@ pub static COMMANDS: &[Entry] = &[
         "Composer: History…",
         Cmd::ComposerHistory,
         always,
+    ),
+    e(
+        "composer-schedule",
+        "Publish: Schedule…",
+        Cmd::ComposerSchedule,
+        |f| f.composer_open,
+    ),
+    e(
+        "schedule-pause-all",
+        "Schedule: Pause all",
+        Cmd::SchedulePauseAll,
+        |f| f.jobs_running,
+    ),
+    e(
+        "schedule-resume-all",
+        "Schedule: Resume all",
+        Cmd::ScheduleResumeAll,
+        |f| f.jobs_paused && !f.jobs_running,
+    ),
+    e(
+        "schedule-remove-all",
+        "Schedule: Remove all…",
+        Cmd::ScheduleRemoveAll,
+        |f| f.jobs_any,
     ),
     e(
         "close-composer",

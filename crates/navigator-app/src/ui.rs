@@ -5,6 +5,7 @@ mod commands;
 mod compose;
 mod details;
 mod profiles;
+mod schedule;
 use profiles::{choose_text, display_name, host_port};
 mod update;
 
@@ -279,6 +280,9 @@ fn may_allocate(
         Caller::Fallback => coalesced && last_frame.is_none_or(|f| now - f >= FRAME_STALL),
     }
 }
+
+/// The event task handles events for at most this long in one update.
+const EVENT_SLICE: Duration = Duration::from_millis(1);
 
 /// A merge of this many messages (about 7.7k a second at `COALESCE`) is a flood.
 const FLOOD_MSGS: u64 = 256;
@@ -1025,6 +1029,9 @@ pub struct Navigator {
     /// and this list stays as it was until `sub_list_sig` changes.
     sub_list: Entity<SubList>,
     sub_list_sig: u64,
+    /// The scheduled jobs and their task (see `ui/schedule.rs`).
+    sched: schedule::Sched,
+    sched_view: Entity<schedule::ScheduledList>,
     sub_input: Entity<InputState>,
     /// Error text under the subscribe input.
     sub_error: Option<String>,
@@ -1267,6 +1274,11 @@ impl Navigator {
                 cx.new(|_| SubList { app })
             },
             sub_list_sig: 0,
+            sched: schedule::Sched::new(cx),
+            sched_view: {
+                let app = cx.weak_entity();
+                cx.new(|_| schedule::ScheduledList { app })
+            },
             sub_input,
             sub_error: None,
             reconnected_at: None,
@@ -1353,8 +1365,9 @@ impl Navigator {
     }
 
     /// Cancels the connection. From now on no data of it is accepted (see [`GenGate`]).
-    fn cancel_connection(&mut self) {
+    fn cancel_connection(&mut self, cx: &mut Context<Self>) {
         self.net.disconnect();
+        self.sched_block(cx);
         self.gate.clear();
         // The gate drops the later statuses of the old connection. Its last status must not
         // stay on screen as "Connected".
@@ -2073,16 +2086,37 @@ impl Navigator {
         .detach();
     }
 
+    /// Handles the net events. The first event after a quiet time is handled at once. In a burst
+    /// (scheduled jobs make hundreds of results a second) the task waits for `COALESCE`, and then
+    /// handles all waiting events in one update, for at most `EVENT_SLICE`, with one drain signal.
     fn spawn_events(
         mut rx: tokio::sync::mpsc::Receiver<Event>,
         drained: navigator_core::net::EventsDrained,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            while let Some(ev) = rx.recv().await {
-                // The event left the log: the net thread may have room to send more.
+            let mut last: Option<Instant> = None;
+            while let Some(first) = rx.recv().await {
+                if let Some(wait) = last.and_then(|t| coalesce_wait(t.elapsed())) {
+                    cx.background_executor().timer(wait).await;
+                }
+                last = Some(Instant::now());
+                let handled = this.update(cx, |v, cx| {
+                    let start = Instant::now();
+                    v.apply_event(first, cx);
+                    while start.elapsed() < EVENT_SLICE
+                        && let Ok(ev) = rx.try_recv()
+                    {
+                        v.apply_event(ev, cx);
+                    }
+                    // One pane sync, one scheduler restart and one redraw for the whole batch.
+                    v.sync_details(cx);
+                    v.sched_flush(cx);
+                    cx.notify();
+                });
+                // The events left the log: the net thread may have room to send more.
                 drained.notify();
-                if this.update(cx, |v, cx| v.on_event(ev, cx)).is_err() {
+                if handled.is_err() {
                     break;
                 }
             }
@@ -2090,7 +2124,17 @@ impl Navigator {
         .detach();
     }
 
+    /// One net event, and the pane sync of it (the tests call this).
+    #[cfg(test)]
     fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+        self.apply_event(ev, cx);
+        self.sync_details(cx);
+        self.sched_flush(cx);
+        cx.notify();
+    }
+
+    /// One net event. The caller syncs the details pane: a batch does it once.
+    fn apply_event(&mut self, ev: Event, cx: &mut Context<Self>) {
         let g = match &ev {
             Event::Reconnected { generation, .. }
             | Event::Subscribed { generation, .. }
@@ -2111,18 +2155,15 @@ impl Navigator {
             let status = status_from_result(result.clone());
             let text = status_text(&status);
             self.store.set_send_status(*op_id, status);
+            // Also a result of an older connection: its publish was in flight.
+            self.sched_result(*op_id, result, cx);
             // The line shows the newest send only. A late result of an older send is ignored.
             if self.last_result.as_ref().is_some_and(|(id, _)| id == op_id) {
                 self.last_result = Some((*op_id, text));
             }
-            // The details of a sent row show its result.
-            self.sync_details(cx);
         }
         if !self.accept(g) {
-            // A late send result changed its row and maybe the result line: draw again.
-            if matches!(ev, Event::Published { .. }) {
-                cx.notify();
-            }
+            // The result of an older connection changed its row. The batch draws it.
             return;
         }
         match ev {
@@ -2158,7 +2199,6 @@ impl Navigator {
                 self.subs.on_unsubscribed(&filter, result);
             }
         }
-        cx.notify();
     }
 
     fn spawn_status(mut rx: tokio::sync::watch::Receiver<Status>, cx: &mut Context<Self>) {
@@ -2177,6 +2217,7 @@ impl Navigator {
                             v.details.clear();
                         }
                         v.status = status;
+                        v.sched_connection(cx);
                         cx.notify();
                     }
                 });
@@ -2197,6 +2238,7 @@ impl Navigator {
         // "Cancel" while a Connect has no status yet: the net thread may not have read it.
         if self.gate.outstanding(self.status.generation) {
             self.net.disconnect();
+            self.sched_block(cx);
             self.gate.clear();
             self.status = Status::default();
             cx.notify();
@@ -2204,7 +2246,8 @@ impl Navigator {
         }
         match self.status.state {
             ConnState::Connected | ConnState::Connecting | ConnState::Reconnecting { .. } => {
-                self.net.disconnect()
+                self.net.disconnect();
+                self.sched_block(cx);
             }
             ConnState::Disconnecting => {}
             ConnState::Disconnected | ConnState::Failed(_) => self.connect(window, cx),
@@ -3062,7 +3105,7 @@ impl Navigator {
             .into_any_element()
     }
 
-    fn render_subs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_subs(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         // The QoS of the next subscription: a small menu at the end of the input.
         let (current, weak) = (self.sub_qos, cx.entity().downgrade());
@@ -3144,6 +3187,13 @@ impl Navigator {
             .when_some(self.sub_error.clone(), |d, e| {
                 d.child(div().px_2().text_xs().text_color(theme.danger).child(e))
             })
+            // The jobs, under the subscriptions. Their height is the rows, up to a part of the
+            // window: a cached view takes no height from its content.
+            .children(self.sched_height(window).map(|h| {
+                self.sched_view
+                    .clone()
+                    .cached(StyleRefinement::default().w_full().h(h))
+            }))
     }
 
     /// The rows of the subscription list. `SubList` draws it.
@@ -4112,6 +4162,7 @@ impl Navigator {
                             .child("dropped"),
                     )
                 })
+                .children(self.sched_status_button(cx))
                 .child(details_button),
         )
     }
@@ -4177,6 +4228,10 @@ impl Render for Navigator {
             self.sub_list_sig = sig;
             let list = self.sub_list.clone();
             cx.defer_in(window, move |_, _, cx| list.update(cx, |_, cx| cx.notify()));
+        }
+        if self.sched_sig_changed(cx.theme()) {
+            let view = self.sched_view.clone();
+            cx.defer_in(window, move |_, _, cx| view.update(cx, |_, cx| cx.notify()));
         }
         if self.resize_settled_at.is_none() {
             self.resize_settled_at = Some(Instant::now() + RESIZE_SETTLE);
@@ -4264,7 +4319,7 @@ impl Render for Navigator {
                                 .size(limits.left.0)
                                 .size_range(limits.left.1..limits.left.2)
                                 .fixed()
-                                .child(self.render_subs(cx)),
+                                .child(self.render_subs(window, cx)),
                         )
                         .child(
                             resizable_panel()

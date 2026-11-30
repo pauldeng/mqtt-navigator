@@ -545,6 +545,9 @@ impl Navigator {
                 .show_only_sub()
                 .is_some_and(|s| matches!(s.state, SubState::Failed(_))),
             v5: self.composer_protocol() == Protocol::V5,
+            jobs_running: self.sched.jobs.active() > 0,
+            jobs_paused: self.sched.jobs.any_paused(),
+            jobs_any: !self.sched.jobs.list.is_empty(),
         }
     }
 }

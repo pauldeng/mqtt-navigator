@@ -65,6 +65,17 @@ fn wait(
     }
 }
 
+/// Lets `d` of real time pass: the test clock moves on, and the executor and the net thread run.
+fn pass_time(cx: &mut VisualTestContext, d: Duration) {
+    cx.executor().allow_parking();
+    let end = Instant::now() + d;
+    while Instant::now() < end {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A real mouse click in the middle of the element that has this debug selector.
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx
@@ -129,7 +140,17 @@ fn subscribe(cx: &mut VisualTestContext, nav: &Entity<Navigator>, f: &str) {
 
 /// Opens the window with a saved profile for the test Mosquitto, and clicks Connect.
 fn start(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Navigator>) {
-    let (mut cx, nav) = open(cx);
+    start_on(cx, 18830, false)
+}
+
+/// `start` for another port of the test brokers (18860: Receive Maximum 2) and with MQTT 5 if
+/// `v5` (the CONNACK facts of the broker, such as its Receive Maximum, come with MQTT 5 only).
+fn start_on(
+    cx: &mut TestAppContext,
+    port: u16,
+    v5: bool,
+) -> (VisualTestContext, Entity<Navigator>) {
+    let (mut cx, nav) = open_on(cx, port, v5);
     click(&mut cx, "connect");
     wait(&mut cx, "connection", |cx| {
         nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
@@ -139,6 +160,10 @@ fn start(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Navigator>) {
 
 /// Opens the window with a saved profile for the test Mosquitto. It does not connect.
 fn open(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Navigator>) {
+    open_on(cx, 18830, false)
+}
+
+fn open_on(cx: &mut TestAppContext, port: u16, v5: bool) -> (VisualTestContext, Entity<Navigator>) {
     // An in-memory keyring: the test never reads the keyring of the user.
     // The net thread wakes tasks of the UI at any time. The test must not stop it.
     cx.executor().allow_parking();
@@ -150,7 +175,12 @@ fn open(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Navigator>) {
     let profile = Profile {
         name: "gui round trip".into(),
         host: "localhost".into(),
-        port: 18830,
+        port,
+        protocol: if v5 {
+            navigator_core::net::Protocol::V5
+        } else {
+            Profile::default().protocol
+        },
         transport: Transport::Tcp,
         client_id: format!("nav-gui-{}", Uuid::new_v4()),
         // The default profile subscribes to `#`. The tests subscribe by themselves.
@@ -2409,5 +2439,292 @@ fn clear_keeps_the_broker_state_and_ignores_what_came_before_it(cx: &mut TestApp
         assert!(
             matches!(v.store.list_row(0), Some(RowView::Reconnected { at, .. }) if at == after)
         );
+    });
+}
+
+/// Types a topic and a payload in the composer, without a Publish.
+fn fill_composer(cx: &mut VisualTestContext, topic: &str, text: &str) {
+    cx.simulate_keystrokes("secondary-shift-n");
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input(topic);
+    cx.simulate_keystrokes("tab secondary-a");
+    cx.simulate_input(text);
+}
+
+/// Schedule dialog to job to Scheduled row to Remove, with the window only. It needs no broker:
+/// a job that starts offline waits.
+#[gpui_kit::test]
+fn the_schedule_dialog_starts_a_job_that_shows_as_a_row_and_remove_all_ends_it(
+    cx: &mut TestAppContext,
+) {
+    use crate::schedule::State;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    // No job: no section, no status bar button, and no task.
+    assert!(cx.debug_bounds("scheduled-status").is_none());
+    fill_composer(cx, "sched/gui", "hello");
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Publish: Schedule");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    // 0 s is under the minimum: Enter keeps the dialog open and starts nothing.
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("0");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(nav.read_with(cx, |v, _| v.sched.jobs.list.is_empty()));
+    assert!(
+        cx.debug_bounds("schedule-start").is_some(),
+        "the dialog closed"
+    );
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("5");
+    click(cx, "schedule-start");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("schedule-start").is_none(),
+        "the dialog stays"
+    );
+    nav.read_with(cx, |v, _| {
+        let jobs = &v.sched.jobs.list;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].out.topic, "sched/gui");
+        assert_eq!(jobs[0].interval, Duration::from_secs(5));
+        // Offline: the job waits, and no task runs for it.
+        assert_eq!(jobs[0].state, State::Waiting);
+        assert!(v.sched.jobs.next_wake().is_none());
+    });
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("job-1").is_some(),
+        "no row in the Scheduled section"
+    );
+    assert!(
+        cx.debug_bounds("scheduled-status").is_some(),
+        "no status bar button"
+    );
+    click(cx, "scheduled-status");
+
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Schedule: Remove all");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    nav.read_with(cx, |v, _| {
+        assert!(v.sched.jobs.list.is_empty());
+        assert!(
+            v.sched.task.is_none(),
+            "a scheduler task runs without a job"
+        );
+    });
+    assert!(cx.debug_bounds("job-1").is_none());
+    assert!(cx.debug_bounds("scheduled-status").is_none());
+}
+
+/// One job at the fastest interval against Mosquitto: every tick is a Sent row with a result, the
+/// gap is about 100 ms, a disconnect makes the job wait (nothing is sent or queued), a reconnect
+/// continues it, "Stop after" 3 stops at exactly 3, and with no job left no task runs.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_scheduled_job_publishes_at_its_interval_waits_through_a_reconnect_and_stops_after_n(
+    cx: &mut TestAppContext,
+) {
+    use crate::composer::Draft;
+    use crate::schedule::State;
+    use navigator_core::Qos;
+    use navigator_core::store::SendStatus;
+    // MQTT 5: the broker window comes from the CONNACK (Mosquitto: Receive Maximum 20).
+    let (mut cx, nav) = start_on(cx, 18830, true);
+    let cx = &mut cx;
+    let topic = format!("sched/{}", rid());
+    let draft = |topic: &str, qos| Draft {
+        topic: topic.into(),
+        payload: "tick".into(),
+        qos,
+        ..Draft::default()
+    };
+    // The send times and the results of the Sent rows of a topic.
+    let sent = |cx: &mut VisualTestContext, topic: &str| -> Vec<(std::time::SystemTime, bool)> {
+        nav.read_with(cx, |v, _| {
+            let mut out: Vec<_> = (0..v.store.list_len())
+                .filter_map(|i| match v.store.list_row(i)? {
+                    RowView::Message {
+                        topic: t,
+                        msg,
+                        direction: Direction::Sent,
+                        status,
+                        ..
+                    } if t == topic => Some((
+                        msg.received_at,
+                        matches!(status, Some(SendStatus::Sent | SendStatus::Acknowledged)),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            out.sort();
+            out
+        })
+    };
+    subscribe(cx, &nav, &topic);
+    let id = nav
+        .update(cx, |v, cx| {
+            v.sched_start(
+                draft(&topic, Qos::AtMostOnce),
+                Duration::from_millis(100),
+                None,
+                false,
+                cx,
+            )
+        })
+        .expect("start");
+    wait(cx, "20 ticks", |cx| sent(cx, &topic).len() >= 20);
+    let rows = sent(cx, &topic);
+    let gap = rows
+        .last()
+        .expect("rows")
+        .0
+        .duration_since(rows[0].0)
+        .expect("time order")
+        / (rows.len() as u32 - 1);
+    assert!(
+        gap > Duration::from_millis(90) && gap < Duration::from_millis(130),
+        "the mean gap is {gap:?}"
+    );
+    // Every row but the newest has its result.
+    assert!(
+        rows[..rows.len() - 1].iter().all(|r| r.1),
+        "a row has no result: {rows:?}"
+    );
+    nav.read_with(cx, |v, _| {
+        let j = v.sched.jobs.get(id).expect("job");
+        assert_eq!(j.state, State::Running);
+        assert_eq!((j.counts.rejected, j.counts.unknown), (0, 0));
+    });
+
+    // A disconnect: the job waits and nothing goes out.
+    click(cx, "connect");
+    wait(cx, "disconnect", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
+    });
+    nav.read_with(cx, |v, _| {
+        assert_eq!(v.sched.jobs.get(id).expect("job").state, State::Waiting);
+        assert!(
+            v.sched.jobs.next_wake().is_none(),
+            "a task waits for a Waiting job"
+        );
+    });
+    let offline = sent(cx, &topic).len();
+    pass_time(cx, Duration::from_millis(600));
+    assert_eq!(
+        sent(cx, &topic).len(),
+        offline,
+        "a job published while offline"
+    );
+    // The reconnect continues the job.
+    click(cx, "connect");
+    wait(cx, "more ticks", |cx| sent(cx, &topic).len() >= offline + 5);
+    assert_eq!(
+        nav.read_with(cx, |v, _| v.sched.jobs.get(id).expect("job").state.clone()),
+        State::Running
+    );
+
+    // "Stop after" 3 stops at exactly 3.
+    let limited = format!("{topic}/n");
+    let n_id = nav
+        .update(cx, |v, cx| {
+            v.sched_start(
+                draft(&limited, Qos::AtLeastOnce),
+                Duration::from_millis(100),
+                Some(3),
+                false,
+                cx,
+            )
+        })
+        .expect("start");
+    wait(cx, "Finished", |cx| {
+        nav.read_with(cx, |v, _| {
+            v.sched.jobs.get(n_id).expect("job").state == State::Finished
+        })
+    });
+    pass_time(cx, Duration::from_millis(400));
+    assert_eq!(sent(cx, &limited).len(), 3);
+    assert_eq!(
+        nav.read_with(cx, |v, _| v.sched.jobs.get(n_id).expect("job").counts.sent),
+        3
+    );
+
+    // The QoS 1 cap of the jobs follows the Receive Maximum of the broker: min(4, 20 / 2).
+    assert_eq!(nav.read_with(cx, |v, _| v.sched.jobs.qos1_cap), 4);
+    // With no job left, no task runs.
+    nav.update(cx, |v, cx| v.sched_clear(cx));
+    nav.read_with(cx, |v, _| {
+        assert!(v.sched.task.is_none() && v.sched.jobs.next_wake().is_none());
+    });
+}
+
+/// Mosquitto with Receive Maximum 2 (port 18860): the QoS 1 cap of the jobs follows it (1: half of
+/// the window), ticks that find no place are skipped and counted, no job stops, and a manual
+/// publish still gets its result. The unit tests of `schedule.rs` cover the cap itself, also with
+/// removed and replaced jobs.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn scheduled_qos_1_publishes_keep_to_half_of_a_small_broker_window(cx: &mut TestAppContext) {
+    use crate::composer::Draft;
+    use navigator_core::Qos;
+    let (mut cx, nav) = open_on(cx, 18860, true);
+    let cx = &mut cx;
+    let topic = format!("sched-rm/{}", rid());
+    let start_jobs = |cx: &mut VisualTestContext, nav: &Entity<Navigator>, n: usize| {
+        for i in 0..n {
+            let d = Draft {
+                topic: format!("{topic}/{i}"),
+                payload: "x".into(),
+                qos: Qos::AtLeastOnce,
+                ..Draft::default()
+            };
+            nav.update(cx, |v, cx| {
+                v.sched_start(d, Duration::from_millis(100), None, false, cx)
+            })
+            .expect("start");
+        }
+    };
+    click(cx, "connect");
+    wait(cx, "connection", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+    });
+    start_jobs(cx, &nav, 8);
+    // Eight jobs that are due together: the cap lets one publish go out, and the rest is skipped.
+    let run = |cx: &mut VisualTestContext| pass_time(cx, Duration::from_millis(1500));
+    run(cx);
+    // New jobs after the old ones were removed.
+    nav.update(cx, |v, cx| v.sched_clear(cx));
+    start_jobs(cx, &nav, 8);
+    run(cx);
+    nav.read_with(cx, |v, _| {
+        // The CONNACK says Receive Maximum 2: one QoS 1 publish of the jobs at a time.
+        let rm = v.details.current(&v.status).and_then(|d| d.v5.as_ref());
+        assert_eq!(rm.map(|d| d.receive_max), Some(2));
+        assert_eq!(v.sched.jobs.qos1_cap, 1);
+        let c: Vec<_> = v.sched.jobs.list.iter().map(|j| j.counts).collect();
+        assert!(
+            c.iter().map(|c| c.sent).sum::<u64>() > 0,
+            "nothing was sent: {c:?}"
+        );
+        assert!(
+            c.iter().map(|c| c.skipped).sum::<u64>() > 0,
+            "no tick was skipped: {c:?}"
+        );
+        assert!(c.iter().all(|c| c.rejected == 0 && c.unknown == 0), "{c:?}");
+    });
+    // A manual publish still gets its result.
+    publish(cx, &format!("{topic}/manual"), "m", true);
+    wait(cx, "the result of the manual publish", |cx| {
+        nav.read_with(cx, |v, _| {
+            v.last_result
+                .as_ref()
+                .is_some_and(|(_, t)| t.starts_with("Sent") || t.starts_with("Acknowledged"))
+        })
     });
 }

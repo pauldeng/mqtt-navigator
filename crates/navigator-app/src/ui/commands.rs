@@ -92,6 +92,13 @@ impl Navigator {
             Cmd::NewMessage => self.comp.update(cx, |c, cx| c.open_composer(window, cx)),
             Cmd::ComposerProperties => self.comp.update(cx, |c, cx| c.open_properties(window, cx)),
             Cmd::ComposerHistory => self.comp.update(cx, |c, cx| c.open_history(window, cx)),
+            Cmd::ComposerSchedule => {
+                let d = self.comp.read(cx).read_draft(cx);
+                self.open_schedule_dialog(d, window, cx)
+            }
+            Cmd::SchedulePauseAll => self.sched_pause_all(cx),
+            Cmd::ScheduleResumeAll => self.sched_resume_all(cx),
+            Cmd::ScheduleRemoveAll => self.confirm_remove_all_jobs(window, cx),
             Cmd::CloseComposer => self.comp.update(cx, |c, cx| c.close_composer(window, cx)),
             Cmd::SubQos(_) | Cmd::SubOptions | Cmd::SubRetry | Cmd::SubRemove => {
                 self.run_sub_cmd(cmd, window, cx)

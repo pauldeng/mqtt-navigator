@@ -219,6 +219,8 @@ pub struct ConnectionSheet {
     will_binary: Option<Vec<u8>>,
     clear_password: bool,
     clear_passphrase: bool,
+    /// The active profile of the window and its scheduled jobs. A delete of that profile stops them.
+    active_jobs: Option<(Uuid, usize)>,
     advanced: bool,
     /// The collapsed "Client certificate" section (certificate, key, passphrase).
     client_cert_open: bool,
@@ -381,6 +383,7 @@ impl ConnectionSheet {
             will_binary: None,
             clear_password: false,
             clear_passphrase: false,
+            active_jobs: None,
             advanced: false,
             client_cert_open: false,
             errors: Vec::new(),
@@ -904,14 +907,30 @@ impl ConnectionSheet {
         }
     }
 
+    /// The active profile of the window and how many scheduled jobs it has (for the question of a
+    /// delete).
+    pub fn set_jobs(&mut self, active: Option<Uuid>, jobs: usize) {
+        self.active_jobs = active.map(|id| (id, jobs));
+    }
+
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (id, name) = (self.origin.id, self.baseline.name.clone());
+        let jobs = self
+            .active_jobs
+            .filter(|(active, _)| *active == id)
+            .map_or(0, |(_, n)| n);
         let entity = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let entity = entity.clone();
             alert
                 .title(format!("Delete connection {name}?"))
-                .description("The saved password and key passphrase are removed too.")
+                .description(match jobs {
+                    0 => "The saved password and key passphrase are removed too.".to_string(),
+                    n => format!(
+                        "The saved password and key passphrase are removed too. {}",
+                        crate::schedule::jobs_stop_text(n)
+                    ),
+                })
                 .confirm()
                 .ok_text("Delete")
                 .ok_variant(ButtonVariant::Danger)
