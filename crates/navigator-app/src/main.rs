@@ -16,6 +16,7 @@ mod logging;
 mod messages;
 mod palette;
 mod persist;
+mod schedule;
 mod secrets;
 mod themes;
 mod ui;
@@ -25,7 +26,7 @@ use navigator_core::Qos;
 use navigator_core::net::{ConnectConfig, Protocol, Transport};
 use navigator_core::settings::{self, Load};
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Trash]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Trash, Timer]);
 
 /// The default icons of gpui-kit and the icons that only this app uses. `Assets::load` fails for
 /// a path that it does not have, so the extra icons come first (they return `None` for others).

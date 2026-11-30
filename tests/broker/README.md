@@ -8,7 +8,7 @@ These files start real brokers in Docker: Mosquitto 2.x, EMQX and HiveMQ CE. The
 tests/broker/up.sh && cargo test -p navigator-core --features broker-tests --test net_mosquitto --test broker_matrix --test broker_compat --test net_keepalive_tasks --test net_system_ca && tests/broker/down.sh
 ```
 
-The GUI test (`crates/navigator-app/src/ui/gui_round_trip.rs`) needs only Mosquitto on port 18830. It clicks Connect, subscribes to `hello/world`, publishes a random text with the composer and waits for the Received row:
+The GUI tests (`crates/navigator-app/src/ui/gui_round_trip.rs`) need only Mosquitto, on ports 18830 and 18860 (`up.sh mosquitto` starts both). The basic test clicks Connect, subscribes to `hello/world`, publishes a random text with the composer and waits for the Received row:
 
 ```bash
 tests/broker/up.sh mosquitto && cargo test -p navigator-app --features broker-tests gui_round_trip && tests/broker/down.sh

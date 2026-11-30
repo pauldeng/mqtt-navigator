@@ -73,8 +73,17 @@ pub(super) fn choose_text(connections: usize) -> &'static str {
 
 /// A Save of a new connection makes it active only when nothing is live or on its way: the
 /// state is Disconnected or Failed, no keyring read is pending and no Connect is outstanding.
-pub(super) fn save_selects(is_new: bool, state: &ConnState, connecting: bool) -> bool {
-    is_new && !connecting && matches!(state, ConnState::Disconnected | ConnState::Failed(_))
+/// It never does while jobs exist: a save must not stop them without a question.
+pub(super) fn save_selects(
+    is_new: bool,
+    state: &ConnState,
+    connecting: bool,
+    has_jobs: bool,
+) -> bool {
+    is_new
+        && !connecting
+        && !has_jobs
+        && matches!(state, ConnState::Disconnected | ConnState::Failed(_))
 }
 
 impl Navigator {
@@ -395,7 +404,9 @@ impl Navigator {
     /// results.
     fn clear_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.banner_closed = false;
-        self.cancel_connection();
+        self.cancel_connection(cx);
+        // The jobs belong to the profile.
+        self.sched_clear(cx);
         self.clear_messages(false, cx);
         self.reconnected_at = None;
         self.last_result = None;
@@ -496,7 +507,10 @@ impl Navigator {
         let Some(target) = self.find_profile(id).map(display_name) else {
             return;
         };
-        if !self.is_live() {
+        let live = self.is_live();
+        // A reconnect to the same profile keeps the jobs.
+        let jobs = if same { 0 } else { self.sched.jobs.list.len() };
+        if !live && jobs == 0 {
             if same {
                 self.connect(window, cx);
             } else {
@@ -514,10 +528,18 @@ impl Navigator {
             alert
                 .title(if same {
                     format!("Reconnect to {target}?")
-                } else {
+                } else if live {
                     format!("Disconnect from {from} and connect to {target}?")
+                } else {
+                    format!("Switch to {target}?")
                 })
-                .description(format!("Messages from {from} are removed."))
+                .description(match jobs {
+                    0 => format!("Messages from {from} are removed."),
+                    n => format!(
+                        "Messages from {from} are removed. {}",
+                        crate::schedule::jobs_stop_text(n)
+                    ),
+                })
                 .confirm()
                 .ok_text(if same {
                     "Reconnect"
@@ -526,7 +548,8 @@ impl Navigator {
                 })
                 .cancel_text("Cancel")
                 .on_ok(move |_, window, cx| {
-                    weak.update(cx, |v, cx| v.switch_to(id, true, window, cx))
+                    // A switch while live connects. A switch while not live only selects.
+                    weak.update(cx, |v, cx| v.switch_to(id, live || connect, window, cx))
                         .ok();
                     true
                 })
@@ -542,7 +565,7 @@ impl Navigator {
         if same {
             // A reconnect of the same profile keeps its data (ui-design §3): only the old
             // connection goes. Its late data has an old generation, so the gate drops it.
-            self.cancel_connection();
+            self.cancel_connection(cx);
         } else {
             // `clear_data` disconnects: the old broker must not stay connected while the
             // keyring answers, and a Connect that has no status yet must not reach the new
@@ -709,6 +732,9 @@ impl Navigator {
             v.on_sheet_event(ev.clone(), window, cx);
         })
         .detach();
+        let active = self.profile.as_ref().map(|p| p.id);
+        let jobs = self.sched.jobs.list.len();
+        sheet.update(cx, |s, _| s.set_jobs(active, jobs));
         self.sheet = Some(sheet.downgrade());
         ConnectionSheet::open(&sheet, true, window, cx);
     }
@@ -752,6 +778,7 @@ impl Navigator {
             !self.settings.profiles.iter().any(|p| p.id == id),
             &self.status.state,
             self.connecting(),
+            !self.sched.jobs.list.is_empty(),
         );
         match self.settings.profiles.iter_mut().find(|p| p.id == id) {
             Some(slot) => {
@@ -1101,11 +1128,11 @@ mod tests {
     fn save_selects_a_new_connection_only_when_idle() {
         let idle = [ConnState::Disconnected, ConnState::Failed("x".into())];
         for s in &idle {
-            assert!(save_selects(true, s, false));
+            assert!(save_selects(true, s, false, false));
             // A pending keyring read or an outstanding Connect.
-            assert!(!save_selects(true, s, true));
+            assert!(!save_selects(true, s, true, false));
             // An edit of a saved connection.
-            assert!(!save_selects(false, s, false));
+            assert!(!save_selects(false, s, false, false));
         }
         let busy = [
             ConnState::Connected,
@@ -1117,7 +1144,7 @@ mod tests {
             ConnState::Disconnecting,
         ];
         for s in &busy {
-            assert!(!save_selects(true, s, false));
+            assert!(!save_selects(true, s, false, false));
         }
     }
 }

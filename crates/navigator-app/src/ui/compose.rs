@@ -13,6 +13,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use navigator_core::decode;
+use navigator_core::net::Outgoing;
 use navigator_core::publish::{validate_outgoing, validate_v3_size};
 
 use super::*;
@@ -1033,6 +1034,23 @@ impl ComposerPane {
         });
     }
 
+    /// "Schedule…": opens the dialog for the message that the composer holds now.
+    pub(super) fn open_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (d, nav) = (self.read_draft(cx), self.nav.clone());
+        // The menu closes first. The dialog then reads no pane that is in an update.
+        window.defer(cx, move |window, cx| {
+            nav.update(cx, |v, cx| v.open_schedule_dialog(d, window, cx))
+                .ok();
+        });
+    }
+
+    /// A message of a scheduled job that "Run now" sent goes to the Sent list. The draft in the
+    /// composer does not change.
+    pub(super) fn record_sent(&mut self, d: Draft, cx: &mut Context<Self>) {
+        self.model.history.record_sent(d);
+        cx.notify();
+    }
+
     /// Beautify (`pretty`) or Minify the JSON payload. The work runs in the background. A result
     /// for text that the user has changed since is dropped.
     pub(super) fn format_json(
@@ -1292,6 +1310,7 @@ impl ComposerPane {
                         .disabled(!convertible),
                     )
                     .separator()
+                    .item(item("Schedule…", |v, w, cx| v.open_schedule(w, cx)))
                     .item(item("History…", |v, w, cx| v.open_history(w, cx)));
                 if v5 {
                     menu = menu.item(
@@ -1955,6 +1974,28 @@ impl Navigator {
         self.comp.update(cx, |c, cx| c.published(d, result, cx));
     }
 
+    /// The message of `d` for the connection now, checked with the core rules. An MQTT 3.1.1
+    /// message has no properties: the hidden fields must not block it.
+    pub(super) fn checked_outgoing(&self, d: &Draft, op_id: u64) -> Result<Outgoing, String> {
+        let v3 = self.composer_protocol() == Protocol::V311;
+        // Only MQTT 3.1.1 changes the draft, so only it copies it.
+        let mut dropped;
+        let wire = if v3 {
+            dropped = d.clone();
+            dropped.drop_properties();
+            &dropped
+        } else {
+            d
+        };
+        wire.to_outgoing(op_id).and_then(|o| {
+            validate_outgoing(&o, self.net.broker_max_packet())?;
+            if v3 {
+                validate_v3_size(&o, NetLimits::default().max_packet)?;
+            }
+            Ok(o)
+        })
+    }
+
     /// Checks `d` with the core rules, sends it and records it in the list. The error text is
     /// for the caller to show.
     pub(super) fn publish_draft(
@@ -1962,41 +2003,38 @@ impl Navigator {
         d: &Draft,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let op_id = self.next_op;
-        let v3 = self.composer_protocol() == Protocol::V311;
-        // An MQTT 3.1.1 message has no properties. The hidden fields must not block it.
-        let mut wire = d.clone();
-        if v3 {
-            wire.drop_properties();
-        }
-        let out = wire.to_outgoing(op_id).and_then(|o| {
-            validate_outgoing(&o, self.net.broker_max_packet())?;
-            if v3 {
-                validate_v3_size(&o, NetLimits::default().max_packet)?;
-            }
-            Ok(o)
-        })?;
-        self.next_op += 1;
-        let sent = self.net.send(Command::Publish(Box::new(out.clone())));
-        if sent.is_ok() {
-            // The list row shows the progress. The broker sends the message back as a
-            // normal received message if a subscription matches.
-            self.capture_anchor();
-            self.store.record_sent(
-                op_id,
-                &out.topic,
-                out.payload,
-                out.qos,
-                out.retain,
-                out.props,
-                SystemTime::now(),
-                self.conn_protocol,
-            );
-            self.restore_anchor();
+        let out = self.checked_outgoing(d, 0)?;
+        self.capture_anchor();
+        let sent = self.publish_outgoing(out);
+        self.restore_anchor();
+        if let Ok(op_id) = sent {
             self.last_result = Some((op_id, status_text(&SendStatus::Sending)));
         }
         cx.notify();
-        sent.map_err(|e| send_error_text(e).to_string())
+        sent.map(|_| ()).map_err(|e| send_error_text(e).to_string())
+    }
+
+    /// Sends a checked message with a new `op_id`. On success it records the row and returns the
+    /// `op_id`. It does not change the anchor of the list, the notify or the result line of a
+    /// scheduled publish: the caller does that once for a batch.
+    pub(super) fn publish_outgoing(&mut self, mut out: Outgoing) -> Result<u64, SendError> {
+        let op_id = self.next_op;
+        out.op_id = op_id;
+        self.next_op += 1;
+        self.net.send(Command::Publish(Box::new(out.clone())))?;
+        // The list row shows the progress. The broker sends the message back as a normal
+        // received message if a subscription matches.
+        self.store.record_sent(
+            op_id,
+            &out.topic,
+            out.payload,
+            out.qos,
+            out.retain,
+            out.props,
+            SystemTime::now(),
+            self.conn_protocol,
+        );
+        Ok(op_id)
     }
 }
 
