@@ -4,6 +4,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-02
+
 ### Added
 
 - **Schedule…** in the composer **⋯** menu and the command palette (**Publish: Schedule…**): publish the message of the composer every 100 ms to 24 h, with an optional **Stop after** N messages. The **Scheduled** section of the left pane shows each job with its state, its counts and its next time. A job can pause, resume, run now, open in the composer, change its schedule and be removed. The status bar shows "N scheduled". A job waits while the connection is down. After a reconnect it goes on with the next time and does not send the times that it missed. Jobs live for the session only. A switch to another connection asks first when jobs exist.
@@ -310,7 +312,8 @@ First version.
 - The `ms-mqtt-client` library has no limit for the packet size. The app uses a local patch.
 - Software rendering is only partly tested. On Linux the app starts with the Mesa lavapipe driver. Windows WARP, virtual machines and remote desktops are not tested.
 
-[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.9...HEAD
+[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.10...HEAD
+[0.2.10]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.6...v0.2.7
