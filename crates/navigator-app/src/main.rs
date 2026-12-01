@@ -7,6 +7,7 @@
 
 mod composer;
 mod connections;
+mod cron;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod diagnostics;

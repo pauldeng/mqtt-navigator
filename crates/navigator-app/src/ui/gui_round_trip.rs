@@ -2505,7 +2505,7 @@ fn the_schedule_dialog_starts_a_job_that_shows_as_a_row_and_remove_all_ends_it(
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].out.topic, "sched/gui");
         assert_eq!(jobs[0].draft.payload, "{\n  \"a\": 1\n}");
-        assert_eq!(jobs[0].interval, Duration::from_secs(5));
+        assert_eq!(jobs[0].schedule.every(), Some(Duration::from_secs(5)));
         // Offline: the job waits, and no task runs for it.
         assert_eq!(jobs[0].state, State::Waiting);
         assert!(v.sched.jobs.next_wake().is_none());
@@ -2588,7 +2588,7 @@ fn a_scheduled_job_publishes_at_its_interval_waits_through_a_reconnect_and_stops
         .update(cx, |v, cx| {
             v.sched_start(
                 draft(&topic, Qos::AtMostOnce),
-                Duration::from_millis(100),
+                crate::schedule::Schedule::Every(Duration::from_millis(100)),
                 None,
                 false,
                 cx,
@@ -2652,7 +2652,7 @@ fn a_scheduled_job_publishes_at_its_interval_waits_through_a_reconnect_and_stops
         .update(cx, |v, cx| {
             v.sched_start(
                 draft(&limited, Qos::AtLeastOnce),
-                Duration::from_millis(100),
+                crate::schedule::Schedule::Every(Duration::from_millis(100)),
                 Some(3),
                 false,
                 cx,
@@ -2721,7 +2721,13 @@ fn scheduled_qos_1_publishes_keep_to_half_of_a_small_broker_window(cx: &mut Test
                 ..Draft::default()
             };
             nav.update(cx, |v, cx| {
-                v.sched_start(d, Duration::from_millis(100), None, false, cx)
+                v.sched_start(
+                    d,
+                    crate::schedule::Schedule::Every(Duration::from_millis(100)),
+                    None,
+                    false,
+                    cx,
+                )
             })
             .expect("start");
         }
@@ -2763,4 +2769,201 @@ fn scheduled_qos_1_publishes_keep_to_half_of_a_small_broker_window(cx: &mut Test
                 .is_some_and(|(_, t)| t.starts_with("Sent") || t.starts_with("Acknowledged"))
         })
     });
+}
+
+/// Opens the Schedule dialog on the Cron tab, with a message in the composer.
+fn open_cron_dialog(cx: &mut VisualTestContext, topic: &str) {
+    fill_composer(cx, topic, "tick");
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Publish: Schedule");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    // The tabs are one element: the right half is Cron.
+    let b = cx.debug_bounds("schedule-kind").expect("the tabs");
+    cx.simulate_click(
+        gpui_kit::point(b.origin.x + b.size.width * 0.75, b.center().y),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    draw_twice(cx);
+}
+
+/// Puts text on the clipboard and clicks Paste.
+fn paste_expression(cx: &mut VisualTestContext, text: &str) {
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.to_string()));
+    click(cx, "cron-paste");
+    cx.run_until_parked();
+    draw_twice(cx);
+}
+
+/// Waits until the dialog shows the times of the current fields.
+fn wait_for_times(cx: &mut VisualTestContext) {
+    wait(cx, "the next times", |cx| {
+        draw_twice(cx);
+        cx.debug_bounds("cron-times true").is_some() || cx.debug_bounds("cron-never").is_some()
+    });
+}
+
+/// The Cron builder in the Schedule dialog, with the window only (no broker): the fields, Paste
+/// (6 fields, 5 fields, a wrong count), the revision that keeps Start off until the times of the
+/// current fields come, a wrong field, a pattern that never runs, and Start.
+#[gpui_kit::test]
+fn the_cron_builder_checks_the_fields_and_starts_a_cron_job(cx: &mut TestAppContext) {
+    use crate::schedule::{Schedule, State};
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    open_cron_dialog(cx, "cron/gui");
+    for f in [
+        "cron-field-0",
+        "cron-field-1",
+        "cron-field-2",
+        "cron-field-3",
+        "cron-field-4",
+        "cron-field-5",
+    ] {
+        assert!(cx.debug_bounds(f).is_some(), "{f}");
+    }
+    // A new job starts with "every minute". Start waits for the preview.
+    assert!(cx.debug_bounds("cron-expression 0 * * * * *").is_some());
+    click(cx, "schedule-start");
+    cx.run_until_parked();
+    assert!(nav.read_with(cx, |v, _| v.sched.jobs.list.is_empty()));
+    wait_for_times(cx);
+
+    // The help is for the field that has the focus.
+    assert!(cx.debug_bounds("cron-help-1").is_none());
+    click(cx, "cron-field-1");
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("cron-help-1").is_some(),
+        "no help for the Minute field"
+    );
+    cx.simulate_keystrokes("tab");
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("cron-help-2").is_some(),
+        "no help for the Hour field"
+    );
+
+    // A paste of 5 fields sets the second to 0. The list dims at once and Start is off.
+    paste_expression(cx, "*/5 * * * *");
+    assert!(cx.debug_bounds("cron-expression 0 */5 * * * *").is_some());
+    assert!(
+        cx.debug_bounds("cron-times false").is_some(),
+        "the list does not dim"
+    );
+    // Enter in a field is as off as the button.
+    click(cx, "cron-field-0");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(nav.read_with(cx, |v, _| v.sched.jobs.list.is_empty()));
+    click(cx, "schedule-start");
+    cx.run_until_parked();
+    assert!(nav.read_with(cx, |v, _| v.sched.jobs.list.is_empty()));
+    wait_for_times(cx);
+    // A wrong count changes nothing.
+    paste_expression(cx, "1 2 3");
+    assert!(cx.debug_bounds("cron-expression 0 */5 * * * *").is_some());
+
+    // Both day fields set: the note about the OR rule shows, with no field in focus.
+    assert!(cx.debug_bounds("cron-or-note").is_none());
+    paste_expression(cx, "0 0 9 15 * MON");
+    assert!(cx.debug_bounds("cron-or-note").is_some(), "no OR note");
+
+    // A wrong field turns Start off and shows no times.
+    paste_expression(cx, "0 0 0 15W20 * *");
+    assert!(cx.debug_bounds("cron-expression 0 0 0 15W20 * *").is_some());
+    assert!(cx.debug_bounds("cron-times true").is_none());
+    click(cx, "schedule-start");
+    cx.run_until_parked();
+    assert!(nav.read_with(cx, |v, _| v.sched.jobs.list.is_empty()));
+    // A pattern that never runs turns Start off.
+    paste_expression(cx, "0 0 0 30 2 *");
+    wait_for_times(cx);
+    assert!(cx.debug_bounds("cron-never").is_some());
+    click(cx, "schedule-start");
+    cx.run_until_parked();
+    assert!(nav.read_with(cx, |v, _| v.sched.jobs.list.is_empty()));
+
+    // An alias, then Start: the job is Waiting (no connection) and shows as a row.
+    paste_expression(cx, "@Weekly");
+    assert!(cx.debug_bounds("cron-expression 0 0 0 * * 0").is_some());
+    wait_for_times(cx);
+    assert!(cx.debug_bounds("cron-times true").is_some());
+    click(cx, "schedule-start");
+    cx.run_until_parked();
+    draw_twice(cx);
+    nav.read_with(cx, |v, _| {
+        let jobs = &v.sched.jobs.list;
+        assert_eq!(jobs.len(), 1);
+        assert!(matches!(&jobs[0].schedule, Schedule::Cron(c) if c.text == "0 0 0 * * 0"));
+        assert_eq!(jobs[0].state, State::Waiting);
+    });
+    assert!(cx.debug_bounds("job-1").is_some());
+}
+
+/// The Cron builder to a Cron job to a Scheduled row to real publishes, against Mosquitto: a
+/// `* * * * * *` job publishes about once a second at a subscriber, and the row shows its next
+/// time. Cron times follow the wall clock, so the test waits in real time.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_cron_job_every_second_publishes_about_once_a_second(cx: &mut TestAppContext) {
+    use crate::schedule::State;
+    let (mut cx, nav) = start_on(cx, 18830, true);
+    let cx = &mut cx;
+    let topic = format!("cron/{}", rid());
+    subscribe(cx, &nav, &topic);
+    open_cron_dialog(cx, &topic);
+    paste_expression(cx, "* * * * * *");
+    wait_for_times(cx);
+    click(cx, "schedule-start");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(cx.debug_bounds("job-1").is_some(), "no row");
+    // The messages at the subscriber.
+    let got = |cx: &mut VisualTestContext| -> Vec<std::time::SystemTime> {
+        nav.read_with(cx, |v, _| {
+            let mut t: Vec<_> = (0..v.store.list_len())
+                .filter_map(|i| match v.store.list_row(i)? {
+                    RowView::Message {
+                        topic: t,
+                        msg,
+                        direction: Direction::Received,
+                        ..
+                    } if *t == *topic => Some(msg.received_at),
+                    _ => None,
+                })
+                .collect();
+            t.sort();
+            t
+        })
+    };
+    // 10 messages: the first 8 can come from the first answer, so a refill must have worked.
+    pass_time(cx, Duration::from_millis(10_800));
+    let t = got(cx);
+    assert!(t.len() >= 10, "{} messages in 10.8 s", t.len());
+    let gaps: Vec<Duration> = t
+        .windows(2)
+        .map(|w| w[1].duration_since(w[0]).expect("order"))
+        .collect();
+    let mean = gaps.iter().sum::<Duration>() / gaps.len() as u32;
+    assert!(
+        mean > Duration::from_millis(900) && mean < Duration::from_millis(1100),
+        "the mean gap is {mean:?}"
+    );
+    // Each gap is about one second, not only the mean: a double publish and a gap pass a mean.
+    assert!(
+        gaps.iter()
+            .all(|g| *g > Duration::from_millis(500) && *g < Duration::from_millis(1600)),
+        "the gaps are {gaps:?}"
+    );
+    nav.read_with(cx, |v, _| {
+        let j = &v.sched.jobs.list[0];
+        assert_eq!(j.state, State::Running);
+        assert!(j.cron_next_text().is_some(), "no next time on the row");
+        assert_eq!((j.counts.rejected, j.counts.unknown), (0, 0));
+    });
+    nav.update(cx, |v, cx| v.sched_clear(cx));
+    nav.read_with(cx, |v, _| assert!(v.sched.task.is_none()));
 }

@@ -10,14 +10,21 @@
 //!   [`MAX_IN_FLIGHT`], and at most [`qos1_cap`] of them use QoS 1.
 //! - A result moves a publish from "in flight" to sent, rejected or skipped, exactly once. A
 //!   connection change makes every publish in flight "unknown" (the broker may have it).
+//!
+//! A job is "Every" (an interval) or "Cron" (a pattern in local time). The next times of a Cron
+//! job come from a background calculation (`Request` out, `JobList::cron_result` in), so this
+//! module never reads the time zone. The job keeps up to [`crate::cron::MAX_TIMES`] times. It sends
+//! the first one that is due and at most [`GRACE`] late, and it never sends a time twice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
 use navigator_core::Qos;
 use navigator_core::net::{Outgoing, PublishResult};
 
 use crate::composer::Draft;
+use crate::cron::Occurrence;
 
 /// The fastest job: 10 messages a second (the worst timer of the three systems, plan 4.7).
 pub const MIN_INTERVAL: Duration = Duration::from_millis(100);
@@ -30,8 +37,13 @@ pub const MAX_STOP_AFTER: u32 = 1_000_000;
 pub const GRACE: Duration = Duration::from_secs(2);
 /// The scheduler wakes at most once in this time (20 wake-ups a second).
 pub const WAKE_GAP: Duration = Duration::from_millis(50);
-/// One wait is at most this long, so a timer under a dropped task ends soon.
+/// One wait is at most this long, so a timer under a dropped task ends soon. A Running Cron job
+/// also checks the wall clock this often.
 pub const MAX_WAIT: Duration = Duration::from_secs(60);
+/// A wall clock change this small is drift, not a step: the anchor follows it.
+const ANCHOR_DRIFT: Duration = Duration::from_millis(100);
+/// A Cron job asks for its times again this often (the time zone can change).
+const CRON_REFRESH: Duration = Duration::from_secs(5 * 60);
 /// The broker rejects this many publishes with no accepted publish between them: the job stops.
 const REJECTS_TO_STOP: u32 = 3;
 /// The most results that can still arrive for publishes that were in flight at a disconnect.
@@ -126,6 +138,11 @@ pub fn is_fresh(due: Instant, now: Instant) -> bool {
     now.saturating_duration_since(due) <= GRACE
 }
 
+/// A wall clock time is at most [`GRACE`] in the past (a time in the future counts).
+fn within_grace(wall: Timestamp, at: Timestamp) -> bool {
+    wall.duration_since(at) <= jiff::SignedDuration::from_secs(GRACE.as_secs() as i64)
+}
+
 /// How many QoS 1 publishes of the jobs can be in flight: at most half of the broker window, at
 /// most 4, at least 1. `receive_max` is the Receive Maximum of the broker.
 pub fn qos1_cap(receive_max: u16) -> usize {
@@ -158,6 +175,69 @@ pub struct Counts {
     pub skipped: u64,
 }
 
+/// The pattern of a Cron job: the fields as the user typed them, and the parsed pattern.
+#[derive(Clone, Debug)]
+pub struct CronSpec {
+    pub text: String,
+    pub cron: croner::Cron,
+}
+
+#[derive(Clone, Debug)]
+pub enum Schedule {
+    Every(Duration),
+    Cron(Box<CronSpec>),
+}
+
+impl Schedule {
+    pub fn every(&self) -> Option<Duration> {
+        match self {
+            Schedule::Every(d) => Some(*d),
+            Schedule::Cron(_) => None,
+        }
+    }
+}
+
+/// What a Cron job knows about its next times. An Every job has an empty one.
+#[derive(Clone, Debug)]
+struct CronRun {
+    /// The times to come, the first is the next one. A time at or before `last_handled` is gone.
+    times: VecDeque<Occurrence>,
+    /// The last time that fired or was skipped: it never comes back.
+    last_handled: Option<Timestamp>,
+    /// The revision of the newest request. A result of an older request is dropped.
+    rev: u64,
+    pending: bool,
+    /// When the times were asked for in full the last time.
+    refreshed: Instant,
+    /// The scheduler wakes at this time to check the wall clock.
+    check: Instant,
+}
+
+impl CronRun {
+    fn new(now: Instant) -> Self {
+        Self {
+            times: VecDeque::new(),
+            last_handled: None,
+            rev: 0,
+            pending: false,
+            refreshed: now,
+            check: now + MAX_WAIT,
+        }
+    }
+}
+
+/// A request for the next times of a Cron job. The window runs it in the background and gives
+/// the answer to [`JobList::cron_result`].
+#[derive(Debug)]
+pub struct Request {
+    pub job: u64,
+    pub run: u64,
+    pub rev: u64,
+    pub cron: croner::Cron,
+    /// The times come after this.
+    pub after: Timestamp,
+}
+
 #[derive(Clone, Debug)]
 pub struct Job {
     pub id: u64,
@@ -165,7 +245,7 @@ pub struct Job {
     pub draft: Draft,
     /// The checked message that a tick sends (the `op_id` is set at each tick).
     pub out: Outgoing,
-    pub interval: Duration,
+    pub schedule: Schedule,
     pub stop_after: Option<u32>,
     pub state: State,
     pub counts: Counts,
@@ -178,9 +258,17 @@ pub struct Job {
     rejects_in_row: u32,
     /// Bytes that the job holds (the draft and the encoded message).
     pub bytes: usize,
+    cron: CronRun,
+    /// Why a Finished job is finished, when it is not "Stop after".
+    pub note: Option<&'static str>,
 }
 
 impl Job {
+    /// The text of the next time of a Cron job, when it is known ("Mon 30 Nov 09:00:00").
+    pub fn cron_next_text(&self) -> Option<&str> {
+        self.cron.times.front().map(|o| o.short.as_str())
+    }
+
     /// Results that count toward "Stop after".
     fn done(&self) -> u64 {
         self.counts.sent + self.counts.rejected + self.counts.unknown
@@ -188,10 +276,13 @@ impl Job {
 
     /// The due times from `next` up to `now`: they came while the connection was down.
     fn outage_ticks(&self, now: Instant) -> u64 {
+        let Schedule::Every(interval) = self.schedule else {
+            return 0;
+        };
         if self.next > now {
             return 0;
         }
-        let step = self.interval.as_nanos().max(1);
+        let step = interval.as_nanos().max(1);
         (now - self.next).as_nanos() as u64 / step as u64 + 1
     }
 
@@ -214,7 +305,7 @@ struct Flight {
     unknown: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct JobList {
     pub list: Vec<Job>,
     next_id: u64,
@@ -226,6 +317,29 @@ pub struct JobList {
     pub qos1_cap: usize,
     /// Changes when a row of the list must draw again (not for counts).
     pub rev: u64,
+    /// A point on the monotonic clock and the wall clock at the same time. The wall clock of any
+    /// `Instant` is worked out from it. The window sets it again at each wake-up ([`Self::clock`]).
+    anchor: (Instant, Timestamp),
+    /// Requests for the next times of Cron jobs. The window takes them ([`Self::take_requests`]).
+    requests: Vec<Request>,
+    next_rev: u64,
+}
+
+impl Default for JobList {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            next_id: 0,
+            flights: HashMap::new(),
+            last_start: None,
+            last_wake: None,
+            qos1_cap: 0,
+            rev: 0,
+            anchor: (Instant::now(), Timestamp::now()),
+            requests: Vec::new(),
+            next_rev: 0,
+        }
+    }
 }
 
 /// Why a tick did not go out. The job counts it as skipped.
@@ -268,7 +382,7 @@ impl JobList {
         &mut self,
         draft: Draft,
         out: Outgoing,
-        interval: Duration,
+        schedule: Schedule,
         stop_after: Option<u32>,
         connected: bool,
         now: Instant,
@@ -282,11 +396,12 @@ impl JobList {
         }
         self.next_id += 1;
         let id = self.next_id;
+        let next = now + schedule.every().unwrap_or_default();
         self.list.push(Job {
             id,
             draft,
             out,
-            interval,
+            schedule,
             stop_after,
             state: if connected {
                 State::Running
@@ -296,10 +411,15 @@ impl JobList {
             counts: Counts::default(),
             run: 1,
             start: now,
-            next: now + interval,
+            next,
             rejects_in_row: 0,
             bytes,
+            cron: CronRun::new(now),
+            note: None,
         });
+        if connected {
+            self.request_cron(id, now, Duration::ZERO, true);
+        }
         self.rev += 1;
         Ok(id)
     }
@@ -320,17 +440,32 @@ impl JobList {
         Ok(())
     }
 
-    /// New interval and stop condition for a job. The grid starts again now.
-    pub fn change(&mut self, id: u64, interval: Duration, stop_after: Option<u32>, now: Instant) {
+    /// New schedule and stop condition for a job. An Every grid starts again now. A Cron job
+    /// asks for its times again, from now.
+    pub fn change(&mut self, id: u64, schedule: Schedule, stop_after: Option<u32>, now: Instant) {
+        let mut ask = false;
         if let Some(j) = self.job_mut(id) {
             // The times of an outage that are missed so far stay counted (see `connection_changed`).
             if j.state == State::Waiting {
                 j.counts.skipped += j.outage_ticks(now);
             }
-            j.interval = interval;
+            j.next = now + schedule.every().unwrap_or_default();
+            j.schedule = schedule;
             j.stop_after = stop_after;
             j.start = now;
-            j.next = now + interval;
+            // A time that was handled stays handled, also with a new pattern or a clock that
+            // went back: it never comes twice.
+            j.cron.times.clear();
+            ask = j.state == State::Running;
+        }
+        // A pending answer of the old schedule is useless.
+        self.next_rev += 1;
+        let rev = self.next_rev;
+        if let Some(j) = self.job_mut(id) {
+            j.cron.rev = rev;
+        }
+        if ask {
+            self.request_cron(id, now, Duration::ZERO, true);
         }
         self.check_finish(id);
         self.rev += 1;
@@ -361,24 +496,32 @@ impl JobList {
         let Some(j) = self.job_mut(id) else {
             return;
         };
+        let every = j.schedule.every();
         match j.state {
             State::Finished => {
                 j.run += 1;
                 j.counts = Counts::default();
                 j.start = now;
-                j.next = now + j.interval;
+                j.next = now + every.unwrap_or_default();
+                j.note = None;
             }
             State::Paused | State::Stopped(_) => {
-                j.next = next_due(j.start, j.interval, now);
+                if let Some(interval) = every {
+                    j.next = next_due(j.start, interval, now);
+                }
             }
             _ => return,
         }
         j.rejects_in_row = 0;
+        j.cron.times.clear();
         j.state = if connected {
             State::Running
         } else {
             State::Waiting
         };
+        if connected {
+            self.request_cron(id, now, Duration::ZERO, true);
+        }
         self.rev += 1;
     }
 
@@ -435,6 +578,7 @@ impl JobList {
                 self.flights.remove(&id);
             }
         }
+        let mut ask = Vec::new();
         for j in &mut self.list {
             // A row of rejections ends with the connection.
             j.rejects_in_row = 0;
@@ -445,12 +589,202 @@ impl JobList {
                     // The times that came while the connection was down are skipped.
                     j.counts.skipped += j.outage_ticks(now);
                     j.state = State::Running;
-                    j.next = next_due(j.start, j.interval, now);
+                    match j.schedule {
+                        Schedule::Every(interval) => j.next = next_due(j.start, interval, now),
+                        Schedule::Cron(_) => ask.push(j.id),
+                    }
                 }
                 _ => {}
             }
         }
+        for id in ask {
+            self.request_cron(id, now, Duration::ZERO, true);
+        }
         self.rev += 1;
+    }
+
+    /// The wall clock at `now`, worked out from the anchor.
+    fn wall(&self, now: Instant) -> Timestamp {
+        let (m, t) = self.anchor;
+        if now >= m {
+            t.checked_add(now - m)
+        } else {
+            t.checked_sub(m - now)
+        }
+        .unwrap_or(t)
+    }
+
+    /// A Running Cron job is silent because the wall clock went back: its last handled time is
+    /// ahead of the clock. The row says so. (Derived at each draw: no flag to keep in step.)
+    pub fn waits_for_clock(&self, j: &Job, now: Instant) -> bool {
+        j.state == State::Running
+            && j.schedule.every().is_none()
+            && j.cron.last_handled.is_some_and(|h| h > self.wall(now))
+    }
+
+    /// The point on the monotonic clock of a wall clock time.
+    fn mono_of(&self, at: Timestamp) -> Instant {
+        let (m, t) = self.anchor;
+        let d = at.duration_since(t);
+        let span = d.unsigned_abs();
+        if d.is_negative() {
+            m.checked_sub(span).unwrap_or(m)
+        } else {
+            m + span
+        }
+    }
+
+    /// The window gives the two clocks at one moment, at each wake-up. If the wall clock moved
+    /// by more than [`GRACE`] against the monotonic clock (the clock was set, or the computer
+    /// slept), every Running Cron job asks for its times again, from the new time. Returns true
+    /// then. A step between [`ANCHOR_DRIFT`] and [`GRACE`] does not move the anchor: such steps
+    /// add up against the same anchor, so two steps of 1.5 s are seen at the second one.
+    pub fn clock(&mut self, now: Instant, wall: Timestamp) -> bool {
+        let step = wall.duration_since(self.wall(now));
+        let jump = step.unsigned_abs() > GRACE;
+        // Drift (a slewed clock moves under 30 ms in a minute) moves the anchor, so that the
+        // times stay exact. A larger step does not, so that steps add up until they are seen.
+        if jump || step.unsigned_abs() <= ANCHOR_DRIFT {
+            self.anchor = (now, wall);
+        }
+        if jump {
+            let back = step.is_negative();
+            let ids: Vec<u64> = self
+                .list
+                .iter()
+                .filter(|j| j.state == State::Running && j.schedule.every().is_none())
+                .map(|j| j.id)
+                .collect();
+            // A step back looks back by nothing: a time that is before the new "now" was not
+            // missed, it is from the old clock. A step forward looks back by [`GRACE`].
+            let lookback = if back { Duration::ZERO } else { GRACE };
+            for id in ids {
+                self.request_cron(id, now, lookback, true);
+            }
+        }
+        jump
+    }
+
+    /// The requests for the next times that wait for the background calculation.
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// Asks for the next times of a Cron job: up to [`crate::cron::MAX_TIMES`] after the later of its
+    /// last handled time and `now - lookback`. `clear` drops the times that it has. A newer
+    /// request makes the answer of an older one useless.
+    fn request_cron(&mut self, id: u64, now: Instant, lookback: Duration, clear: bool) {
+        let wall = self.wall(now);
+        self.next_rev += 1;
+        let rev = self.next_rev;
+        let Some(j) = self.list.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
+        let Schedule::Cron(spec) = &j.schedule else {
+            return;
+        };
+        let base = wall.checked_sub(lookback).unwrap_or(wall);
+        let after = j.cron.last_handled.map_or(base, |h| h.max(base));
+        j.cron.rev = rev;
+        j.cron.pending = true;
+        j.cron.refreshed = now;
+        if clear {
+            j.cron.times.clear();
+        }
+        self.requests.push(Request {
+            job: id,
+            run: j.run,
+            rev,
+            cron: spec.cron.clone(),
+            after,
+        });
+    }
+
+    /// The answer of the background calculation. Returns true if the job changed. An answer of
+    /// an old request, or for a job that does not run, is dropped.
+    pub fn cron_result(
+        &mut self,
+        id: u64,
+        run: u64,
+        rev: u64,
+        times: Vec<Occurrence>,
+        now: Instant,
+    ) -> bool {
+        let wall = self.wall(now);
+        let Some(j) = self.job_mut(id) else {
+            return false;
+        };
+        if j.run != run
+            || j.cron.rev != rev
+            || j.state != State::Running
+            || j.schedule.every().is_some()
+        {
+            return false;
+        }
+        j.cron.pending = false;
+        let none = times.is_empty();
+        let last = j.cron.last_handled;
+        // A time that was handled is gone. A time that is more than GRACE past (the worker was
+        // slow) is gone too, and it is not counted (the row counts only the times that were
+        // due and not sent).
+        let keep: VecDeque<Occurrence> = times
+            .into_iter()
+            .filter(|o| last.is_none_or(|l| o.at > l) && within_grace(wall, o.at))
+            .collect();
+        if !keep.is_empty() {
+            j.cron.times = keep;
+            return true;
+        }
+        if none && j.cron.times.is_empty() {
+            j.state = State::Finished;
+            j.note = Some("No more times");
+            self.rev += 1;
+        } else if j.cron.times.is_empty() {
+            // The worker was slow: all times are past. Ask again from now.
+            self.request_cron(id, now, Duration::ZERO, false);
+        }
+        true
+    }
+
+    /// One wake-up of a Cron job: it takes the times that are due. The first one is sent if it
+    /// is at most [`GRACE`] late, and the others are skipped (never a burst). Returns the id of
+    /// the job if it had a time that was due.
+    fn tick_cron(
+        &mut self,
+        idx: usize,
+        now: Instant,
+        send: &mut dyn FnMut(&Outgoing) -> Result<u64, Skip>,
+    ) -> Option<u64> {
+        let wall = self.wall(now);
+        let j = &mut self.list[idx];
+        let id = j.id;
+        j.cron.check = now + MAX_WAIT;
+        let mut due: u64 = 0;
+        let mut first = None;
+        while j.cron.times.front().is_some_and(|o| o.at <= wall) {
+            let o = j.cron.times.pop_front()?;
+            j.cron.last_handled = j.cron.last_handled.max(Some(o.at));
+            first.get_or_insert(o.at);
+            due += 1;
+        }
+        // Skipped: the due times after the first one.
+        j.counts.skipped += due.saturating_sub(1);
+        let fresh = first.is_some_and(|at| within_grace(wall, at));
+        if now.saturating_duration_since(j.cron.refreshed) >= CRON_REFRESH {
+            self.request_cron(id, now, GRACE, true);
+        } else if j.cron.times.len() <= 1 && !j.cron.pending {
+            // One time ahead is left: the next ones come before this one is due.
+            self.request_cron(id, now, Duration::ZERO, false);
+        }
+        if due == 0 {
+            return None;
+        }
+        if fresh {
+            self.dispatch(idx, send);
+        } else {
+            self.list[idx].counts.skipped += 1;
+        }
+        Some(id)
     }
 
     fn active_flights(&self) -> impl Iterator<Item = &Flight> {
@@ -524,14 +858,24 @@ impl JobList {
         for k in 0..n {
             let idx = (first + k) % n;
             let j = &mut self.list[idx];
-            if j.state != State::Running || j.next > now {
+            if j.state != State::Running {
+                continue;
+            }
+            let Schedule::Every(interval) = j.schedule else {
+                if let Some(id) = self.tick_cron(idx, now, send) {
+                    changed = true;
+                    first_id.get_or_insert(id);
+                }
+                continue;
+            };
+            if j.next > now {
                 continue;
             }
             let due = j.next;
-            j.next = next_due(j.start, j.interval, now);
+            j.next = next_due(j.start, interval, now);
             // The times between `due` and now are missed: a late wake-up sends or skips `due`
             // only.
-            let step = j.interval.as_nanos().max(1);
+            let step = interval.as_nanos().max(1);
             j.counts.skipped += ((j.next - due).as_nanos() / step).saturating_sub(1) as u64;
             changed = true;
             first_id.get_or_insert(j.id);
@@ -643,7 +987,15 @@ impl JobList {
             .list
             .iter()
             .filter(|j| j.state == State::Running)
-            .map(|j| j.next)
+            .map(|j| match j.schedule {
+                Schedule::Every(_) => j.next,
+                // The next time, or the wall clock check, whichever comes first.
+                Schedule::Cron(_) => j
+                    .cron
+                    .times
+                    .front()
+                    .map_or(j.cron.check, |o| self.mono_of(o.at).min(j.cron.check)),
+            })
             .min()?;
         Some(self.last_wake.map_or(due, |w| due.max(w + WAKE_GAP)))
     }
@@ -674,11 +1026,23 @@ pub fn counts_text(c: &Counts) -> String {
     text
 }
 
-pub fn job_line(j: &Job, next: Option<&str>) -> String {
+pub fn job_line(j: &Job, next: Option<&str>, waits_for_clock: bool) -> String {
     let mut text = match &j.state {
         State::Stopped(why) => return format!("Stopped: {why}"),
         State::Finished => "Finished:".to_string(),
-        State::Running => format!("Every {}", interval_text(j.interval)),
+        State::Running => match &j.schedule {
+            Schedule::Every(d) => format!("Every {}", interval_text(*d)),
+            // The next time first: the row is narrow, and the pattern is in the tooltip.
+            Schedule::Cron(_) if waits_for_clock => {
+                return format!("Waiting: the clock went back · {}", counts_text(&j.counts));
+            }
+            Schedule::Cron(c) => match next {
+                Some(next) => {
+                    return format!("next {next} · {} · Cron {}", counts_text(&j.counts), c.text);
+                }
+                None => format!("Cron {}", c.text),
+            },
+        },
         State::Paused => "Paused".to_string(),
         State::Waiting => "Waiting for connection".to_string(),
     };
@@ -688,6 +1052,9 @@ pub fn job_line(j: &Job, next: Option<&str>) -> String {
         " · "
     };
     text += &counts_text(&j.counts);
+    if let (State::Finished, Some(note)) = (&j.state, j.note) {
+        text += &format!(" · {note}");
+    }
     if let (State::Running, Some(next)) = (&j.state, next) {
         text += &format!(" · next {next}");
     }
@@ -700,6 +1067,7 @@ mod tests {
     use navigator_core::MsgProps;
 
     use super::*;
+    use crate::cron;
 
     fn out(qos: Qos) -> Outgoing {
         Outgoing {
@@ -736,7 +1104,14 @@ mod tests {
 
         fn add(&mut self, interval: Duration, qos: Qos, stop: Option<u32>) -> u64 {
             self.jobs
-                .add(Draft::default(), out(qos), interval, stop, true, self.t0)
+                .add(
+                    Draft::default(),
+                    out(qos),
+                    Schedule::Every(interval),
+                    stop,
+                    true,
+                    self.t0,
+                )
                 .expect("added")
         }
 
@@ -863,7 +1238,7 @@ mod tests {
         let _b = r.jobs.add(
             Draft::default(),
             out(Qos::AtMostOnce),
-            ms(100),
+            Schedule::Every(ms(100)),
             None,
             true,
             r.t0 + ms(10),
@@ -914,7 +1289,7 @@ mod tests {
                 .add(
                     Draft::default(),
                     out(Qos::AtMostOnce),
-                    ms(100),
+                    Schedule::Every(ms(100)),
                     None,
                     true,
                     r.t0
@@ -1251,7 +1626,8 @@ mod tests {
         let id = r.add(ms(100), Qos::AtMostOnce, None);
         r.jobs.connection_changed(false, r.t0 + ms(10));
         // 100 ms to 500 ms are missed when the interval changes.
-        r.jobs.change(id, ms(200), None, r.t0 + ms(550));
+        r.jobs
+            .change(id, Schedule::Every(ms(200)), None, r.t0 + ms(550));
         assert_eq!(r.counts(id).skipped, 5);
         // The new grid starts at 550 ms: 750 ms and 950 ms are missed at 1000 ms.
         r.jobs.connection_changed(true, r.t0 + ms(1000));
@@ -1303,7 +1679,7 @@ mod tests {
     fn a_row_tells_the_schedule_the_counts_and_the_state() {
         let mut r = Rig::new();
         let id = r.add(ms(5000), Qos::AtMostOnce, None);
-        let line = |r: &Rig, next| job_line(r.jobs.get(id).expect("job"), next);
+        let line = |r: &Rig, next| job_line(r.jobs.get(id).expect("job"), next, false);
         assert_eq!(
             line(&r, Some("12:04:35")),
             "Every 5 s · 0 sent · next 12:04:35"
@@ -1334,5 +1710,450 @@ mod tests {
             ..Counts::default()
         };
         assert_eq!(line(&r, None), "Finished: 0 sent · 3 rejected");
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Cron jobs
+    // ---------------------------------------------------------------------------------------
+
+    fn stamp(s: &str) -> Timestamp {
+        s.parse().expect("time")
+    }
+
+    /// A Cron job on a fixed clock: `t0` is 10:00:00.5 UTC on Monday 2026-11-30.
+    struct CronRig {
+        r: Rig,
+        id: u64,
+    }
+
+    impl CronRig {
+        fn new(expr: &str, connected: bool) -> Self {
+            let mut r = Rig::new();
+            r.jobs.clock(r.t0, stamp("2026-11-30T10:00:00.5Z"));
+            let cron = cron::check(&cron::fields_of(expr)).cron.expect("pattern");
+            let spec = Box::new(CronSpec {
+                text: expr.to_string(),
+                cron,
+            });
+            let id = r
+                .jobs
+                .add(
+                    Draft::default(),
+                    out(Qos::AtMostOnce),
+                    Schedule::Cron(spec),
+                    None,
+                    connected,
+                    r.t0,
+                )
+                .expect("added");
+            Self { r, id }
+        }
+
+        /// The requests that wait, answered like the window does, at `t0 + at`.
+        fn answer(&mut self, at: Duration) -> Vec<Request> {
+            let reqs = self.r.jobs.take_requests();
+            for q in &reqs {
+                let got =
+                    cron::occurrences(&q.cron, &jiff::tz::TimeZone::UTC, q.after, cron::MAX_TIMES);
+                self.r
+                    .jobs
+                    .cron_result(q.job, q.run, q.rev, got, self.r.t0 + at);
+            }
+            reqs
+        }
+
+        fn queue(&self) -> Vec<String> {
+            self.r
+                .jobs
+                .get(self.id)
+                .expect("job")
+                .cron
+                .times
+                .iter()
+                .map(|o| o.full.clone())
+                .collect()
+        }
+
+        /// A wake-up at `t0 + at`. The publishes that go out get their result at once. Returns
+        /// how many went out.
+        fn fire(&mut self, at: Duration) -> usize {
+            let sent = self.r.tick(at);
+            for op in &sent {
+                self.r.jobs.on_result(*op, &PublishResult::Sent);
+            }
+            sent.len()
+        }
+
+        fn wall(&self, at: Duration) -> Timestamp {
+            self.r.jobs.wall(self.r.t0 + at)
+        }
+    }
+
+    #[test]
+    fn a_cron_job_asks_from_now_and_fires_each_time_once() {
+        let mut c = CronRig::new("* * * * * *", true);
+        let reqs = c.answer(Duration::ZERO);
+        // Lookback 0: the request starts at the start time, not before.
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].after, stamp("2026-11-30T10:00:00.5Z"));
+        assert_eq!(c.queue().len(), cron::MAX_TIMES);
+        assert_eq!(c.queue()[0], "Mon 30 Nov 2026 10:00:01");
+        // The first time is 0.5 s away.
+        assert_eq!(c.r.jobs.next_wake(), Some(c.r.t0 + ms(500)));
+        assert_eq!(c.fire(ms(400)), 0, "fired before its time");
+        assert_eq!(c.fire(ms(510)), 1);
+        // The same time never fires twice.
+        assert_eq!(c.fire(ms(520)), 0);
+        assert_eq!(c.fire(ms(1510)), 1);
+        assert_eq!(c.queue()[0], "Mon 30 Nov 2026 10:00:03");
+        assert_eq!(c.r.counts(c.id).skipped, 0);
+    }
+
+    #[test]
+    fn a_cron_job_fills_its_times_before_the_last_one_is_used() {
+        let mut c = CronRig::new("* * * * * *", true);
+        c.answer(Duration::ZERO);
+        // Seven times are left after the first fire: no new request.
+        c.fire(ms(510));
+        assert!(c.r.jobs.take_requests().is_empty());
+        // At one time left a request starts from the last handled time. The old times stay.
+        for k in 1..7 {
+            c.fire(ms(510) + Duration::from_secs(k));
+        }
+        let reqs = c.r.jobs.take_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].after, stamp("2026-11-30T10:00:07.01Z"));
+        assert_eq!(c.queue().len(), 1, "the times are not cleared");
+        // Only one request at a time.
+        c.fire(ms(510) + Duration::from_secs(7));
+        assert!(c.r.jobs.take_requests().is_empty());
+    }
+
+    #[test]
+    fn a_cron_time_that_is_more_than_two_seconds_late_is_skipped() {
+        let mut c = CronRig::new("* * * * * *", true);
+        c.answer(Duration::ZERO);
+        // 10:00:02.9: the times :01 and :02 are due. :01 is 1.9 s late, so it goes out, and :02
+        // is skipped (never a burst).
+        assert_eq!(c.fire(ms(2400)), 1);
+        assert_eq!(c.r.counts(c.id).skipped, 1);
+        // A long delay (the computer slept): nothing goes out.
+        let mut c = CronRig::new("* * * * * *", true);
+        c.answer(Duration::ZERO);
+        assert_eq!(c.fire(Duration::from_secs(5)), 0);
+        assert_eq!(c.r.counts(c.id).skipped, 5);
+    }
+
+    #[test]
+    fn a_result_after_a_newer_request_is_dropped() {
+        let mut c = CronRig::new("* * * * * *", true);
+        let old = c.r.jobs.take_requests();
+        // A clock jump asks again.
+        assert!(
+            c.r.jobs
+                .clock(c.r.t0 + ms(100), stamp("2026-11-30T10:30:00Z"))
+        );
+        let got = cron::occurrences(&old[0].cron, &jiff::tz::TimeZone::UTC, old[0].after, 8);
+        assert!(
+            !c.r.jobs
+                .cron_result(old[0].job, old[0].run, old[0].rev, got, c.r.t0)
+        );
+        assert!(c.queue().is_empty());
+        let reqs = c.answer(ms(100));
+        assert_eq!(reqs.len(), 1);
+        // The request looks back 2 s: 10:29:59 is 1.1 s late and still goes out.
+        assert_eq!(c.queue()[0], "Mon 30 Nov 2026 10:29:59");
+    }
+
+    #[test]
+    fn a_refresh_keeps_a_lookback_of_two_seconds_and_does_not_skip_a_due_time() {
+        let mut c = CronRig::new("0 * * * * *", true);
+        c.answer(Duration::ZERO);
+        // The times were asked for 5 minutes ago: the next wake-up asks again, 1.1 s before
+        // 10:05:00.
+        c.r.jobs.list[0].cron.refreshed = c.r.t0.checked_sub(CRON_REFRESH).expect("time");
+        let at = Duration::from_secs(298) + ms(900);
+        c.r.jobs.clock(c.r.t0 + at, c.wall(at));
+        c.fire(at);
+        let reqs = c.r.jobs.take_requests();
+        assert_eq!(reqs.len(), 1);
+        // The request starts 2 s before now. The time 10:05:00 is 0.6 s away, so it is in the answer.
+        assert_eq!(reqs[0].after, c.wall(at).checked_sub(GRACE).expect("time"));
+        let got = cron::occurrences(&reqs[0].cron, &jiff::tz::TimeZone::UTC, reqs[0].after, 8);
+        assert_eq!(got[0].full, "Mon 30 Nov 2026 10:05:00");
+        // The refresh cleared the times: the job is silent until the answer comes.
+        assert!(c.queue().is_empty());
+        c.r.jobs
+            .cron_result(reqs[0].job, reqs[0].run, reqs[0].rev, got, c.r.t0 + at);
+        assert_eq!(c.fire(at + ms(700)), 1);
+    }
+
+    #[test]
+    fn a_clock_that_goes_back_never_sends_a_time_again() {
+        let mut c = CronRig::new("* * * * * *", true);
+        c.answer(Duration::ZERO);
+        c.fire(ms(510));
+        c.fire(ms(1510));
+        c.fire(ms(2510));
+        let last = stamp("2026-11-30T10:00:03Z");
+        assert_eq!(
+            c.r.jobs.get(c.id).expect("job").cron.last_handled,
+            Some(last)
+        );
+        // The wall clock goes back one hour.
+        let back = stamp("2026-11-30T09:00:03.2Z");
+        assert!(c.r.jobs.clock(c.r.t0 + ms(2700), back));
+        let reqs = c.r.jobs.take_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].after, last,
+            "the request starts at the last handled time"
+        );
+        let j = c.r.jobs.get(c.id).expect("job");
+        let waits = c.r.jobs.waits_for_clock(j, c.r.t0 + ms(2700));
+        assert!(waits);
+        assert_eq!(
+            job_line(j, Some("x"), waits),
+            "Waiting: the clock went back · 3 sent"
+        );
+        assert!(c.queue().is_empty());
+        // A slow answer with old times: they are dropped.
+        let old = cron::occurrences(
+            &reqs[0].cron,
+            &jiff::tz::TimeZone::UTC,
+            stamp("2026-11-30T09:00:00Z"),
+            8,
+        );
+        c.r.jobs.cron_result(
+            reqs[0].job,
+            reqs[0].run,
+            reqs[0].rev,
+            old,
+            c.r.t0 + ms(2700),
+        );
+        assert!(c.queue().is_empty(), "{:?}", c.queue());
+        // The right answer starts after the last handled time (10:00:04). Nothing goes out
+        // while the wall clock is one hour before it.
+        c.r.jobs.take_requests();
+        let rev = c.r.jobs.get(c.id).expect("job").cron.rev;
+        let got = cron::occurrences(&reqs[0].cron, &jiff::tz::TimeZone::UTC, last, 8);
+        c.r.jobs
+            .cron_result(reqs[0].job, reqs[0].run, rev, got, c.r.t0 + ms(2700));
+        assert_eq!(c.fire(ms(3700)), 0);
+        assert_eq!(c.fire(ms(60_000)), 0);
+    }
+
+    #[test]
+    fn a_clock_that_jumps_forward_asks_again_from_the_new_time() {
+        let mut c = CronRig::new("0 0 9 * * *", true);
+        c.answer(Duration::ZERO);
+        // The next time is a day away: the wake-up is the check of the clock.
+        assert_eq!(c.r.jobs.next_wake(), Some(c.r.t0 + MAX_WAIT));
+        // The computer slept for a day: the monotonic clock moved 1 s, the wall clock a day.
+        let wall = stamp("2026-12-01T10:00:01Z");
+        assert!(c.r.jobs.clock(c.r.t0 + Duration::from_secs(1), wall));
+        let reqs = c.r.jobs.take_requests();
+        assert_eq!(reqs[0].after, wall.checked_sub(GRACE).expect("time"));
+        // An ordinary wake-up is no jump.
+        assert!(!c.r.jobs.clock(
+            c.r.t0 + Duration::from_secs(2),
+            wall.checked_add(Duration::from_secs(1)).expect("time")
+        ));
+        assert!(c.r.jobs.take_requests().is_empty());
+    }
+
+    #[test]
+    fn a_running_cron_job_wakes_the_scheduler_at_least_every_60_seconds() {
+        let mut c = CronRig::new("0 0 0 1 1 *", true);
+        // Before the answer: the job has no time, and still a wake-up is due.
+        assert_eq!(c.r.jobs.next_wake(), Some(c.r.t0 + MAX_WAIT));
+        c.answer(Duration::ZERO);
+        assert_eq!(c.r.jobs.next_wake(), Some(c.r.t0 + MAX_WAIT));
+        // A wake-up moves the next check on, and sends nothing.
+        assert_eq!(c.fire(MAX_WAIT), 0);
+        assert_eq!(
+            c.r.jobs.next_wake(),
+            Some(c.r.t0 + MAX_WAIT + MAX_WAIT).map(|t| t.max(c.r.t0 + MAX_WAIT + WAKE_GAP))
+        );
+        // Paused: no wake-up.
+        c.r.jobs.pause(c.id);
+        assert_eq!(c.r.jobs.next_wake(), None);
+    }
+
+    #[test]
+    fn a_cron_job_that_starts_offline_waits_and_asks_at_the_connection() {
+        let mut c = CronRig::new("* * * * * *", false);
+        assert_eq!(c.r.state(c.id), State::Waiting);
+        assert!(c.r.jobs.take_requests().is_empty());
+        assert_eq!(c.r.jobs.next_wake(), None);
+        c.r.jobs.connection_changed(true, c.r.t0 + ms(100));
+        let reqs = c.answer(ms(100));
+        assert_eq!(reqs[0].after, stamp("2026-11-30T10:00:00.6Z"));
+        assert_eq!(c.r.state(c.id), State::Running);
+        // Pause and Resume ask again from now (lookback 0).
+        c.r.jobs.pause(c.id);
+        c.r.jobs.resume(c.id, true, c.r.t0 + ms(5100));
+        let reqs = c.answer(ms(5100));
+        assert_eq!(reqs[0].after, stamp("2026-11-30T10:00:05.6Z"));
+        // A disconnect makes it wait, and the next connection asks again.
+        c.r.jobs.connection_changed(false, c.r.t0 + ms(6000));
+        assert_eq!(c.r.jobs.next_wake(), None);
+        assert!(c.r.jobs.take_requests().is_empty());
+    }
+
+    #[test]
+    fn a_pattern_with_no_time_finishes_the_job_and_all_stale_times_ask_again() {
+        let mut c = CronRig::new("0 0 0 30 2 *", true);
+        let reqs = c.r.jobs.take_requests();
+        assert!(
+            c.r.jobs
+                .cron_result(reqs[0].job, reqs[0].run, reqs[0].rev, Vec::new(), c.r.t0)
+        );
+        assert_eq!(c.r.state(c.id), State::Finished);
+        let line = job_line(c.r.jobs.get(c.id).expect("job"), None, false);
+        assert_eq!(line, "Finished: 0 sent · No more times");
+        // Restart asks again and clears the note.
+        c.r.jobs.resume(c.id, true, c.r.t0);
+        assert!(c.r.jobs.get(c.id).expect("job").note.is_none());
+        // All times of an answer are past: the job asks again from now.
+        let mut c = CronRig::new("* * * * * *", true);
+        let reqs = c.r.jobs.take_requests();
+        let old = cron::occurrences(
+            &reqs[0].cron,
+            &jiff::tz::TimeZone::UTC,
+            stamp("2026-11-30T09:00:00Z"),
+            8,
+        );
+        c.r.jobs
+            .cron_result(reqs[0].job, reqs[0].run, reqs[0].rev, old, c.r.t0);
+        let again = c.r.jobs.take_requests();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].after, stamp("2026-11-30T10:00:00.5Z"));
+        assert_eq!(c.r.state(c.id), State::Running);
+    }
+
+    #[test]
+    fn the_row_of_a_cron_job_shows_its_pattern_and_its_next_time() {
+        let mut c = CronRig::new("0 0 9 * * MON-FRI", true);
+        c.answer(Duration::ZERO);
+        let j = c.r.jobs.get(c.id).expect("job");
+        assert_eq!(j.cron_next_text(), Some("Tue 1 Dec 09:00:00"));
+        assert_eq!(
+            job_line(j, j.cron_next_text(), false),
+            "next Tue 1 Dec 09:00:00 · 0 sent · Cron 0 0 9 * * MON-FRI"
+        );
+    }
+
+    #[test]
+    fn a_changed_schedule_starts_again_and_an_every_job_asks_for_no_times() {
+        let mut c = CronRig::new("* * * * * *", true);
+        c.answer(Duration::ZERO);
+        c.fire(ms(510));
+        let cron2 = cron::check(&cron::fields_of("*/5 * * * * *"))
+            .cron
+            .expect("pattern");
+        c.r.jobs.change(
+            c.id,
+            Schedule::Cron(Box::new(CronSpec {
+                text: "*/5 * * * * *".into(),
+                cron: cron2,
+            })),
+            None,
+            c.r.t0 + ms(600),
+        );
+        let reqs = c.answer(ms(600));
+        assert_eq!(reqs[0].after, stamp("2026-11-30T10:00:01.1Z"));
+        assert_eq!(c.queue()[0], "Mon 30 Nov 2026 10:00:05");
+        // Every: no request ever.
+        let e = c.r.add(ms(100), Qos::AtMostOnce, None);
+        c.fire(ms(700));
+        c.r.jobs.connection_changed(true, c.r.t0 + ms(800));
+        assert!(c.r.jobs.take_requests().iter().all(|q| q.job != e));
+    }
+
+    #[test]
+    fn a_step_back_of_the_clock_looks_back_by_nothing() {
+        // `@hourly` started at 10:00:00.5. The clock then goes back to 10:00:01 (from 10:00:04.6).
+        let mut c = CronRig::new("0 0 * * * *", true);
+        c.answer(Duration::ZERO);
+        assert!(
+            c.r.jobs
+                .clock(c.r.t0 + ms(4100), stamp("2026-11-30T10:00:01Z"))
+        );
+        let reqs = c.r.jobs.take_requests();
+        // The time 10:00:00 is before the new "now": it is from the old clock, not a missed time.
+        assert_eq!(reqs[0].after, stamp("2026-11-30T10:00:01Z"));
+    }
+
+    #[test]
+    fn a_change_keeps_the_handled_time_and_drops_a_pending_answer_of_the_old_schedule() {
+        let mut c = CronRig::new("* * * * * *", true);
+        c.answer(Duration::ZERO);
+        c.fire(ms(510));
+        let handled = c.r.jobs.get(c.id).expect("job").cron.last_handled;
+        assert!(handled.is_some());
+        // A change of "Stop after" only: the same pattern, the handled time stays.
+        let same = c.r.jobs.get(c.id).expect("job").schedule.clone();
+        c.r.jobs.change(c.id, same, Some(5), c.r.t0 + ms(600));
+        assert_eq!(c.r.jobs.get(c.id).expect("job").cron.last_handled, handled);
+        // A request is pending. The job becomes an Every job: the answer is dropped, and an empty
+        // one does not finish the job.
+        let old = c.r.jobs.take_requests();
+        c.r.jobs
+            .change(c.id, Schedule::Every(ms(200)), None, c.r.t0 + ms(700));
+        assert!(
+            !c.r.jobs
+                .cron_result(old[0].job, old[0].run, old[0].rev, Vec::new(), c.r.t0)
+        );
+        assert_eq!(c.r.state(c.id), State::Running);
+    }
+
+    #[test]
+    fn the_clock_back_note_shows_only_while_the_last_handled_time_is_ahead() {
+        let mut c = CronRig::new("* * * * * *", true);
+        c.answer(Duration::ZERO);
+        c.fire(ms(510));
+        c.fire(ms(1510));
+        c.fire(ms(2510));
+        let waits = |c: &CronRig, at: Duration| {
+            c.r.jobs
+                .waits_for_clock(c.r.jobs.get(c.id).expect("job"), c.r.t0 + at)
+        };
+        assert!(!waits(&c, ms(2600)));
+        // A step back to 10:00:06 (from 10:00:10): the last handled time (:03) is behind it.
+        c.r.jobs
+            .clock(c.r.t0 + ms(9500), stamp("2026-11-30T10:00:06Z"));
+        assert!(!waits(&c, ms(9500)));
+        // A step back to 10:00:01: the clock must pass :03 first.
+        c.r.jobs
+            .clock(c.r.t0 + ms(12_000), stamp("2026-11-30T10:00:01Z"));
+        assert!(waits(&c, ms(12_000)));
+        // A step forward to 10:00:30 and the note is gone, with no flag to clear.
+        c.r.jobs
+            .clock(c.r.t0 + ms(13_000), stamp("2026-11-30T10:00:30Z"));
+        assert!(!waits(&c, ms(13_000)));
+        // A resumed job: Pause, a step back, Resume.
+        c.r.jobs.pause(c.id);
+        c.r.jobs
+            .clock(c.r.t0 + ms(14_000), stamp("2026-11-30T10:00:01Z"));
+        c.r.jobs.resume(c.id, true, c.r.t0 + ms(14_000));
+        assert!(waits(&c, ms(14_000)));
+    }
+
+    #[test]
+    fn small_steps_of_the_wall_clock_add_up_against_one_anchor() {
+        let mut c = CronRig::new("0 0 12 * * *", true);
+        c.answer(Duration::ZERO);
+        // 1.5 s, then another 1.5 s: each step is under 2 s, the sum is not.
+        assert!(
+            !c.r.jobs
+                .clock(c.r.t0 + ms(1000), stamp("2026-11-30T10:00:02.5Z"))
+        );
+        assert!(c.r.jobs.take_requests().is_empty());
+        assert!(
+            c.r.jobs
+                .clock(c.r.t0 + ms(2000), stamp("2026-11-30T10:00:05Z"))
+        );
+        assert_eq!(c.r.jobs.take_requests().len(), 1);
     }
 }
