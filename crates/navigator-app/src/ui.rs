@@ -994,11 +994,10 @@ pub struct Navigator {
     /// Local time zone offset in seconds. It is read once in the background.
     utc_offset: i32,
     root_focus: FocusHandle,
-    /// A dialog was open in the last frame, the control that had the focus before it, and
-    /// whether a timer will give the root the focus when no control has it (see `render`).
+    /// A dialog was open in the last frame, and the wait after a dialog close that ends with the
+    /// root taking the focus when no control has it (see `render`).
     dialog_open: bool,
-    focus_before_dialog: Option<WeakFocusHandle>,
-    root_focus_due: bool,
+    root_focus_task: Option<Task<()>>,
     list_focus: FocusHandle,
     /// Connection generation of the shown data. Newer data from the net thread replaces it.
     gate: GenGate,
@@ -1257,8 +1256,7 @@ impl Navigator {
             utc_offset: 0,
             root_focus,
             dialog_open: false,
-            focus_before_dialog: None,
-            root_focus_due: false,
+            root_focus_task: None,
             // A Tab stop: the keyboard reaches the rows with Tab.
             list_focus,
             gate: GenGate::default(),
@@ -4228,43 +4226,36 @@ impl Render for Navigator {
         // Key bindings of the app need a focused control inside the root. With no focus (the
         // window starts inactive, or a click on an empty area), the root takes it.
         //
-        // A dialog closed with its Confirm action (Enter, or the main button) leaves the window
-        // without focus for its exit time, unless the action moved the focus first. Then it gives
-        // the focus back to the control that had it, but only when that control is alive and
-        // nothing else has the focus. So the root waits. The root does not take the focus while
-        // another dialog is open: the dialog below gets it.
+        // A dialog closed with its Confirm action (Enter, or the main button) gives the focus back
+        // to the control that had it 250 ms later (gpui-kit), but only when nothing has the focus
+        // then. So the root waits after each dialog close, also when a control still has the
+        // focus now (Reduce Motion). An open dialog cancels the wait. The root does not take the
+        // focus while a dialog is open: the dialog below gets it.
         let dialog = window.has_active_dialog(cx);
         let dialog_left = std::mem::replace(&mut self.dialog_open, dialog) && !dialog;
-        if !dialog && !dialog_left {
-            self.focus_before_dialog = window.focused(cx).map(|h| h.downgrade());
-        }
-        if window.focused(cx).is_none() && !self.root_focus_due && !dialog {
-            let root = self.root_focus.clone();
-            let restore_due = dialog_left
-                && self
-                    .focus_before_dialog
-                    .as_ref()
-                    .is_some_and(|h| h.upgrade().is_some());
-            if restore_due {
-                self.root_focus_due = true;
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor().timer(dialog_restore_wait()).await;
-                    this.update_in(cx, |v, window, cx| {
-                        v.root_focus_due = false;
-                        if window.focused(cx).is_none() {
-                            root.focus(window, cx);
-                        }
-                    })
-                    .ok();
-                })
-                .detach();
-            } else {
-                cx.defer_in(window, move |_, window, cx| {
-                    if window.focused(cx).is_none() {
-                        root.focus(window, cx);
+        if dialog {
+            self.root_focus_task = None;
+        } else if dialog_left {
+            self.root_focus_task = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(dialog_restore_wait()).await;
+                this.update_in(cx, |v, window, cx| {
+                    v.root_focus_task = None;
+                    if !window.has_active_dialog(cx) && window.focused(cx).is_none() {
+                        v.root_focus.focus(window, cx);
                     }
-                });
-            }
+                    // Draw again: the checks of `render` that the wait held back run now.
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        if window.focused(cx).is_none() && self.root_focus_task.is_none() && !dialog {
+            let root = self.root_focus.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                if window.focused(cx).is_none() {
+                    root.focus(window, cx);
+                }
+            });
         }
         self.sync_subs();
         // A notify during the draw does not schedule a frame, so it goes out after the draw.
@@ -4309,7 +4300,11 @@ impl Render for Navigator {
         // The pane is gone (a resize hid it) and a control of it holds the focus: the root takes
         // it. The sheet keeps its own focus. After the draw, `is_rendered` tells if the handle is
         // in the frame without the pane.
-        if let (false, Some(held)) = (show_details || self.sheet_open, window.focused(cx)) {
+        if let (false, Some(held), true) = (
+            show_details || self.sheet_open,
+            window.focused(cx),
+            self.root_focus_task.is_none(),
+        ) {
             cx.defer_in(window, move |v, window, cx| {
                 if window.focused(cx).as_ref() == Some(&held) && !held.is_rendered(window) {
                     v.root_focus.focus(window, cx);
