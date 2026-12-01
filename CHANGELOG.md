@@ -8,6 +8,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 - **Schedule…** in the composer **⋯** menu and the command palette (**Publish: Schedule…**): publish the message of the composer every 100 ms to 24 h, with an optional **Stop after** N messages. The **Scheduled** section of the left pane shows each job with its state, its counts and its next time. A job can pause, resume, run now, open in the composer, change its schedule and be removed. The status bar shows "N scheduled". A job waits while the connection is down. After a reconnect it goes on with the next time and does not send the times that it missed. Jobs live for the session only. A switch to another connection asks first when jobs exist.
 
+- **Cron** schedules in the **Schedule…** dialog (a second tab next to **Every**). A pattern with a seconds field (for example `0 0 9 * * MON-FRI`) runs in the local time zone. The builder has a **Start from** list of common patterns and six labelled fields with help for the field that has the focus. It has **Copy** and **Paste** for the expression, and a list of the next 5 times. A wrong field shows its error under it. **Start** stays off until the next times for the current fields have come. A job never sends a time twice. It skips a time that is more than 2 s late. In a daylight saving time change, a time in the skipped hour runs once after the gap. A fixed time in the repeated hour runs once. A step such as `0 */30 * * * *` runs on real instants. The scheduler also checks the wall clock at least every 60 s. So a clock change or a sleep of the computer does not send old times.
+
 ### Changed
 
 - The net events of a burst (for example the results of many scheduled publishes) are handled in batches.
