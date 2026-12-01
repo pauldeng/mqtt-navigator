@@ -548,9 +548,14 @@ impl Navigator {
                 })
                 .cancel_text("Cancel")
                 .on_ok(move |_, window, cx| {
-                    // A switch while live connects. A switch while not live only selects.
-                    weak.update(cx, |v, cx| v.switch_to(id, live || connect, window, cx))
-                        .ok();
+                    weak.update(cx, |v, cx| {
+                        // A switch while live connects. A switch while not live only selects.
+                        v.switch_to(id, live || connect, window, cx);
+                        // The dialog gives the focus back only when nothing has it. Take it now:
+                        // the menu button has the focus after the question (see above).
+                        v.menu_focus.focus(window, cx);
+                    })
+                    .ok();
                     true
                 })
         });

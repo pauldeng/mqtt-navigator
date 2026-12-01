@@ -511,6 +511,41 @@ fn tab_reaches_the_message_list(cx: &mut TestAppContext) {
     assert!(focused(&mut cx), "Tab did not reach the list");
 }
 
+/// "Switch connection" while connected: the menu button has the focus after the question, not
+/// the primary button. The dialog gives the focus back only when nothing has it.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn switch_connection_leaves_the_focus_on_the_menu_button(cx: &mut TestAppContext) {
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let other = Profile {
+        name: "other".into(),
+        host: "localhost".into(),
+        port: 18830,
+        transport: Transport::Tcp,
+        client_id: format!("nav-gui-{}", Uuid::new_v4()),
+        subscriptions: Vec::new(),
+        ..Profile::default()
+    };
+    let id = other.id;
+    nav.update(cx, |v, _| v.settings.profiles.push(other));
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.request_switch(id, false, w, cx)));
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(cx.update(|w, cx| w.has_active_dialog(cx)), "no question");
+    cx.simulate_keystrokes("enter");
+    for _ in 0..6 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+    }
+    let menu = nav.read_with(cx, |v, _| v.menu_focus.clone());
+    assert!(
+        cx.update(|w, _| menu.is_focused(w)),
+        "the menu button has no focus after Switch connection"
+    );
+}
+
 /// A switch back to a profile with as many rows as the other one must draw its own rows, also
 /// when the focus does not move. It needs no broker.
 #[gpui_kit::test]
@@ -1786,8 +1821,8 @@ fn a_full_composer_keeps_the_publish_button_above_the_status_bar(cx: &mut TestAp
     }
 }
 
-/// Enter in History closes it at once and the composer has the focus right away. A late focus
-/// restore could take the focus from a find bar. It needs no broker.
+/// Enter in History closes it at once and the composer has the focus right away. The close
+/// takes the focus (not the first row), so Enter does not recall that row. It needs no broker.
 #[gpui_kit::test]
 fn enter_in_history_closes_it_at_once(cx: &mut TestAppContext) {
     use gpui_kit::component::WindowExt as _;
@@ -1801,8 +1836,18 @@ fn enter_in_history_closes_it_at_once(cx: &mut TestAppContext) {
     let before = cx
         .update(|w, cx| w.focused(cx))
         .expect("a control has the focus");
-    cx.update(|w, cx| nav.update(cx, |v, cx| v.comp.update(cx, |c, cx| c.open_history(w, cx))));
+    use crate::composer::Draft;
+    let comp = nav.read_with(cx, |v, _| v.comp.clone());
+    comp.update(cx, |c, _| {
+        c.add_sent_for_test(Draft {
+            topic: "recalled/topic".into(),
+            ..Draft::default()
+        })
+    });
+    cx.update(|w, cx| comp.update(cx, |c, cx| c.open_history(w, cx)));
     cx.run_until_parked();
+    // The first frame of the dialog moves the focus to its first control.
+    draw_twice(cx);
     assert!(
         cx.update(|w, cx| w.has_active_dialog(cx)),
         "History is closed"
@@ -1818,6 +1863,8 @@ fn enter_in_history_closes_it_at_once(cx: &mut TestAppContext) {
         cx.update(|w, _| before.is_focused(w)),
         "the composer has no focus right after Enter"
     );
+    let topic = comp.read_with(cx, |c, cx| c.read_draft(cx).topic);
+    assert_eq!(topic, "", "Enter recalled the first row");
 }
 
 /// The pane closes while a control inside it holds the focus (a resize hides it): the root takes
@@ -2865,4 +2912,36 @@ fn a_cron_job_every_second_publishes_about_once_a_second(cx: &mut TestAppContext
     });
     nav.update(cx, |v, cx| v.sched_clear(cx));
     nav.read_with(cx, |v, _| assert!(v.sched.task.is_none()));
+}
+
+/// A confirm dialog gives the focus back to the control that had it, after its exit. The window
+/// has no focus for a moment, and the root must not take it then. It needs no broker.
+#[gpui_kit::test]
+fn a_confirm_dialog_gives_the_focus_back_to_the_list(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    insert_msg(cx, &nav, "a/b", "x");
+    draw_twice(cx);
+    let list = nav.read_with(cx, |v, _| v.list_focus.clone());
+    cx.update(|w, cx| list.focus(w, cx));
+    // Clear asks first. Enter chooses it, and the app redraws while the dialog leaves.
+    click(cx, "clear-messages");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(cx.update(|w, cx| w.has_active_dialog(cx)), "no dialog");
+    cx.simulate_keystrokes("enter");
+    for _ in 0..6 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+    }
+    assert!(
+        !nav.read_with(cx, |v, _| v.can_clear()),
+        "Enter did not choose Clear"
+    );
+    assert!(
+        cx.update(|w, _| list.is_focused(w)),
+        "the list has no focus after the dialog"
+    );
 }

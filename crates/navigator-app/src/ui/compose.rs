@@ -23,6 +23,8 @@ use crate::composer::{
 };
 use crate::inspector::size_text;
 
+/// The width of the focus ring of a gpui-kit control. A control draws the ring outside its box.
+const FOCUS_RING: Pixels = px(3.);
 /// Height of the payload editor (design pixels, see [`ui`]).
 const PAYLOAD_HEIGHT: f32 = 84.;
 /// Properties section: the width of the label column, and the width of the column at the end of a
@@ -675,6 +677,12 @@ impl ComposerPane {
         [self.more_focus.clone(), self.add_focus.clone()]
     }
 
+    /// For the window tests: a Sent entry in History.
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn add_sent_for_test(&mut self, draft: Draft) {
+        self.model.history.record_sent(draft);
+    }
+
     /// For the window tests: whether the property rows are stacked now.
     #[cfg(all(test, debug_assertions))]
     pub(super) fn rows_stacked(&self, rem: Pixels) -> bool {
@@ -981,7 +989,14 @@ impl ComposerPane {
                 .collect(),
         );
         let weak = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        // The dialog focuses its first control, a row. Enter would then recall that row. "Close"
+        // takes the focus instead, so Enter closes the dialog. Tab reaches the rows.
+        let close_focus = cx.focus_handle();
+        let first = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                close_focus.focus(window, cx);
+            }
             let muted = cx.theme().muted_foreground;
             let group = |title: &'static str, items: &[(u64, SharedString)], is_draft: bool| {
                 (!items.is_empty()).then(|| {
@@ -1008,7 +1023,7 @@ impl ComposerPane {
             dialog
                 .title("History")
                 // Enter closes at once, like Close. The default close restores the focus
-                // 250 ms later, which can take it from a find bar that opened in between.
+                // 250 ms later, and the composer has no focus until then.
                 .on_ok(|_, window, cx| {
                     window.close_dialog(cx);
                     false
@@ -1019,6 +1034,10 @@ impl ComposerPane {
                         .key_context("HistoryList")
                         .gap_2()
                         .max_h(ui(360.))
+                        // The list clips its content. The padding and the negative margin leave
+                        // room for the focus ring of a row that Tab focuses.
+                        .p(FOCUS_RING)
+                        .m(-FOCUS_RING)
                         .overflow_y_scroll()
                         .when(empty, |d| d.child(div().text_sm().child("No history yet.")))
                         .children(group("Drafts", &drafts, true))
@@ -1028,6 +1047,7 @@ impl ComposerPane {
                     h_flex().justify_end().child(
                         Button::new("history-close")
                             .label("Close")
+                            .track_focus(&close_focus)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
                 )

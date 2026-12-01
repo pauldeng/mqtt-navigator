@@ -1141,18 +1141,14 @@ impl Navigator {
         }
     }
 
-    /// Asks before it clears the retained message of the shown topic. "Cancel" has the focus.
+    /// Asks before it clears the retained message of the shown topic. The dialog focuses its first
+    /// control: "Cancel".
     pub(super) fn confirm_clear_retained(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((topic, _)) = self.selected_topic() else {
             return;
         };
         let weak = cx.entity().downgrade();
-        let cancel_focus = cx.focus_handle();
-        let first = std::cell::Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if first.replace(false) {
-                cancel_focus.focus(window, cx);
-            }
+        window.open_dialog(cx, move |dialog, _, _| {
             let (weak, topic) = (weak.clone(), topic.clone());
             dialog
                 .title(format!(
@@ -1171,7 +1167,6 @@ impl Navigator {
                         .child(
                             Button::new("clear-retained-cancel")
                                 .label("Cancel")
-                                .track_focus(&cancel_focus)
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
@@ -1919,9 +1914,12 @@ impl DetailsPane {
                     ));
                 }
                 if retained {
-                    menu = menu.separator().item(item("Clear retained…", |v, w, cx| {
-                        v.confirm_clear_retained(w, cx)
-                    }));
+                    menu = menu.separator().item(
+                        item("Clear retained…", |v, w, cx| {
+                            v.confirm_clear_retained(w, cx)
+                        })
+                        .danger(),
+                    );
                 }
                 menu
             })

@@ -265,7 +265,7 @@ Not used yet: `Spinner`, `Button::loading`, `Popover` with `TextView` (update no
 - Layout uses rem, not pixels. The theme `font_size` is the base rem and the app zoom. The helper `ui(px) -> Rems` (`rems(px / 16.0)`) turns a design pixel at the default 16 px rem into rems. Pixels are only for hairlines (1 px borders) and the minimum window size.
 - List row heights come from `window.rem_size()` in each frame, so the virtual lists follow the zoom.
 - Payloads and topics are selectable and can be copied.
-- Copy: sentence case for labels and section titles. A button or menu item that opens a dialog or sheet ends with "…". A confirm dialog has "Cancel" and a verb. Keep tooltips for icon-only buttons, and for shortcuts and disabled reasons. Rows use the default arrow cursor.
+- Copy: sentence case for labels and section titles. A button or menu item that opens a dialog or sheet ends with "…". A confirm dialog has "Cancel" and a verb. The dialog focuses its first control, "Cancel". In the dialogs Clear, Reconnect, Switch connection, Discard changes and Delete, press Enter to confirm. In Clear retained, Enter closes the dialog. A destructive menu item (**Remove**, **Clear retained…**) uses the danger colour. Keep tooltips for icon-only buttons, and for shortcuts and disabled reasons. Rows use the default arrow cursor.
 
 ## 7. States
 

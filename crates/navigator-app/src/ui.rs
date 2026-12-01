@@ -89,6 +89,12 @@ pub(crate) const fn ui(px: f32) -> Rems {
     rems(px / 16.0)
 }
 
+/// How long after a dialog closes its exit transition has ended and it has given the focus back
+/// (or left it where it is). A focus change that has to come after this waits that long.
+pub(crate) fn dialog_restore_wait() -> Duration {
+    *gpui_kit::component::dialog::ANIMATION_DURATION + Duration::from_millis(50)
+}
+
 const CONTEXT: &str = "Navigator";
 const LIST_CONTEXT: &str = "NavigatorList";
 const HIST_CONTEXT: &str = "NavigatorHistory";
@@ -988,6 +994,11 @@ pub struct Navigator {
     /// Local time zone offset in seconds. It is read once in the background.
     utc_offset: i32,
     root_focus: FocusHandle,
+    /// A dialog was open in the last frame, the control that had the focus before it, and
+    /// whether a timer will give the root the focus when no control has it (see `render`).
+    dialog_open: bool,
+    focus_before_dialog: Option<WeakFocusHandle>,
+    root_focus_due: bool,
     list_focus: FocusHandle,
     /// Connection generation of the shown data. Newer data from the net thread replaces it.
     gate: GenGate,
@@ -1245,6 +1256,9 @@ impl Navigator {
             anchor: None,
             utc_offset: 0,
             root_focus,
+            dialog_open: false,
+            focus_before_dialog: None,
+            root_focus_due: false,
             // A Tab stop: the keyboard reaches the rows with Tab.
             list_focus,
             gate: GenGate::default(),
@@ -4213,13 +4227,44 @@ impl Render for Navigator {
         self.rem = f32::from(window.rem_size());
         // Key bindings of the app need a focused control inside the root. With no focus (the
         // window starts inactive, or a click on an empty area), the root takes it.
-        if window.focused(cx).is_none() {
+        //
+        // A dialog closed with its Confirm action (Enter, or the main button) leaves the window
+        // without focus for its exit time, unless the action moved the focus first. Then it gives
+        // the focus back to the control that had it, but only when that control is alive and
+        // nothing else has the focus. So the root waits. The root does not take the focus while
+        // another dialog is open: the dialog below gets it.
+        let dialog = window.has_active_dialog(cx);
+        let dialog_left = std::mem::replace(&mut self.dialog_open, dialog) && !dialog;
+        if !dialog && !dialog_left {
+            self.focus_before_dialog = window.focused(cx).map(|h| h.downgrade());
+        }
+        if window.focused(cx).is_none() && !self.root_focus_due && !dialog {
             let root = self.root_focus.clone();
-            cx.defer_in(window, move |_, window, cx| {
-                if window.focused(cx).is_none() {
-                    root.focus(window, cx);
-                }
-            });
+            let restore_due = dialog_left
+                && self
+                    .focus_before_dialog
+                    .as_ref()
+                    .is_some_and(|h| h.upgrade().is_some());
+            if restore_due {
+                self.root_focus_due = true;
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(dialog_restore_wait()).await;
+                    this.update_in(cx, |v, window, cx| {
+                        v.root_focus_due = false;
+                        if window.focused(cx).is_none() {
+                            root.focus(window, cx);
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            } else {
+                cx.defer_in(window, move |_, window, cx| {
+                    if window.focused(cx).is_none() {
+                        root.focus(window, cx);
+                    }
+                });
+            }
         }
         self.sync_subs();
         // A notify during the draw does not schedule a frame, so it goes out after the draw.
@@ -4451,8 +4496,11 @@ fn sub_menu_items(
     } else if retry_remove {
         menu = menu.item(item("Retry remove", |v, f, _, cx| v.remove_sub(f, cx)));
     }
-    menu.separator()
-        .item(item("Remove", |v, f, _, cx| v.remove_sub(f, cx)).disabled(removing))
+    menu.separator().item(
+        item("Remove", |v, f, _, cx| v.remove_sub(f, cx))
+            .danger()
+            .disabled(removing),
+    )
 }
 
 /// A stable number for the element id of a tree row. `NodeId` keeps its fields private, and the
