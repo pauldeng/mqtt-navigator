@@ -1,7 +1,6 @@
 //! The command palette, the one place that runs actions (`run_cmd`), and the diagnostics.
 //! The table of actions is `crate::palette`. Key bindings and the palette call `run_cmd`.
 
-use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
@@ -259,11 +258,7 @@ impl Navigator {
         );
         let state = cx.new(|cx| CommandState::new(window, cx));
         let weak = cx.entity().downgrade();
-        let first = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if first.replace(false) {
-                state.update(cx, |s, cx| s.focus(window, cx));
-            }
+        window.open_dialog(cx, move |dialog, _, _| {
             let items = rows.iter().map(|(id, label, shortcut, current, reason)| {
                 let (shortcut, label, id, current, reason) =
                     (shortcut.clone(), *label, *id, *current, *reason);

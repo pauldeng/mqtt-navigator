@@ -15,6 +15,12 @@ All notable changes to this project are in this file. The format follows [Keep a
 - The net events of a burst (for example the results of many scheduled publishes) are handled in batches.
 
 - The app uses gpui-kit 0.12.0 (gpui-pre 0.3.15).
+- The menu items **Remove** (subscription) and **Clear retained…** show in the danger colour.
+- A confirm dialog puts the focus on its first button, **Cancel**. Space presses that button. In **Clear**, **Reconnect**, **Switch connection**, **Discard changes** and **Delete**, press Enter to confirm. In **Clear retained…**, Enter closes the dialog. The other dialogs focus their first control in the same way: in **Options**, Space changes the first switch. **History** puts the focus on **Close**, so Enter closes it.
+
+### Fixed
+
+- A row in **History** shows its whole focus ring.
 
 ## [0.2.9] - 2026-11-29
 
