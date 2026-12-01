@@ -2945,3 +2945,82 @@ fn a_confirm_dialog_gives_the_focus_back_to_the_list(cx: &mut TestAppContext) {
         "the list has no focus after the dialog"
     );
 }
+
+/// Two confirm dialogs one after the other: the wait after the first close must not take the
+/// focus while the second one leaves. It needs no broker.
+#[gpui_kit::test]
+fn back_to_back_confirm_dialogs_give_the_focus_back_to_the_list(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    draw_twice(cx);
+    let list = nav.read_with(cx, |v, _| v.list_focus.clone());
+    for round in 0..2 {
+        insert_msg(cx, &nav, &format!("a/{round}"), "x");
+        draw_twice(cx);
+        cx.update(|w, cx| list.focus(w, cx));
+        click(cx, "clear-messages");
+        cx.run_until_parked();
+        draw_twice(cx);
+        assert!(cx.update(|w, cx| w.has_active_dialog(cx)), "no dialog");
+        if round == 1 {
+            // The second dialog stays open past 250 ms after the first close (the restore of
+            // the first one is over) and closes before the 300 ms wait of the first one ends.
+            cx.executor().advance_clock(Duration::from_millis(170));
+            cx.run_until_parked();
+        }
+        cx.simulate_keystrokes("enter");
+        // The app redraws while the dialog leaves, then the second dialog opens 100 ms later.
+        nav.update(cx, |_, cx| cx.notify());
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        if round == 0 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+    }
+    for _ in 0..8 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+    }
+    assert!(
+        cx.update(|w, _| list.is_focused(w)),
+        "the list has no focus after the second dialog"
+    );
+}
+
+/// The command palette runs "Messages: Clear…". The question gives the focus back to the list
+/// that had it before the palette. It needs no broker.
+#[gpui_kit::test]
+fn clear_from_the_palette_gives_the_focus_back_to_the_list(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    insert_msg(cx, &nav, "a/b", "x");
+    draw_twice(cx);
+    let list = nav.read_with(cx, |v, _| v.list_focus.clone());
+    cx.update(|w, cx| list.focus(w, cx));
+    cx.simulate_keystrokes("secondary-k");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_input("Messages: Clear");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(cx.update(|w, cx| w.has_active_dialog(cx)), "no question");
+    cx.simulate_keystrokes("enter");
+    for _ in 0..8 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+    }
+    assert!(
+        !nav.read_with(cx, |v, _| v.can_clear()),
+        "Enter did not choose Clear"
+    );
+    assert!(
+        cx.update(|w, _| list.is_focused(w)),
+        "the list has no focus after the question"
+    );
+}
