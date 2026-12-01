@@ -561,7 +561,12 @@ impl Navigator {
     }
 
     /// "Change schedule…": the interval and the stop condition of a job.
-    fn sched_open_change(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sched_open_change(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(j) = self.sched.jobs.get(id) else {
             return;
         };
@@ -590,12 +595,16 @@ impl Navigator {
         let comp = self.comp.clone();
         let dialog = cx.new(|cx| ScheduleDialog::new(nav, comp, form, has_profile, window, cx));
         let footer = cx.new(|cx| ScheduleFooter::new(dialog.clone(), cx));
-        let first = std::cell::Cell::new(true);
+        // The dialog focuses its first control: the interval (Every). The first control of the
+        // Cron tab is the "Start from" list. The first field is the better start, so a Cron job
+        // takes the focus there when the dialog builds for the first time.
+        let first = std::cell::Cell::new(dialog.read(cx).kind == Kind::Cron);
         window.open_dialog(cx, move |d, window, cx| {
             if first.replace(false) {
-                dialog.update(cx, |s, cx| s.focus_first(window, cx));
+                dialog.update(cx, |s, cx| {
+                    s.fields[0].update(cx, |i, cx| i.focus(window, cx))
+                });
             }
-            let ok = dialog.clone();
             d.title(if editing {
                 "Change schedule"
             } else {
@@ -604,7 +613,9 @@ impl Navigator {
             .w(ui(DIALOG_W).to_pixels(window.rem_size()))
             // The top stays where it is when the content grows.
             .margin_top(ui(DIALOG_TOP).to_pixels(window.rem_size()))
-            .on_ok(move |_, window, cx| ok.update(cx, |s, cx| s.submit(window, cx)))
+            // Confirm can only come from the ✕ of the header (the body has `DialogBody`): it
+            // closes the dialog and never submits. Start and the inputs call `submit` themselves.
+            .on_ok(|_, _, _| true)
             .child(dialog.clone())
             .footer(footer.clone())
         });
@@ -727,18 +738,22 @@ impl Navigator {
         let tip = job_tooltip(j, &line, v3_note);
         let can_run = live && !matches!(j.state, State::Stopped(_) | State::Finished);
         let (state, weak) = (j.state.clone(), cx.entity().downgrade());
+        let section = self.sched.focus.clone();
         let menu = div()
             .id(("job-menu-wrap", id as usize))
             .flex_none()
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 Button::new(("job-menu", id as usize))
+                    .debug_selector(move || format!("job-menu-{id}"))
                     .ghost()
                     .xsmall()
                     .icon(IconName::Ellipsis)
                     .tab_stop(true)
                     .tooltip("Job actions")
                     .dropdown_menu(move |menu, _, _| {
+                        // A closed menu gives the focus to this handle. Else no control has it.
+                        let menu = menu.action_context(section.clone());
                         let item = |label: &'static str,
                                     run: fn(
                             &mut Navigator,
@@ -773,11 +788,13 @@ impl Navigator {
                             .item(item("Open in composer", |v, id, w, cx| {
                                 v.sched_open_in_composer(id, w, cx)
                             }))
-                            .item(item("Change schedule…", |v, id, w, cx| {
-                                v.sched_open_change(id, w, cx)
+                            .item(item("Change schedule…", |_, id, w, cx| {
+                                // The menu closes first and gives the focus to the section.
+                                // The dialog then gives it back to the section.
+                                cx.defer_in(w, move |v, w, cx| v.sched_open_change(id, w, cx));
                             }))
                             .separator()
-                            .item(item("Remove", |v, id, _, cx| v.sched_remove(id, cx)))
+                            .item(item("Remove", |v, id, _, cx| v.sched_remove(id, cx)).danger())
                     }),
             );
         let first_line = h_flex()
@@ -1176,15 +1193,6 @@ impl ScheduleDialog {
             dialog.start_preview(cx);
         }
         dialog
-    }
-
-    /// The first field of the shown tab gets the focus.
-    fn focus_first(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let first = match self.kind {
-            Kind::Every => &self.value,
-            Kind::Cron => &self.fields[0],
-        };
-        first.update(cx, |i, cx| i.focus(window, cx));
     }
 
     fn interval(&self, cx: &App) -> Result<Duration, &'static str> {
@@ -1694,6 +1702,8 @@ impl Render for ScheduleDialog {
             .child("Every")
             .child("Cron");
         v_flex()
+            // Enter submits from an input only, on its `PressEnter` (see `init` in ui.rs).
+            .key_context(super::DIALOG_BODY)
             .gap_3()
             .child(
                 div()
@@ -1774,6 +1784,7 @@ impl Render for ScheduleFooter {
         let dialog = self.dialog.clone();
         let danger = cx.theme().danger;
         v_flex()
+            .key_context(super::DIALOG_BODY)
             .gap_2()
             .children(problem.map(|p| div().text_xs().text_color(danger).child(p)))
             .child(

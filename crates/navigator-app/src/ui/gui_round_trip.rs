@@ -256,6 +256,44 @@ fn a_message_goes_through_the_broker_and_comes_back_as_received_and_in_the_pane(
         nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full == "two")
     });
 
+    // "Clear retained…" in the `⋯` menu of the pane: the menu closes first, and Cancel gives the
+    // focus back to the button, not to the root.
+    insert_msg_retained(cx, &nav, &topic);
+    draw_twice(cx);
+    click(cx, "details-more");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        cx.update(|w, cx| w.has_active_dialog(cx)),
+        "the menu did not open the question"
+    );
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+    let more = nav.read_with(cx, |v, cx| v.pane.read(cx).insp.more_focus.clone());
+    assert!(
+        cx.update(|w, _| more.is_focused(w)),
+        "the button of the pane has no focus after Cancel"
+    );
+    // Tab to "Clear retained message" and Enter presses that button (the dialog does not take
+    // the Enter as its own confirm and close).
+    click(cx, "details-more");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("tab");
+    press(cx, "enter");
+    settle_dialog(cx);
+    wait(cx, "the clear of the retained message", |cx| {
+        nav.read_with(cx, |v, _| {
+            rows(v).contains(&(Direction::Sent, topic.clone(), String::new()))
+        })
+    });
+
     // JSON mode: the text is not JSON, so the composer warns, and Publish still sends it.
     let mode = cx
         .debug_bounds("payload-mode")
@@ -338,6 +376,12 @@ fn received(cx: &mut VisualTestContext, nav: &Entity<Navigator>) -> Vec<(String,
             .map(|r| (r.1, r.2))
             .collect()
     })
+}
+
+/// The debug selector of the `⋯` button of a subscription row.
+#[cfg(feature = "broker-tests")]
+fn sub_row_menu(filter: &str) -> &'static str {
+    Box::leak(format!("sub-menu-{filter}").into_boxed_str())
 }
 
 /// The debug selector of a subscription row (the test needs a `&'static str`).
@@ -1556,6 +1600,7 @@ fn the_connection_rows_work_with_the_keyboard(cx: &mut TestAppContext) {
 fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_button(
     cx: &mut TestAppContext,
 ) {
+    use gpui_kit::component::WindowExt as _;
     let (mut cx, nav) = open(cx);
     let cx = &mut cx;
     // The last row is "Manage connections…", the third from the end is "Edit…".
@@ -1594,6 +1639,70 @@ fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_butto
             "the menu button has no focus after Discard ({title})"
         );
     }
+    // A field of the Advanced section has the focus and the draft has a change. New connection
+    // asks, and Discard collapses the section: the dialog gives the focus back to a field that is
+    // gone. The root must not take the focus behind the sheet, and the focus must not stay on
+    // the field: it goes to the name field of the sheet.
+    click(cx, "connection-menu");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("up up up enter");
+    cx.run_until_parked();
+    let sheet = open_sheet(cx, &nav);
+    cx.update(|w, cx| sheet.update(cx, |s, cx| s.make_invalid(true, w, cx)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(sheet_probe(cx, &nav).0, Some("will.delay_secs"));
+    cx.simulate_input("5");
+    cx.update(|w, cx| sheet.update(cx, |s, cx| s.new_row_for_test(w, cx)));
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        cx.update(|w, cx| w.has_active_dialog(cx)),
+        "no Discard question"
+    );
+    cx.simulate_keystrokes("enter");
+    settle_dialog(cx);
+    let name = sheet.read_with(cx, |s, cx| s.focus_target(cx));
+    let root = nav.read_with(cx, |v, _| v.root_focus.clone());
+    assert!(
+        cx.update(|w, _| name.is_focused(w) && !root.is_focused(w)),
+        "the focus is not in the sheet after Discard"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    // Delete the only saved profile from the open sheet. The Delete button is gone after that,
+    // and the dialog gives the focus back to it. The root must not take the focus behind the
+    // sheet: the focus goes to the sheet (the name field), so Escape still closes the sheet.
+    click(cx, "connection-menu");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("up up up enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    click(cx, "sheet-delete");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("enter");
+    // A Tab while the closed question has not given the focus back yet starts from nothing, and
+    // can go to a control of the window behind the sheet. The focus must go to the sheet at
+    // once (no wait for the restore), so that Escape right after still closes the sheet.
+    cx.simulate_keystrokes("tab");
+    cx.executor().advance_clock(Duration::from_millis(20));
+    cx.run_until_parked();
+    cx.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(nav.read_with(cx, |v, _| v.settings.profiles.is_empty()));
+    let sheet = open_sheet(cx, &nav);
+    let name = sheet.read_with(cx, |s, cx| s.focus_target(cx));
+    let root = nav.read_with(cx, |v, _| v.root_focus.clone());
+    assert!(
+        cx.update(|w, _| name.is_focused(w) && !root.is_focused(w)),
+        "the focus is not in the sheet after Delete"
+    );
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+    assert!(
+        !cx.update(|w, cx| w.has_active_sheet(cx)),
+        "Escape did not close the sheet after Delete"
+    );
 }
 
 /// Escape in a menu returns the focus to the button that opened it, not to the window root.
@@ -1975,6 +2084,33 @@ fn insert_msg(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topic: &str, 
         if v.sel_topic.is_none() {
             v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
         }
+        cx.notify();
+    });
+}
+
+/// Stores a retained message of `topic` and selects it (the retained flag makes "Clear retained…"
+/// show while connected).
+#[cfg(feature = "broker-tests")]
+fn insert_msg_retained(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topic: &str) {
+    use navigator_core::net::Protocol;
+    use navigator_core::store::Insert;
+    use navigator_core::{Incoming, MsgProps, Qos};
+    nav.update(cx, |v, cx| {
+        let r = v.store.insert(Incoming {
+            generation: v.gate.generation(),
+            topic: topic.into(),
+            payload: "kept".into(),
+            qos: Qos::AtMostOnce,
+            retain: true,
+            props: MsgProps::default(),
+            received_at: std::time::SystemTime::UNIX_EPOCH,
+            protocol: Protocol::V5,
+            seq: 0,
+        });
+        let Insert::Stored(id) = r else {
+            panic!("not stored");
+        };
+        v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
         cx.notify();
     });
 }
@@ -2406,9 +2542,17 @@ fn the_schedule_dialog_starts_a_job_that_shows_as_a_row_and_remove_all_ends_it(
     use crate::schedule::State;
     let (mut cx, nav) = open(cx);
     let cx = &mut cx;
+    // The details pane is open: the frame check of a lost focus must also run then.
+    insert_msg(cx, &nav, "sched/other", "1");
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| v.details_open && !v.narrow));
     // No job: no section, no status bar button, and no task.
     assert!(cx.debug_bounds("scheduled-status").is_none());
     fill_composer(cx, "sched/gui", r#"{"a":1}"#);
+    // The control that has the focus now: the dialog gives it back after Start and after Cancel.
+    let before = cx
+        .update(|w, cx| w.focused(cx))
+        .expect("a control has the focus");
     cx.simulate_keystrokes("secondary-k");
     cx.simulate_input("Publish: Schedule");
     cx.simulate_keystrokes("enter");
@@ -2428,6 +2572,37 @@ fn the_schedule_dialog_starts_a_job_that_shows_as_a_row_and_remove_all_ends_it(
             .is_some(),
         "the header keeps the size from before the Beautify"
     );
+    // Three Tabs from the interval reach Cancel (the switch is off while offline). Enter on Cancel presses Cancel:
+    // it does not start the job. (The dialog opens again for the rest of the test.)
+    cx.simulate_keystrokes("tab tab tab");
+    press(cx, "enter");
+    settle_dialog(cx);
+    assert!(
+        cx.debug_bounds("schedule-start").is_none(),
+        "Cancel did not close"
+    );
+    assert!(nav.read_with(cx, |v, _| v.sched.jobs.list.is_empty()));
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Publish: Schedule");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    // Enter on the ✕ of the header (the 5th Tab offline) is the dialog's Confirm: it closes the
+    // dialog and never starts the job.
+    cx.simulate_keystrokes("tab tab tab tab tab");
+    press(cx, "enter");
+    settle_dialog(cx);
+    assert!(nav.read_with(cx, |v, _| v.sched.jobs.list.is_empty()));
+    assert!(
+        cx.debug_bounds("schedule-start").is_none(),
+        "Enter on the ✕ did not close the dialog"
+    );
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Publish: Schedule");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    // The dialog focuses the interval, not the tabs: Select all and the digit go to the input.
     // 0 s is under the minimum: Enter keeps the dialog open and starts nothing.
     cx.simulate_keystrokes("secondary-a");
     cx.simulate_input("0");
@@ -2456,6 +2631,12 @@ fn the_schedule_dialog_starts_a_job_that_shows_as_a_row_and_remove_all_ends_it(
         assert_eq!(jobs[0].state, State::Waiting);
         assert!(v.sched.jobs.next_wake().is_none());
     });
+    // Start gives the focus back, and the fallback of the root does not take it.
+    settle_dialog(cx);
+    assert!(
+        cx.update(|w, _| before.is_focused(w)),
+        "the composer has no focus after Start"
+    );
     draw_twice(cx);
     assert!(
         cx.debug_bounds("job-1").is_some(),
@@ -2464,6 +2645,46 @@ fn the_schedule_dialog_starts_a_job_that_shows_as_a_row_and_remove_all_ends_it(
     assert!(
         cx.debug_bounds("scheduled-status").is_some(),
         "no status bar button"
+    );
+    // Change schedule opens on the interval, and Esc gives the focus back too.
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.sched_open_change(1, w, cx)));
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(cx.debug_bounds("schedule-start").is_some(), "no dialog");
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("9");
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+    assert!(
+        cx.debug_bounds("schedule-start").is_none(),
+        "Esc did not close"
+    );
+    assert!(
+        cx.update(|w, _| before.is_focused(w)),
+        "the composer has no focus after Cancel"
+    );
+    nav.read_with(cx, |v, _| {
+        let every = v.sched.jobs.list[0].schedule.every();
+        assert_eq!(every, Some(Duration::from_secs(5)), "Esc saved a change");
+    });
+    // The same from the `⋯` menu of the row: the menu is gone when the dialog opens, so the
+    // dialog gives the focus back to the Scheduled section, and not to the root.
+    click(cx, "job-menu-1");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("down down down down enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("schedule-start").is_some(),
+        "the menu did not open Change schedule"
+    );
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+    let section = nav.read_with(cx, |v, _| v.sched.focus.clone());
+    assert!(
+        cx.update(|w, _| section.is_focused(w)),
+        "the Scheduled section has no focus after Cancel from the row menu"
     );
     click(cx, "scheduled-status");
 
@@ -2483,6 +2704,14 @@ fn the_schedule_dialog_starts_a_job_that_shows_as_a_row_and_remove_all_ends_it(
     });
     assert!(cx.debug_bounds("job-1").is_none());
     assert!(cx.debug_bounds("scheduled-status").is_none());
+    // The Scheduled section had the focus and is gone: the root takes it (not a handle that is
+    // not in the frame).
+    settle_dialog(cx);
+    let root = nav.read_with(cx, |v, _| v.root_focus.clone());
+    assert!(
+        cx.update(|w, _| root.is_focused(w)),
+        "the focus is on a section that is gone"
+    );
 }
 
 /// One job at the fastest interval against Mosquitto: every tick is a Sent row with a result, the
@@ -2530,6 +2759,54 @@ fn a_scheduled_job_publishes_at_its_interval_waits_through_a_reconnect_and_stops
         })
     };
     subscribe(cx, &nav, &topic);
+    // "Options…" in the `⋯` menu of the subscription row (MQTT 5): the menu closes first, and
+    // Esc gives the focus back to the list, not to the root.
+    draw_twice(cx);
+    click(cx, sub_row_menu(&topic));
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("up up enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        cx.update(|w, cx| w.has_active_dialog(cx)),
+        "the menu did not open the options"
+    );
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+    let list = nav.read_with(cx, |v, _| v.subs_focus.clone());
+    assert!(
+        cx.update(|w, _| list.is_focused(w)),
+        "the subscription list has no focus after Esc"
+    );
+    // Enter on the "Publish once now" switch (enabled while connected) presses the switch. It does
+    // not submit the dialog: no job starts, and the dialog stays open. Enter in the "Stop after"
+    // input still submits.
+    fill_composer(cx, &format!("{topic}/sw"), "x");
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Publish: Schedule");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("tab tab tab");
+    press(cx, "enter");
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("schedule-start").is_some(),
+        "Enter on the switch closed the dialog"
+    );
+    assert!(nav.read_with(cx, |v, _| v.sched.jobs.list.is_empty()));
+    cx.simulate_keystrokes("shift-tab");
+    cx.simulate_input("3");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        nav.read_with(cx, |v, _| v.sched.jobs.list.len()),
+        1,
+        "Enter in Stop after did not submit"
+    );
+    nav.update(cx, |v, cx| v.sched_clear(cx));
+    settle_dialog(cx);
     let id = nav
         .update(cx, |v, cx| {
             v.sched_start(
@@ -2717,6 +2994,59 @@ fn scheduled_qos_1_publishes_keep_to_half_of_a_small_broker_window(cx: &mut Test
     });
 }
 
+/// The details sheet of a narrow window: the History tab focuses the list of the History, and an
+/// empty History has no list. The focus must not stay on that handle (Escape would no longer
+/// close the sheet): the pane of the sheet takes it. It needs no broker.
+#[gpui_kit::test]
+fn the_details_sheet_keeps_a_live_focus_when_the_history_has_no_list(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    cx.simulate_resize(size(px(700.), px(900.)));
+    insert_msg(cx, &nav, "narrow/topic", "x");
+    nav.update(cx, |v, cx| {
+        v.details_open = true;
+        v.want_sheet = true;
+        cx.notify();
+    });
+    draw_twice(cx);
+    cx.run_until_parked();
+    assert!(
+        cx.update(|w, cx| w.has_active_sheet(cx)),
+        "no details sheet"
+    );
+    // The click on the History tab of a message with no History focuses the list handle, and the
+    // list is not drawn. The Message tab does not draw it either: the same lost focus.
+    let pane = nav.read_with(cx, |v, _| v.pane.clone());
+    cx.update(|w, cx| {
+        pane.update(cx, |p, cx| {
+            p.insp.hist_focus.focus(w, cx);
+            cx.notify();
+        })
+    });
+    settle_dialog(cx);
+    let live = nav.read_with(cx, |v, cx| v.pane.read(cx).insp.pane_focus.clone());
+    assert!(
+        cx.update(|w, _| live.is_focused(w)),
+        "the focus is on a list that is not drawn"
+    );
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+    assert!(
+        !cx.update(|w, cx| w.has_active_sheet(cx)),
+        "Escape did not close the details sheet"
+    );
+}
+
+/// Time for a closing dialog to leave and to give the focus back, with a draw in each step.
+fn settle_dialog(cx: &mut VisualTestContext) {
+    for _ in 0..8 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+    }
+}
+
 /// Opens the Schedule dialog on the Cron tab, with a message in the composer.
 fn open_cron_dialog(cx: &mut VisualTestContext, topic: &str) {
     fill_composer(cx, topic, "tick");
@@ -2847,6 +3177,17 @@ fn the_cron_builder_checks_the_fields_and_starts_a_cron_job(cx: &mut TestAppCont
         assert_eq!(jobs[0].state, State::Waiting);
     });
     assert!(cx.debug_bounds("job-1").is_some());
+    // Change schedule on a Cron job focuses the first field, not the "Start from" list: its help
+    // shows. (The dialog of Start must be gone first: its help text is for another field.)
+    settle_dialog(cx);
+    assert!(cx.debug_bounds("cron-help-0").is_none());
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.sched_open_change(1, w, cx)));
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("cron-help-0").is_some(),
+        "no focus in field 0"
+    );
 }
 
 /// The Cron builder to a Cron job to a Scheduled row to real publishes, against Mosquitto: a

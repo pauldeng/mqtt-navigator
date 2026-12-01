@@ -413,6 +413,11 @@ impl ConnectionSheet {
         this
     }
 
+    /// The control that takes the focus when the one that had it is gone: the name field.
+    pub fn focus_target(&self, cx: &App) -> FocusHandle {
+        self.name.read(cx).focus_handle(cx)
+    }
+
     /// Opens the sheet for `entity`. Call it again to show the same draft after a close.
     /// `focus_name`: put the focus in the name field (not when a dialog opens on top).
     pub fn open(entity: &Entity<Self>, focus_name: bool, window: &mut Window, cx: &mut App) {
@@ -869,6 +874,13 @@ impl ConnectionSheet {
                     true
                 })
         });
+    }
+
+    /// For the window tests: the "New connection" row of the list (it asks when the draft has
+    /// changes).
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn new_row_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.guard(Act::New, window, cx);
     }
 
     fn run(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
@@ -1486,6 +1498,7 @@ impl Render for ConnectionSheet {
                 d.child(
                     div().pt_2().child(
                         Button::new("delete")
+                            .debug_selector(|| "sheet-delete".into())
                             .small()
                             .danger()
                             .label("Delete connection…")

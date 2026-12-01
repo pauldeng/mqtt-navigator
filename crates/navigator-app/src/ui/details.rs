@@ -130,7 +130,7 @@ pub(super) struct Inspector {
     /// A History row that the user chose. The Message tab shows it instead of the selection.
     pub(super) hist_pick: Option<(u64, Msg)>,
     /// The History list takes the keys. `hist_cursor` is the row that Up and Down moved to.
-    hist_focus: FocusHandle,
+    pub(super) hist_focus: FocusHandle,
     hist_cursor: Option<u64>,
     hist_scroll: UniformListScrollHandle,
     /// The full topic of the header, as a read-only input, so that the text can be selected.
@@ -146,6 +146,9 @@ pub(super) struct Inspector {
     value_focus: FocusHandle,
     /// The pane. When it closes with the focus inside, the root takes the focus.
     pub(super) pane_focus: FocusHandle,
+    /// The `⋯` button of the pane. A closed menu gives the focus to it (and a dialog that the
+    /// menu opened gives it back there).
+    pub(super) more_focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -222,6 +225,7 @@ impl Inspector {
             props_open: false,
             value_focus: cx.focus_handle(),
             pane_focus: cx.focus_handle(),
+            more_focus: cx.focus_handle().tab_stop(true),
             _subs: subs,
         }
     }
@@ -1162,6 +1166,7 @@ impl Navigator {
                 )
                 .footer(
                     h_flex()
+                        .key_context(super::DIALOG_BODY)
                         .gap_2()
                         .justify_end()
                         .child(
@@ -1298,9 +1303,10 @@ impl DetailsPane {
         v_flex()
             .size_full()
             .debug_selector(|| "details-pane".into())
+            // The sheet has its own focus and keys. The pane is its live owner of the focus.
+            .track_focus(&self.insp.pane_focus)
             .when(!sheet, |d| {
-                d.track_focus(&self.insp.pane_focus)
-                    .key_context("DetailsPane")
+                d.key_context("DetailsPane")
                     .on_action(move |_: &CloseDetails, window, cx| {
                         nav.update(cx, |v, cx| v.close_details(window, cx)).ok();
                     })
@@ -1848,13 +1854,17 @@ impl DetailsPane {
         });
         let (retained, sheet, expanded) = (inputs.retained, inputs.sheet, inputs.expanded);
         let (pick, wrap) = (self.insp.choice.pick, self.insp.wrap);
+        let more_focus = self.insp.more_focus.clone();
         Button::new("details-more")
+            .track_focus(&self.insp.more_focus)
+            .debug_selector(|| "details-more".into())
             .ghost()
             .xsmall()
             .icon(IconName::Ellipsis)
             .tab_stop(true)
             .tooltip("Details actions")
             .dropdown_menu(move |menu, window, cx| {
+                let menu = menu.action_context(more_focus.clone());
                 // An action of the pane and an action of the window.
                 let own = |label: &'static str,
                            run: fn(&mut DetailsPane, &mut Window, &mut Context<DetailsPane>)| {
@@ -1915,8 +1925,10 @@ impl DetailsPane {
                 }
                 if retained {
                     menu = menu.separator().item(
-                        item("Clear retained…", |v, w, cx| {
-                            v.confirm_clear_retained(w, cx)
+                        item("Clear retained…", |_, w, cx| {
+                            // The menu closes first and gives the focus to its button. The
+                            // dialog then gives it back there.
+                            cx.defer_in(w, |v, w, cx| v.confirm_clear_retained(w, cx));
                         })
                         .danger(),
                     );
