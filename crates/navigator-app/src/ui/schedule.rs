@@ -12,13 +12,17 @@ use gpui_kit::component::tooltip::Tooltip;
 
 use super::*;
 use crate::composer::Draft;
-use crate::schedule::{self, JobList, Skip, State, Unit};
+use crate::cron::{self, Field, Fields, Occurrence};
+use crate::schedule::{self, CronSpec, JobList, Schedule, Skip, State, Unit};
+use jiff::Timestamp;
 use navigator_core::net::Outgoing;
 
 /// One wake-up publishes for at most this long (plan 4.4, "Frame budget").
 const TICK_BUDGET: Duration = Duration::from_millis(1);
 /// The Scheduled rows redraw for the counts at most this often.
 const SECTION_REDRAW: Duration = Duration::from_secs(1);
+/// The preview of the Cron builder waits this long after the last edit.
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(300);
 /// Height of the header of the Scheduled section (design pixels).
 const SCHED_HEADER_H: f32 = 28.;
 /// The Scheduled section takes at most this part of the pane height.
@@ -117,6 +121,7 @@ impl Navigator {
             return;
         }
         self.sched.wave = wave;
+        self.sched_clock(cx);
         self.sched
             .jobs
             .connection_changed(wave.is_some(), Instant::now());
@@ -179,6 +184,7 @@ impl Navigator {
     /// Starts the scheduler task again for the new earliest due time. With no Running job no
     /// task exists. Do not call it from the task itself: `sched_rearm_later` does.
     fn sched_rearm(&mut self, cx: &mut Context<Self>) {
+        self.sched_requests(cx);
         self.sched.task = None;
         if self.sched.jobs.next_wake().is_none() {
             self.sched.nap = None;
@@ -212,6 +218,63 @@ impl Navigator {
         }));
     }
 
+    /// Gives the two clocks to the jobs. A jump of the wall clock makes Cron jobs ask again: the
+    /// requests start now, also when the action that called this fails later.
+    fn sched_clock(&mut self, cx: &mut Context<Self>) {
+        if self.sched.jobs.clock(Instant::now(), Timestamp::now()) {
+            self.sched_after(cx);
+        }
+    }
+
+    /// Starts the background calculations that Cron jobs wait for. The time zone is read there,
+    /// never on the UI thread.
+    fn sched_requests(&mut self, cx: &mut Context<Self>) {
+        for q in self.sched.jobs.take_requests() {
+            let (job, run, rev) = (q.job, q.run, q.rev);
+            cx.spawn(async move |this, cx| {
+                let times = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let tz = jiff::tz::TimeZone::system();
+                        cron::occurrences(&q.cron, &tz, q.after, cron::MAX_TIMES)
+                    })
+                    .await;
+                this.update(cx, |v, cx| v.sched_cron_result(job, run, rev, times, cx))
+                    .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// The next times of a Cron job came.
+    fn sched_cron_result(
+        &mut self,
+        job: u64,
+        run: u64,
+        rev: u64,
+        times: Vec<Occurrence>,
+        cx: &mut Context<Self>,
+    ) {
+        // The clocks first: a step of the wall clock since the request makes this answer old
+        // (the check asks again, and the answer is dropped by its revision).
+        self.sched_clock(cx);
+        let (list_rev, wake) = (self.sched.jobs.rev, self.sched.jobs.next_wake());
+        if !self
+            .sched
+            .jobs
+            .cron_result(job, run, rev, times, Instant::now())
+        {
+            return;
+        }
+        if self.sched.jobs.rev != list_rev || self.sched.jobs.next_wake() != wake {
+            // A new next time (or a state change): the task starts again.
+            self.sched_after(cx);
+        }
+        // The row shows the next time: the Scheduled section draws again (at most once a second).
+        self.sched_poke(false, cx);
+        self.sched_requests(cx);
+    }
+
     fn sched_rearm_later(&self, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
         cx.defer(move |cx| {
@@ -222,6 +285,8 @@ impl Navigator {
     /// The task woke up: every job that is due publishes. One anchor, one redraw.
     fn sched_wake(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
+        // A step of the wall clock (set, or asleep) makes Cron jobs ask again, before they fire.
+        self.sched.jobs.clock(now, Timestamp::now());
         if !self.sched_live() {
             // The status has not come yet (or it was a race): wait for the connection.
             self.sched.wave = None;
@@ -242,6 +307,7 @@ impl Navigator {
         });
         self.restore_anchor();
         self.sched.jobs = jobs;
+        self.sched_requests(cx);
         // `record_sent` adds rows without a merge: the batch eviction must run.
         if self.store.has_work() {
             self.kick_work();
@@ -335,7 +401,7 @@ impl Navigator {
     pub(super) fn sched_start(
         &mut self,
         draft: Draft,
-        interval: Duration,
+        schedule: Schedule,
         stop_after: Option<u32>,
         once: bool,
         cx: &mut Context<Self>,
@@ -345,10 +411,11 @@ impl Navigator {
         }
         let out = self.sched_check(&draft)?;
         let live = self.sched_live();
+        self.sched_clock(cx);
         let id = self
             .sched
             .jobs
-            .add(draft, out, interval, stop_after, live, Instant::now())?;
+            .add(draft, out, schedule, stop_after, live, Instant::now())?;
         if once && live {
             self.sched_run(id, false, cx);
         }
@@ -385,13 +452,14 @@ impl Navigator {
     fn sched_change(
         &mut self,
         id: u64,
-        interval: Duration,
+        schedule: Schedule,
         stop_after: Option<u32>,
         cx: &mut Context<Self>,
     ) {
+        self.sched_clock(cx);
         self.sched
             .jobs
-            .change(id, interval, stop_after, Instant::now());
+            .change(id, schedule, stop_after, Instant::now());
         self.sched_after(cx);
     }
 
@@ -404,6 +472,7 @@ impl Navigator {
     /// connection.
     fn sched_resume(&mut self, id: u64, cx: &mut Context<Self>) {
         let live = self.sched_live();
+        self.sched_clock(cx);
         self.sched.jobs.resume(id, live, Instant::now());
         if live {
             self.sched_check_jobs(Some(id));
@@ -418,6 +487,7 @@ impl Navigator {
 
     pub(super) fn sched_resume_all(&mut self, cx: &mut Context<Self>) {
         let live = self.sched_live();
+        self.sched_clock(cx);
         self.sched.jobs.resume_all(live, Instant::now());
         if live {
             self.sched_check_jobs(None);
@@ -482,7 +552,9 @@ impl Navigator {
         let form = Form {
             edit: None,
             draft,
+            kind: Kind::Every,
             interval: Duration::from_secs(5),
+            cron: cron::fields_of(cron::DEFAULT_EXPR),
             stop_after: None,
         };
         self.open_schedule_form(form, window, cx);
@@ -493,10 +565,16 @@ impl Navigator {
         let Some(j) = self.sched.jobs.get(id) else {
             return;
         };
+        let (kind, interval, cron_fields) = match &j.schedule {
+            Schedule::Every(d) => (Kind::Every, *d, cron::fields_of(cron::DEFAULT_EXPR)),
+            Schedule::Cron(c) => (Kind::Cron, Duration::from_secs(5), cron::fields_of(&c.text)),
+        };
         let form = Form {
             edit: Some(id),
             draft: j.draft.clone(),
-            interval: j.interval,
+            kind,
+            interval,
+            cron: cron_fields,
             stop_after: j.stop_after,
         };
         self.open_schedule_form(form, window, cx);
@@ -511,10 +589,11 @@ impl Navigator {
         let editing = form.edit.is_some();
         let comp = self.comp.clone();
         let dialog = cx.new(|cx| ScheduleDialog::new(nav, comp, form, has_profile, window, cx));
+        let footer = cx.new(|cx| ScheduleFooter::new(dialog.clone(), cx));
         let first = std::cell::Cell::new(true);
         window.open_dialog(cx, move |d, window, cx| {
             if first.replace(false) {
-                dialog.update(cx, |s, cx| s.value.update(cx, |i, cx| i.focus(window, cx)));
+                dialog.update(cx, |s, cx| s.focus_first(window, cx));
             }
             let ok = dialog.clone();
             d.title(if editing {
@@ -522,8 +601,12 @@ impl Navigator {
             } else {
                 "Schedule"
             })
+            .w(ui(DIALOG_W).to_pixels(window.rem_size()))
+            // The top stays where it is when the content grows.
+            .margin_top(ui(DIALOG_TOP).to_pixels(window.rem_size()))
             .on_ok(move |_, window, cx| ok.update(cx, |s, cx| s.submit(window, cx)))
             .child(dialog.clone())
+            .footer(footer.clone())
         });
     }
 
@@ -624,8 +707,14 @@ impl Navigator {
     ) -> AnyElement {
         let id = j.id;
         let row_id = ("job", id as usize);
-        let next = (j.state == State::Running).then(|| self.clock_text(j.next));
-        let line = schedule::job_line(j, next.as_deref());
+        let next = (j.state == State::Running)
+            .then(|| match j.schedule {
+                Schedule::Every(_) => Some(self.clock_text(j.next)),
+                Schedule::Cron(_) => j.cron_next_text().map(str::to_string),
+            })
+            .flatten();
+        let waits = self.sched.jobs.waits_for_clock(j, Instant::now());
+        let line = schedule::job_line(j, next.as_deref(), waits);
         let problem = matches!(j.state, State::Stopped(_));
         let dot = match j.state {
             State::Running => Some(theme.success),
@@ -816,13 +905,28 @@ fn job_tooltip(j: &schedule::Job, line: &str, v3_note: bool) -> String {
 // The Schedule dialog
 // ---------------------------------------------------------------------------------------------
 
+/// The width of the dialog (design pixels). The body scrolls and the footer stays.
+const DIALOG_W: f32 = 640.;
+/// The distance of the dialog from the top of the window (design pixels).
+const DIALOG_TOP: f32 = 40.;
+/// The width of one Cron field (design pixels): six of them and the gaps fit in the dialog.
+const CRON_FIELD_W: f32 = 94.;
+
 /// What the dialog starts from.
 struct Form {
     /// The job that "Change schedule…" edits. `None`: a new job.
     edit: Option<u64>,
     draft: Draft,
+    kind: Kind,
     interval: Duration,
+    cron: Fields,
     stop_after: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Every,
+    Cron,
 }
 
 #[derive(Clone)]
@@ -836,6 +940,22 @@ impl SearchableListItem for UnitItem {
     }
 
     fn value(&self) -> &Unit {
+        &self.0
+    }
+}
+
+/// An item of "Start from": a preset, or "Custom" (`None`) when the fields are not a preset.
+#[derive(Clone)]
+struct PresetItem(Option<usize>);
+
+impl SearchableListItem for PresetItem {
+    type Value = Option<usize>;
+
+    fn title(&self) -> SharedString {
+        self.0.map_or("Custom", |i| cron::PRESETS[i].0).into()
+    }
+
+    fn value(&self) -> &Option<usize> {
         &self.0
     }
 }
@@ -862,14 +982,28 @@ fn message_summary(d: &Draft) -> String {
     s
 }
 
+/// The next times that the builder shows.
+enum Preview {
+    /// Nothing yet.
+    None,
+    Times {
+        times: Vec<Occurrence>,
+        zone: String,
+    },
+    /// The pattern has no time (also when `croner` gave up its search).
+    Never,
+}
+
 struct ScheduleDialog {
     nav: WeakEntity<Navigator>,
     edit: Option<u64>,
     summary: String,
+    kind: Kind,
     value: Entity<InputState>,
     unit: Entity<SelectState<Vec<UnitItem>>>,
     stop: Entity<InputState>,
-    once: bool,
+    /// "Publish once now" for Every and for Cron.
+    once: [bool; 2],
     /// A new job (not a change of a schedule).
     is_new: bool,
     has_profile: bool,
@@ -878,6 +1012,28 @@ struct ScheduleDialog {
     /// Start or Save worked. Enter can come twice (the field and the dialog): the second one
     /// does nothing.
     done: bool,
+    // The Cron builder.
+    fields: Vec<Entity<InputState>>,
+    preset: Entity<SelectState<Vec<PresetItem>>>,
+    /// The field that has or had the focus: the help shows for it.
+    focused: Option<usize>,
+    checked: cron::Checked,
+    /// The six texts that `checked` and the preview are for.
+    previewed: Fields,
+    /// The revision of the fields. Each edit raises it at once.
+    rev: u64,
+    /// The newest request for the preview. An older result is dropped.
+    req: u64,
+    /// The revision that the preview shows. Start needs it to be the current one.
+    shown_rev: Option<u64>,
+    /// The two clocks when the list came. Start needs them to agree still: a step of the wall
+    /// clock since then makes the list wrong, and the next refresh (at most 60 s) makes a new one.
+    shown_at: Option<(Instant, Timestamp)>,
+    preview: Preview,
+    debounce: Option<Task<()>>,
+    refresh: Option<Task<()>>,
+    /// The text of a failed Paste.
+    paste_error: Option<&'static str>,
     _subs: Vec<Subscription>,
 }
 
@@ -908,13 +1064,46 @@ impl ScheduleDialog {
             let items = Unit::ALL.map(UnitItem).to_vec();
             SelectState::new(items, Some(IndexPath::new(at)), window, cx)
         });
-        let mut subs =
-            vec![
-                cx.subscribe(&unit_select, |d, _, _: &SelectEvent<Vec<UnitItem>>, cx| {
-                    d.error = None;
-                    cx.notify();
-                }),
-            ];
+        let fields: Vec<Entity<InputState>> = form
+            .cron
+            .iter()
+            .map(|text| {
+                cx.new(|cx| {
+                    // Also a keyboard paste stops at the limit of a field.
+                    let mut s = InputState::new(window, cx)
+                        .placeholder("*")
+                        .validate(|t, _| t.len() <= cron::MAX_FIELD);
+                    s.set_value(text.clone(), window, cx);
+                    s
+                })
+            })
+            .collect();
+        let preset_ix = cron::PRESETS
+            .iter()
+            .position(|(_, e)| *e == cron::expression(&form.cron));
+        let preset = cx.new(|cx| {
+            let items: Vec<PresetItem> = (0..cron::PRESETS.len())
+                .map(|i| PresetItem(Some(i)))
+                .chain([PresetItem(None)])
+                .collect();
+            let at = preset_ix.unwrap_or(cron::PRESETS.len());
+            SelectState::new(items, Some(IndexPath::new(at)), window, cx)
+        });
+        let mut subs = vec![
+            cx.subscribe(&unit_select, |d, _, _: &SelectEvent<Vec<UnitItem>>, cx| {
+                d.error = None;
+                cx.notify();
+            }),
+            cx.subscribe_in(
+                &preset,
+                window,
+                |d, _, ev: &SelectEvent<Vec<PresetItem>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(Some(i))) = ev {
+                        d.set_fields(&cron::fields_of(cron::PRESETS[*i].1), window, cx);
+                    }
+                },
+            ),
+        ];
         for input in [&value, &stop] {
             subs.push(cx.subscribe_in(
                 input,
@@ -932,6 +1121,21 @@ impl ScheduleDialog {
                 },
             ));
         }
+        for input in &fields {
+            subs.push(
+                cx.subscribe_in(
+                    input,
+                    window,
+                    move |d, _, ev: &InputEvent, window, cx| match ev {
+                        InputEvent::Change => d.fields_changed(window, cx),
+                        InputEvent::PressEnter { .. } => {
+                            d.submit(window, cx);
+                        }
+                        _ => {}
+                    },
+                ),
+            );
+        }
         // Start schedules the live draft: a Beautify that ends while the dialog is open changes
         // the size in the header.
         if form.edit.is_none() {
@@ -940,20 +1144,47 @@ impl ScheduleDialog {
                 cx.notify();
             }));
         }
-        Self {
+        let mut dialog = Self {
             nav,
             edit: form.edit,
             summary: message_summary(&form.draft),
+            kind: form.kind,
             value,
             unit: unit_select,
             stop,
-            once: form.edit.is_none(),
+            once: [form.edit.is_none(), false],
             is_new: form.edit.is_none(),
             has_profile,
             error: None,
             done: false,
+            fields,
+            preset,
+            focused: None,
+            checked: cron::check(&form.cron),
+            previewed: form.cron.clone(),
+            rev: 0,
+            req: 0,
+            shown_rev: None,
+            shown_at: None,
+            preview: Preview::None,
+            debounce: None,
+            refresh: None,
+            paste_error: None,
             _subs: subs,
+        };
+        if dialog.kind == Kind::Cron {
+            dialog.start_preview(cx);
         }
+        dialog
+    }
+
+    /// The first field of the shown tab gets the focus.
+    fn focus_first(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let first = match self.kind {
+            Kind::Every => &self.value,
+            Kind::Cron => &self.fields[0],
+        };
+        first.update(cx, |i, cx| i.focus(window, cx));
     }
 
     fn interval(&self, cx: &App) -> Result<Duration, &'static str> {
@@ -970,31 +1201,266 @@ impl ScheduleDialog {
         schedule::parse_stop_after(&self.stop.read(cx).value())
     }
 
+    fn read_fields(&self, cx: &App) -> Fields {
+        std::array::from_fn(|i| self.fields[i].read(cx).value().to_string())
+    }
+
+    /// The tab changed. The Cron tab starts its preview.
+    fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        if self.kind == kind {
+            return;
+        }
+        self.kind = kind;
+        self.error = None;
+        if kind == Kind::Cron {
+            self.start_preview(cx);
+        } else {
+            // No timer runs for a tab that is not shown, and an answer that is on its way is
+            // dropped.
+            self.rev += 1;
+            self.shown_rev = None;
+            self.debounce = None;
+            self.refresh = None;
+        }
+        cx.notify();
+    }
+
+    /// Puts six texts in the fields (a preset, or a paste).
+    fn set_fields(&mut self, f: &Fields, window: &mut Window, cx: &mut Context<Self>) {
+        for (input, text) in self.fields.iter().zip(f) {
+            input.update(cx, |i, cx| i.set_value(text.clone(), window, cx));
+        }
+        self.fields_changed(window, cx);
+    }
+
+    /// A field changed (typed, or set). The revision rises at once. The list of times dims, and
+    /// Start is off until the answer for this revision comes.
+    fn fields_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let f = self.read_fields(cx);
+        self.checked = cron::check(&f);
+        self.previewed = f.clone();
+        self.paste_error = None;
+        self.error = None;
+        // "Start from" shows the preset that the fields make, or "Custom".
+        let want = cron::PRESETS
+            .iter()
+            .position(|(_, e)| *e == cron::expression(&f));
+        if self.preset.read(cx).selected_value() != Some(&want) {
+            let at = IndexPath::new(want.unwrap_or(cron::PRESETS.len()));
+            self.preset
+                .update(cx, |s, cx| s.set_selected_index(Some(at), window, cx));
+        }
+        self.start_preview(cx);
+        cx.notify();
+    }
+
+    /// Raises the revision and, if the pattern is fine, asks for its times after the wait.
+    fn start_preview(&mut self, cx: &mut Context<Self>) {
+        self.rev += 1;
+        self.shown_rev = None;
+        self.debounce = None;
+        self.refresh = None;
+        // The old times stay (dimmed) while the new ones come. "Never runs" does not.
+        if !self.checked.ok() || matches!(self.preview, Preview::Never) {
+            self.preview = Preview::None;
+        }
+        if !self.checked.ok() {
+            return;
+        }
+        let rev = self.rev;
+        self.debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+            this.update(cx, |d, cx| d.request_preview(rev, cx)).ok();
+        }));
+    }
+
+    /// The times are worked out in the background (it reads the time zone).
+    fn request_preview(&mut self, rev: u64, cx: &mut Context<Self>) {
+        let Some(cron) = self.checked.cron.clone().filter(|_| rev == self.rev) else {
+            return;
+        };
+        self.req += 1;
+        let req = self.req;
+        cx.spawn(async move |this, cx| {
+            let (times, zone, at) = cx
+                .background_executor()
+                .spawn(async move {
+                    // The two clocks when the calculation starts: Start compares them later.
+                    let at = (Instant::now(), Timestamp::now());
+                    let tz = jiff::tz::TimeZone::system();
+                    let times = cron::occurrences(&cron, &tz, at.1, cron::PREVIEW_TIMES);
+                    (times, cron::zone_name(&tz), at)
+                })
+                .await;
+            this.update(cx, |d, cx| {
+                d.preview_result(rev, req, (times, zone, at), cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The answer of the background calculation. An answer for an old revision or request is
+    /// dropped. Times that are past are removed, and the list is computed again if some were.
+    fn preview_result(
+        &mut self,
+        rev: u64,
+        req: u64,
+        (mut times, zone, at): (Vec<Occurrence>, String, (Instant, Timestamp)),
+        cx: &mut Context<Self>,
+    ) {
+        if rev != self.rev || req != self.req {
+            return;
+        }
+        let (now, before) = (Timestamp::now(), times.len());
+        times.retain(|o| o.at > now);
+        if before > 0 && times.is_empty() {
+            // The answer was so late that every time passed: ask again.
+            self.request_preview(rev, cx);
+            return;
+        }
+        if before == 0 {
+            self.preview = Preview::Never;
+            self.shown_rev = None;
+        } else {
+            let short = times.len() < before;
+            self.preview = Preview::Times { times, zone };
+            self.shown_rev = Some(rev);
+            self.shown_at = Some(at);
+            self.arm_refresh(cx);
+            if short {
+                // Some times passed on the way: the list is shorter than 5. Ask for more.
+                self.request_preview(rev, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// One timer, while the dialog shows times: it ends when the first time passes (at most 60 s
+    /// at a time). The list then drops the past times and is computed again.
+    fn arm_refresh(&mut self, cx: &mut Context<Self>) {
+        let Preview::Times { times, .. } = &self.preview else {
+            return;
+        };
+        let Some(first) = times.first().map(|o| o.at) else {
+            return;
+        };
+        let wait = first.duration_since(Timestamp::now()).unsigned_abs();
+        let wait = wait.min(schedule::MAX_WAIT) + Duration::from_millis(20);
+        let rev = self.rev;
+        self.refresh = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |d, cx| d.refresh_tick(rev, cx)).ok();
+        }));
+    }
+
+    fn refresh_tick(&mut self, rev: u64, cx: &mut Context<Self>) {
+        if rev != self.rev {
+            return;
+        }
+        let now = Timestamp::now();
+        if let Preview::Times { times, .. } = &mut self.preview {
+            times.retain(|o| o.at > now);
+            if times.is_empty() {
+                // Every time passed while the answer was late.
+                self.preview = Preview::None;
+                self.shown_rev = None;
+            }
+        }
+        cx.notify();
+        // A new list each time. It also corrects a list that a step of the clock made wrong, so
+        // the list is never older than the wait (at most 60 s).
+        self.request_preview(rev, cx);
+        // The times that are left expire while the new answer is on its way.
+        self.arm_refresh(cx);
+    }
+
+    /// The wall clock and the monotonic clock moved together since the list came (within 2 s).
+    fn clock_steady(&self) -> bool {
+        self.shown_at.is_some_and(|(mono, wall)| {
+            let wall = Timestamp::now().duration_since(wall).as_secs_f64();
+            (wall - mono.elapsed().as_secs_f64()).abs() <= 2.0
+        })
+    }
+
+    /// Whether Start can work: the checks of the shown tab pass and, for Cron, the times for the
+    /// current fields have come.
+    fn valid(&self, cx: &App) -> bool {
+        let tab = match self.kind {
+            Kind::Every => self.interval(cx).is_ok(),
+            // The text in the fields is the text that the list shows: a text that an input method
+            // has not committed yet (no change event) is not.
+            Kind::Cron => {
+                self.checked.ok()
+                    && self.shown_rev == Some(self.rev)
+                    && self.read_fields(cx) == self.previewed
+                    && self.clock_steady()
+            }
+        };
+        tab && self.stop_after(cx).is_ok() && (self.has_profile || !self.is_new)
+    }
+
+    /// Copy puts the expression on the clipboard. It works only when all fields pass.
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        // The live texts, checked now: an input method can hold text that sent no change event.
+        let fields = self.read_fields(cx);
+        if cron::check(&fields).ok() {
+            cx.write_to_clipboard(ClipboardItem::new_string(cron::expression(&fields)));
+        }
+    }
+
+    /// Paste reads the clipboard text and fills the fields. A text that does not fit changes
+    /// nothing.
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .unwrap_or_default();
+        match cron::paste(&text) {
+            Ok(f) => self.set_fields(&f, window, cx),
+            Err(e) => {
+                self.paste_error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
     /// Start or Save. Returns true when the dialog can close.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.done {
             return true;
         }
-        let (Ok(interval), Ok(stop)) = (self.interval(cx), self.stop_after(cx)) else {
+        if !self.valid(cx) {
             cx.notify();
             return false;
-        };
-        if self.is_new && !self.has_profile {
-            return false;
         }
+        let Ok(stop) = self.stop_after(cx) else {
+            return false;
+        };
+        // Start checks the fields again (it takes under 1 ms): the job runs the text that it
+        // shows, whatever the preview did last.
+        let fields = self.read_fields(cx);
+        let schedule = match (self.kind, self.interval(cx), cron::check(&fields).cron) {
+            (Kind::Every, Ok(d), _) => Schedule::Every(d),
+            (Kind::Cron, _, Some(cron)) => Schedule::Cron(Box::new(CronSpec {
+                text: cron::expression(&fields),
+                cron,
+            })),
+            _ => return false,
+        };
         // "Publish once now" is off when the connection is gone: `sched_start` checks it again.
         let result = match self.edit {
             Some(id) => self
                 .nav
-                .update(cx, |v, cx| v.sched_change(id, interval, stop, cx))
+                .update(cx, |v, cx| v.sched_change(id, schedule, stop, cx))
                 .map_err(|e| e.to_string()),
             None => {
-                let once = self.once;
+                let once = self.once[self.kind as usize];
                 // The copy is taken now (a Beautify that ran since the dialog opened counts).
                 self.nav
                     .update(cx, |v, cx| {
                         let draft = v.comp.read(cx).read_draft(cx);
-                        v.sched_start(draft, interval, stop, once, cx)
+                        v.sched_start(draft, schedule, stop, once, cx)
                     })
                     .map_err(|e| e.to_string())
                     .and_then(|r| r.map(|_| ()))
@@ -1013,21 +1479,220 @@ impl ScheduleDialog {
             }
         }
     }
+
+    /// The Every tab.
+    fn every_panel(
+        &self,
+        interval: &Result<Duration, &'static str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap_1()
+            .child(div().text_xs().text_color(muted).child("Publish every"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.value).small()))
+                    .child(
+                        div()
+                            .w(ui(96.))
+                            .child(Select::new(&self.unit).small().accessibility_label("Unit")),
+                    ),
+            )
+            .children(
+                interval
+                    .as_ref()
+                    .err()
+                    .map(|e| div().text_xs().text_color(cx.theme().danger).child(*e)),
+            )
+            .children(
+                interval
+                    .as_ref()
+                    .ok()
+                    .filter(|d| **d < Duration::from_secs(1))
+                    .map(|_| {
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Fast schedule: the message list fills quickly.")
+                    }),
+            )
+    }
+
+    /// The Cron tab: the builder.
+    fn cron_panel(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let fields = self.read_fields(cx);
+        let ok = self.checked.ok();
+        let small = |t: String| div().text_xs().text_color(muted).child(t);
+        let row = h_flex().flex_wrap().gap_2().items_start().children(
+            Field::ALL.into_iter().enumerate().map(|(i, field)| {
+                let err = self.checked.errors[i].clone();
+                let input = div()
+                    .debug_selector(move || format!("cron-field-{i}"))
+                    .rounded_md()
+                    .when(err.is_some(), |d| d.border_1().border_color(danger))
+                    .child(Input::new(&self.fields[i]).small());
+                v_flex()
+                    .w(ui(CRON_FIELD_W))
+                    .gap_0p5()
+                    .child(div().text_xs().child(field.label()))
+                    .child(small(field.range_text().to_string()))
+                    .child(input)
+                    .children(err.map(|e| div().text_xs().text_color(danger).child(e)))
+            }),
+        );
+        // Help for the field that has or had the focus.
+        let help = match self.focused {
+            Some(i) => {
+                let field = Field::ALL[i];
+                v_flex()
+                    .debug_selector(move || format!("cron-help-{i}"))
+                    .gap_0p5()
+                    .child(div().text_xs().child(format!(
+                        "{}: {}",
+                        field.label(),
+                        field.range_text()
+                    )))
+                    .children(field.help().iter().map(|l| {
+                        div()
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(muted)
+                            .child(*l)
+                    }))
+            }
+            None => v_flex().child(small(
+                "Click a field to see what you can type in it.".into(),
+            )),
+        };
+        let expression = cron::expression(&fields);
+        let expr_row = h_flex()
+            .gap_2()
+            .items_center()
+            .child(small("Expression".into()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector({
+                        let e = expression.clone();
+                        move || format!("cron-expression {e}")
+                    })
+                    .text_sm()
+                    .font_family(theme.mono_font_family.clone())
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(expression),
+            )
+            .child(
+                Button::new("cron-copy")
+                    .debug_selector(|| "cron-copy".into())
+                    .small()
+                    .label("Copy")
+                    .disabled(!ok)
+                    .on_click(cx.listener(|d, _, _, cx| d.copy(cx))),
+            )
+            .child(
+                Button::new("cron-paste")
+                    .debug_selector(|| "cron-paste".into())
+                    .small()
+                    .label("Paste")
+                    .on_click(cx.listener(|d, _, window, cx| d.paste(window, cx))),
+            );
+        let current = self.shown_rev == Some(self.rev);
+        let times = match &self.preview {
+            _ if !ok => v_flex().child(small(
+                self.checked
+                    .whole
+                    .clone()
+                    .unwrap_or_else(|| "Fix the fields to see the next times.".into()),
+            )),
+            Preview::Never => v_flex().child(
+                div()
+                    .debug_selector(|| "cron-never".into())
+                    .text_xs()
+                    .text_color(danger)
+                    .child("This pattern never runs (no time found in the next years)."),
+            ),
+            Preview::None => v_flex().child(small("Working out the next times…".into())),
+            Preview::Times { times, zone } => v_flex()
+                .debug_selector(move || format!("cron-times {current}"))
+                .gap_0p5()
+                .when(!current, |d| d.opacity(0.5))
+                .child(small(format!(
+                    "Next {} times, time zone {zone}",
+                    times.len()
+                )))
+                .children(times.iter().map(|o| {
+                    let left = o.at.duration_since(Timestamp::now()).as_secs();
+                    div()
+                        .text_sm()
+                        .font_family(theme.mono_font_family.clone())
+                        .child(format!("{} · {}", o.full, cron::relative(left)))
+                })),
+        };
+        v_flex()
+            .gap_3()
+            .child(
+                v_flex().gap_1().child(small("Start from".into())).child(
+                    div().w(ui(300.)).child(
+                        Select::new(&self.preset)
+                            .small()
+                            .accessibility_label("Start from"),
+                    ),
+                ),
+            )
+            .child(row)
+            .child(help)
+            .when(cron::both_days_set(&fields), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "cron-or-note".into())
+                        .text_xs()
+                        .text_color(muted)
+                        .child(cron::OR_NOTE),
+                )
+            })
+            .child(expr_row)
+            .children(
+                self.paste_error
+                    .map(|e| div().text_xs().text_color(danger).child(e)),
+            )
+            .child(times)
+    }
 }
 
 impl Render for ScheduleDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The help is for the field that has the focus, and stays for the last one after it.
+        if let Some(i) =
+            (0..6).find(|i| self.fields[*i].read(cx).focus_handle(cx).is_focused(window))
+        {
+            self.focused = Some(i);
+        }
         let theme = cx.theme().clone();
         let muted = theme.muted_foreground;
         let interval = self.interval(cx);
         let stop = self.stop_after(cx);
-        let label = |t: &'static str| div().text_xs().text_color(muted).child(t);
         let problem = |t: String| div().text_xs().text_color(theme.danger).child(t);
         let weak = cx.entity().downgrade();
         let summary = self.summary.clone();
         let live = self.nav.upgrade().is_some_and(|n| n.read(cx).sched_live());
         let can_once = self.is_new && live;
-        let valid = interval.is_ok() && stop.is_ok() && (self.has_profile || !self.is_new);
+        let once_ix = self.kind as usize;
+        let tabs = TabBar::new("schedule-kind")
+            .segmented()
+            .small()
+            .selected_index(once_ix)
+            .on_click(cx.listener(|d, ix: &usize, _, cx| {
+                d.set_kind(if *ix == 0 { Kind::Every } else { Kind::Cron }, cx);
+            }))
+            .child("Every")
+            .child("Cron");
         v_flex()
             .gap_3()
             .child(
@@ -1043,35 +1708,15 @@ impl Render for ScheduleDialog {
                     .text_ellipsis()
                     .child(summary),
             )
+            .child(h_flex().child(div().debug_selector(|| "schedule-kind".into()).child(tabs)))
+            .child(match self.kind {
+                Kind::Every => self.every_panel(&interval, cx),
+                Kind::Cron => self.cron_panel(cx),
+            })
             .child(
                 v_flex()
                     .gap_1()
-                    .child(label("Publish every"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.value).small()))
-                            .child(div().w(ui(96.)).child(
-                                Select::new(&self.unit).small().accessibility_label("Unit"),
-                            )),
-                    )
-                    .children(interval.err().map(|e| problem(e.to_string())))
-                    .children(
-                        interval
-                            .ok()
-                            .filter(|d| *d < Duration::from_secs(1))
-                            .map(|_| {
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Fast schedule: the message list fills quickly.")
-                            }),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(label("Stop after"))
+                    .child(div().text_xs().text_color(muted).child("Stop after"))
                     .child(
                         h_flex()
                             .gap_2()
@@ -1084,24 +1729,53 @@ impl Render for ScheduleDialog {
             .when(self.is_new, |d| {
                 d.child(
                     Switch::new("schedule-once")
-                        .checked(self.once && can_once)
+                        .checked(self.once[once_ix] && can_once)
                         .label("Publish once now")
                         .disabled(!can_once)
                         .on_change(move |on: &bool, _, cx| {
                             let on = *on;
                             weak.update(cx, |d, cx| {
-                                d.once = on;
+                                d.once[once_ix] = on;
                                 cx.notify();
                             })
                             .ok();
                         }),
                 )
             })
-            .children(
-                (!self.has_profile && self.is_new)
-                    .then(|| problem("Choose a connection first.".to_string())),
-            )
-            .children(self.error.clone().map(problem))
+    }
+}
+
+/// The footer of the dialog: Cancel and Start. It stays when the body scrolls, and it follows
+/// the state of the dialog.
+struct ScheduleFooter {
+    dialog: Entity<ScheduleDialog>,
+    _sub: Subscription,
+}
+
+impl ScheduleFooter {
+    fn new(dialog: Entity<ScheduleDialog>, cx: &mut Context<Self>) -> Self {
+        let _sub = cx.observe(&dialog, |_, _, cx| cx.notify());
+        Self { dialog, _sub }
+    }
+}
+
+impl Render for ScheduleFooter {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (valid, is_new, problem) = {
+            let d = self.dialog.read(cx);
+            // The error of Start shows here, where it stays in view when the body scrolls.
+            let problem = match (&d.error, d.has_profile || !d.is_new) {
+                (Some(e), _) => Some(e.clone()),
+                (None, false) => Some("Choose a connection first.".to_string()),
+                (None, true) => None,
+            };
+            (d.valid(cx), d.is_new, problem)
+        };
+        let dialog = self.dialog.clone();
+        let danger = cx.theme().danger;
+        v_flex()
+            .gap_2()
+            .children(problem.map(|p| div().text_xs().text_color(danger).child(p)))
             .child(
                 h_flex()
                     .gap_2()
@@ -1115,11 +1789,11 @@ impl Render for ScheduleDialog {
                         Button::new("schedule-start")
                             .debug_selector(|| "schedule-start".into())
                             .primary()
-                            .label(if self.is_new { "Start" } else { "Save" })
+                            .label(if is_new { "Start" } else { "Save" })
                             .disabled(!valid)
-                            .on_click(cx.listener(|d, _, window, cx| {
-                                d.submit(window, cx);
-                            })),
+                            .on_click(move |_, window, cx| {
+                                dialog.update(cx, |d, cx| d.submit(window, cx));
+                            }),
                     ),
             )
     }
