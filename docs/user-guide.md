@@ -312,11 +312,11 @@ The result shows below the payload and, if it is not routine, in the list row. A
 
 ### Publish on a schedule
 
-**Schedule…** (in the composer **⋯** menu, or **Publish: Schedule…** in the command palette while the composer is open) repeats the message of the composer at a fixed interval.
+**Schedule…** (in the composer **⋯** menu, or **Publish: Schedule…** in the command palette while the composer is open) repeats the message of the composer at a fixed interval (**Every**) or at times of the clock (**Cron**).
 
 1. Fill the composer as for a normal publish.
 2. Choose **Schedule…**.
-3. Set **Publish every**: a number and a unit (ms, s, min or h). The least interval is 100 ms (10 messages a second). The most is 24 h.
+3. Choose the **Every** tab and set **Publish every**: a number and a unit (ms, s, min or h). The least interval is 100 ms (10 messages a second). The most is 24 h. For a schedule by the clock (for example "each weekday at 09:00"), use the **Cron** tab (see below).
 4. Set **Stop after** to a number of messages, or leave it empty to run until you stop the job.
 5. Keep **Publish once now** on to send the first message at once. It is off while you are not connected.
 6. Select **Start**.
@@ -325,12 +325,70 @@ The job keeps a copy of the message. A later change in the composer does not cha
 
 The **Scheduled** section of the left pane lists the jobs, with the state, the counts and the next time. The status bar shows "N scheduled" while a job runs or waits. The **⋯** menu of a row has **Pause**, **Resume**, **Restart**, **Run now**, **Open in composer**, **Change schedule…** and **Remove**. **Pause all**, **Resume all** and **Remove all…** are in the command palette (**Schedule: …**).
 
-- A job is **Running**, **Paused** (only you pause a job), **Waiting** (not connected), **Stopped** (an error, with the reason) or **Finished** (it reached **Stop after**). A job that waits for a connection never sends a message that it missed. It counts the missed times as skipped, and goes on at the next time after the connection returns. A reconnect does not resume a job that you paused.
-- Times are fixed to the start of the job: start + 1 × interval, start + 2 × interval and so on. A message that is more than 2 s late is skipped, not sent later. A job never sends a burst.
+- A job is **Running**, **Paused** (only you pause a job), **Waiting** (not connected), **Stopped** (an error, with the reason) or **Finished** (it reached **Stop after**). A job that waits for a connection never sends a message that it missed. An **Every** job counts the missed times as skipped. A job goes on at the next time after the connection returns. A reconnect does not resume a job that you paused.
+- The times of an **Every** job are fixed to the start of the job: start + 1 × interval, start + 2 × interval and so on. A message that is more than 2 s late is skipped, not sent later. A job never sends a burst. (A **Cron** job follows the clock: see the rules of a Cron job below.)
 - A job has one message in flight. The row counts **sent** (QoS 0: sent; QoS 1: acknowledged), **rejected** (the broker refused it), **unknown** (the broker may have it: no answer, or the connection closed) and **skipped** (not sent). A job stops when the broker rejects 3 publishes with no accepted publish between them, or when the message is not valid. Skipped ticks and local refusals do not change this count. **Stop after** counts sent, rejected and unknown messages.
 - Jobs live for the session only. The app does not save them, and it sends nothing at start. Jobs belong to the connection. If you switch to another connection or delete the active one, the jobs stop and the app asks first. A reconnect to the same connection keeps them. At most 16 jobs. The encoded message of a job (payload, topic and properties) can have at most 256 KiB, and its text in the composer at most 512 KiB. All jobs together can hold at most 4 MiB.
 - **Best effort.** The timer is not a real-time clock. A message can be late by one frame and by the timer of the system (about 16 ms on Windows). A late message does not move the later ones. All jobs together have at most 16 messages in flight, and at most 4 of them use QoS 1 (at most half of the broker receive window, and at least 1). A message that finds no place is skipped and counted. A QoS 1 publish of a job waits for the broker like a manual publish. If the broker does not answer for 10 s, the session ends, the jobs wait, and you connect again.
 - A job sends from the UI thread. At 100 ms it sends up to 10 messages a second. 16 jobs at 100 ms send up to 160 messages a second, and the list fills quickly.
+
+### Cron schedules
+
+The **Cron** tab runs the job at times of the clock, in your local time zone. It is for patterns such as "every day at 09:00" or "every 15 minutes on weekdays". You do not need to know cron. Use the builder:
+
+1. **Start from** gives common patterns. A choice fills the six fields. It never starts a job. You can change any field after that. When the fields are not one of the patterns, the list shows **Custom**.
+2. The six fields set when the job runs. The job runs when **all** fields match the time (with one exception for the two day fields, below). A field with `*` matches every value. Click a field to see help for it, with examples that you can type.
+3. **Next 5 times** shows the next times of the pattern in your time zone. Read this list to check what your pattern means. It is the best explanation. It is only a preview: the job works out its own times when it starts. While the dialog is open, the builder works out the list again at least every 60 s.
+4. **Start** works when all fields are valid and the list for the current fields has come (a short moment after your last edit). The switch **Publish once now** is off at first for Cron.
+
+| Field | Values | Notes |
+|---|---|---|
+| Second | 0 to 59 | `0` means "at the start of the minute". |
+| Minute | 0 to 59 | |
+| Hour | 0 to 23 | 24-hour clock. To run once at 09:00, set Second to `0`, Minute to `0` and Hour to `9`. With `*` in Minute, `9` matches every minute from 09:00 to 09:59. |
+| Day of month | 1 to 31 | Also `L`, `LW` and `15W`, alone in the field (see below). `?` alone means the same as `*`. |
+| Month | 1 to 12, or `JAN` to `DEC` | |
+| Day of week | 0 to 7, or `SUN` to `SAT` | 0 and 7 are both Sunday. 1 is Monday, and 6 is Saturday. Also `5L` and `1#2`, alone in the field. `?` alone means the same as `*`. |
+
+What you can type in a field:
+
+| Form | Example | Meaning |
+|---|---|---|
+| `*` | `*` | Every value. |
+| One value | `5`, `MON` | That value only. |
+| A range | `9-17`, `MON-FRI` | From the first to the last value, both included. The first value must not be after the last. A range that ends on Sunday is `MON-SUN` (the same as `1-7`). |
+| A list | `0,15,30,45`, `SAT,SUN`, `MON-WED,FRI` | Any of the items. An item can be a value, a range or a step. No empty item. |
+| A step | `*/15`, `0-30/10` | Every 15th value, or every 10th value from 0 to 30. A step needs `*` or a range: `5/15` is not accepted. |
+
+Special forms (each stands alone in its field, with no list):
+
+- Day of month: `L` is the last day of the month. `LW` is the last weekday (Monday to Friday) of the month. `15W` is the weekday nearest to the 15th, in the same month.
+- Day of week: `5L` is the last Friday of the month. `1#2` is the second Monday of the month (the number after `#` is 1 to 5). A day name works too: `FRIL` and `MON#2`.
+
+Names (`JAN`, `MON`) can use capital or small letters. The builder refuses these forms on purpose, and the field says "Not supported here.": `5#L`, `MON-FRI#2`, `5/15`, `+MON`, `15W20`, `JANFEB` and `L,LW`.
+
+**The two day fields use OR.** If you set both **Day of month** and **Day of week** (neither is `*` or `?`), the job runs on a day when **either** matches. Example: `0 0 9 15 * MON` runs at 09:00 on the 15th of each month **and** on every Monday. Keep one of the two as `*` for the usual meaning.
+
+**Paste and Copy.** **Copy** puts the six fields on the clipboard as one line, when all fields are valid. **Paste** reads the text of the clipboard. Spaces, tabs and line breaks separate the fields. Six fields (`second minute hour day month weekday`) fill the six fields. Five fields (the classic cron form without seconds) fill them with second `0`. The aliases `@hourly`, `@daily`, `@weekly` (Sunday), `@monthly`, `@yearly` and `@annually` fill the fields too. A text with another number of fields (for example a 7-field pattern with a year) changes nothing and shows a note.
+
+Examples:
+
+| Pattern | Meaning |
+|---|---|
+| `*/10 * * * * *` | Every 10 seconds. |
+| `0 */15 * * * *` | Every 15 minutes, at second 0. |
+| `0 0 9 * * MON-FRI` | At 09:00 on Monday to Friday. |
+| `0 30 8 L * *` | At 08:30 on the last day of each month. |
+| `0 0 12 * * 5L` | At 12:00 on the last Friday of each month. |
+
+Rules of a Cron job:
+
+- A job sends a time only if it is at most 2 s late. It never sends a time twice, and it never sends a burst. If the job misses a time (the computer slept, or the connection was down), it does not send that time later. The **skipped** count of a Cron job counts the times that were due when the job woke up and that it did not send (for example after a late wake-up, or with a full limit). This count does not include every time that the job missed in an outage or in a sleep.
+- The job takes its times from a calculation in the background. It checks the clock of the computer at least every 60 s. If someone sets the clock, or the computer sleeps, the job works out its times again. If the clock goes **back** before the last time that the job ran or skipped, the job sends nothing until the clock passes that time. While it waits, the row says "Waiting: the clock went back".
+- In a change to or from daylight saving time, a time in the skipped hour runs once, right after the gap. A fixed time in the repeated hour (for example `0 30 2 * * *`) runs once. A step such as `0 */30 * * * *` counts real elapsed time, so it runs every 30 real minutes in both changes.
+- A pattern that never matches (for example 30 February) shows "This pattern never runs (no time found in the next years)." and **Start** stays off.
+- A change of the time zone of the computer shows in the times within about 10 minutes.
+- A job that starts at 12:00:01 does not send the 12:00:00 time. Use **Publish once now** to send the first message at once.
 
 ## Memory limit
 
