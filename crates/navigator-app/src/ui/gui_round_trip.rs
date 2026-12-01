@@ -2462,11 +2462,26 @@ fn the_schedule_dialog_starts_a_job_that_shows_as_a_row_and_remove_all_ends_it(
     let cx = &mut cx;
     // No job: no section, no status bar button, and no task.
     assert!(cx.debug_bounds("scheduled-status").is_none());
-    fill_composer(cx, "sched/gui", "hello");
+    fill_composer(cx, "sched/gui", r#"{"a":1}"#);
     cx.simulate_keystrokes("secondary-k");
     cx.simulate_input("Publish: Schedule");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
+    // The header counts the live draft: a Beautify that ends while the dialog is open changes it.
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("schedule-summary sched/gui · QoS 0 · 7 B")
+            .is_some()
+    );
+    let comp = nav.read_with(cx, |v, _| v.comp.clone());
+    cx.update(|w, cx| comp.update(cx, |c, cx| c.format_json(true, w, cx)));
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("schedule-summary sched/gui · QoS 0 · 12 B")
+            .is_some(),
+        "the header keeps the size from before the Beautify"
+    );
     // 0 s is under the minimum: Enter keeps the dialog open and starts nothing.
     cx.simulate_keystrokes("secondary-a");
     cx.simulate_input("0");
@@ -2489,6 +2504,7 @@ fn the_schedule_dialog_starts_a_job_that_shows_as_a_row_and_remove_all_ends_it(
         let jobs = &v.sched.jobs.list;
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].out.topic, "sched/gui");
+        assert_eq!(jobs[0].draft.payload, "{\n  \"a\": 1\n}");
         assert_eq!(jobs[0].interval, Duration::from_secs(5));
         // Offline: the job waits, and no task runs for it.
         assert_eq!(jobs[0].state, State::Waiting);
@@ -2657,11 +2673,31 @@ fn a_scheduled_job_publishes_at_its_interval_waits_through_a_reconnect_and_stops
 
     // The QoS 1 cap of the jobs follows the Receive Maximum of the broker: min(4, 20 / 2).
     assert_eq!(nav.read_with(cx, |v, _| v.sched.jobs.qos1_cap), 4);
-    // With no job left, no task runs.
+    // The count-redraw timer of the Scheduled section: the running job pokes it at every tick.
+    // Removing all jobs while it waits makes it do nothing when it ends (no redraw, no `last_ui`).
+    wait(cx, "an armed redraw timer", |cx| {
+        nav.read_with(cx, |v, _| v.sched.poke_due)
+    });
+    let redraws = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _watch = nav.update(cx, |v, cx| {
+        let n = redraws.clone();
+        cx.observe(&v.sched_view, move |_, _, _| n.set(n.get() + 1))
+    });
     nav.update(cx, |v, cx| v.sched_clear(cx));
+    // With no job left, no task runs.
     nav.read_with(cx, |v, _| {
         assert!(v.sched.task.is_none() && v.sched.jobs.next_wake().is_none());
     });
+    draw_twice(cx);
+    let (last_ui, drawn) = (nav.read_with(cx, |v, _| v.sched.last_ui), redraws.get());
+    // The timer waits at most one second of the test clock.
+    cx.executor().advance_clock(Duration::from_millis(1200));
+    cx.run_until_parked();
+    nav.read_with(cx, |v, _| {
+        assert!(!v.sched.poke_due, "the timer did not end");
+        assert_eq!(v.sched.last_ui, last_ui, "the timer drew without a job");
+    });
+    assert_eq!(redraws.get(), drawn, "the timer notified without a job");
 }
 
 /// Mosquitto with Receive Maximum 2 (port 18860): the QoS 1 cap of the jobs follows it (1: half of

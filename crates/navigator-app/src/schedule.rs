@@ -481,12 +481,7 @@ impl JobList {
         let sent = if full || busy || over {
             None
         } else {
-            let sent = send(&self.list[idx].out).ok();
-            if sent.is_none() {
-                // A local refusal (like a full queue) ends a streak of rejections.
-                self.list[idx].rejects_in_row = 0;
-            }
-            sent
+            send(&self.list[idx].out).ok()
         };
         match sent {
             Some(op_id) => {
@@ -502,7 +497,10 @@ impl JobList {
                 true
             }
             None => {
+                // A tick that did not go out (a limit, a local refusal like a full queue) ends a
+                // streak of rejections.
                 self.list[idx].counts.skipped += 1;
+                self.list[idx].rejects_in_row = 0;
                 false
             }
         }
@@ -542,6 +540,7 @@ impl JobList {
                 self.dispatch(idx, send);
             } else {
                 self.list[idx].counts.skipped += 1;
+                self.list[idx].rejects_in_row = 0;
             }
         }
         if first_id.is_some() {
@@ -1246,6 +1245,22 @@ mod tests {
             let op = r.tick(ms(100 * k))[0];
             r.jobs.on_result(op, &reject);
         }
+        assert_eq!(r.state(id), State::Running);
+    }
+
+    #[test]
+    fn a_tick_that_a_limit_holds_back_ends_a_streak_of_rejections() {
+        let mut r = Rig::new();
+        let id = r.add(ms(100), Qos::AtLeastOnce, None);
+        let reject = PublishResult::Rejected("x".into());
+        for k in 1..=2u64 {
+            let op = r.tick(ms(100 * k))[0];
+            r.jobs.on_result(op, &reject);
+        }
+        // The third publish has no answer yet: the tick at 400 ms is skipped (busy).
+        let op = r.tick(ms(300))[0];
+        assert!(r.tick(ms(400)).is_empty());
+        r.jobs.on_result(op, &reject);
         assert_eq!(r.state(id), State::Running);
     }
 

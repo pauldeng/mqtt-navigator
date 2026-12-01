@@ -38,9 +38,9 @@ pub(super) struct Sched {
     pub(super) task: Option<Task<()>>,
     /// Holds off App Nap on macOS while a job runs.
     nap: Option<ActivityGuard>,
-    last_ui: Option<Instant>,
+    pub(super) last_ui: Option<Instant>,
     /// A timer waits to redraw the section for the counts of the last second.
-    poke_due: bool,
+    pub(super) poke_due: bool,
     /// A result changed a job: the task starts again at the end of the event batch.
     rearm_pending: bool,
     seen_rev: u64,
@@ -1024,6 +1024,7 @@ impl Render for ScheduleDialog {
         let label = |t: &'static str| div().text_xs().text_color(muted).child(t);
         let problem = |t: String| div().text_xs().text_color(theme.danger).child(t);
         let weak = cx.entity().downgrade();
+        let summary = self.summary.clone();
         let live = self.nav.upgrade().is_some_and(|n| n.read(cx).sched_live());
         let can_once = self.is_new && live;
         let valid = interval.is_ok() && stop.is_ok() && (self.has_profile || !self.is_new);
@@ -1031,12 +1032,16 @@ impl Render for ScheduleDialog {
             .gap_3()
             .child(
                 div()
+                    .debug_selector({
+                        let summary = summary.clone();
+                        move || format!("schedule-summary {summary}")
+                    })
                     .text_sm()
                     .font_family(theme.mono_font_family.clone())
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(self.summary.clone()),
+                    .child(summary),
             )
             .child(
                 v_flex()
