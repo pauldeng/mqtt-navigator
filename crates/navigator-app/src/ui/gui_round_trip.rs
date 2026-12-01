@@ -219,9 +219,14 @@ fn open_on(cx: &mut TestAppContext, port: u16, v5: bool) -> (VisualTestContext, 
     (cx, nav)
 }
 
+/// One window: a message goes through the broker and comes back as Received, a
+/// message of the shown topic reaches the pane, the Connect button disconnects, and a palette
+/// action that the user chooses after the connection dropped does not run.
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
-fn a_message_goes_through_the_broker_and_comes_back_as_received(cx: &mut TestAppContext) {
+fn a_message_goes_through_the_broker_and_comes_back_as_received_and_in_the_pane(
+    cx: &mut TestAppContext,
+) {
     let (mut cx, nav) = start(cx);
     let cx = &mut cx;
 
@@ -230,6 +235,27 @@ fn a_message_goes_through_the_broker_and_comes_back_as_received(cx: &mut TestApp
     publish(cx, "hello/world", &control, true);
 
     subscribe(cx, &nav, "hello/world");
+
+    // A message that the broker sends for the shown topic reaches the pane through the merge, and
+    // the pane shows the new text.
+    let topic = format!("pane/{}", rid());
+    subscribe(cx, &nav, &topic);
+    publish(cx, &topic, "one", false);
+    wait(cx, "the first message", |cx| {
+        nav.read_with(cx, |v, _| v.store.find(&topic).is_some())
+    });
+    nav.update(cx, |v, cx| {
+        let id = v.store.find(&topic).expect("node");
+        v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
+    });
+    wait(cx, "the first text in the pane", |cx| {
+        nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full == "one")
+    });
+    publish(cx, &topic, "two", false);
+    wait(cx, "the second text in the pane", |cx| {
+        nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full == "two")
+    });
+
     // JSON mode: the text is not JSON, so the composer warns, and Publish still sends it.
     let mode = cx
         .debug_bounds("payload-mode")
@@ -279,6 +305,28 @@ fn a_message_goes_through_the_broker_and_comes_back_as_received(cx: &mut TestApp
     wait(cx, "disconnect", |cx| {
         nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
     });
+
+    // The palette list is a snapshot. A "Disconnect" chosen after the connection dropped must not
+    // start a connection: the action is checked again when it runs.
+    click(cx, "connect");
+    wait(cx, "the second connection", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+    });
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Disconnect");
+    // The connection drops while the palette is open.
+    nav.update(cx, |v, _| v.net.disconnect());
+    wait(cx, "disconnect", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
+    });
+    let before = cx.update(|w, cx| w.notifications(cx).len());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(nav.read_with(cx, |v, _| {
+        v.status.state == ConnState::Disconnected && !v.connecting()
+    }));
+    // The palette says why nothing happened.
+    assert_eq!(cx.update(|w, cx| w.notifications(cx).len()), before + 1);
 }
 
 /// The Received rows: topic and payload.
@@ -461,30 +509,6 @@ fn tab_reaches_the_message_list(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("tab");
     }
     assert!(focused(&mut cx), "Tab did not reach the list");
-}
-
-/// The palette list is a snapshot. A "Disconnect" chosen after the connection dropped must not
-/// start a connection: the action is checked again when it runs.
-#[cfg(feature = "broker-tests")]
-#[gpui_kit::test]
-fn a_palette_action_chosen_after_the_state_changed_does_not_run(cx: &mut TestAppContext) {
-    let (mut cx, nav) = start(cx);
-    let cx = &mut cx;
-    cx.simulate_keystrokes("secondary-k");
-    cx.simulate_input("Disconnect");
-    // The connection drops while the palette is open.
-    nav.update(cx, |v, _| v.net.disconnect());
-    wait(cx, "disconnect", |cx| {
-        nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
-    });
-    let before = cx.update(|w, cx| w.notifications(cx).len());
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    assert!(nav.read_with(cx, |v, _| {
-        v.status.state == ConnState::Disconnected && !v.connecting()
-    }));
-    // The palette says why nothing happened.
-    assert_eq!(cx.update(|w, cx| w.notifications(cx).len()), before + 1);
 }
 
 /// A switch back to a profile with as many rows as the other one must draw its own rows, also
@@ -683,19 +707,33 @@ fn a_json_payload_over_the_limit_shows_its_start(cx: &mut TestAppContext) {
     });
 }
 
-/// While a new message of the shown topic formats, Show more stays available. It needs no broker.
+/// A finished render draws the pane: the Show more button needs no other event. While a new
+/// message of the shown topic formats, and while messages come faster than the formatter ends,
+/// Show more stays available and clickable, and its expansion still applies to the newest
+/// message. It needs no broker.
 #[gpui_kit::test]
-fn show_more_stays_available_while_a_new_message_of_the_topic_formats(cx: &mut TestAppContext) {
+fn show_more_comes_with_a_finished_render_and_applies_to_the_newest_message_of_a_busy_topic(
+    cx: &mut TestAppContext,
+) {
+    use super::details::PayloadView;
     let (mut cx, nav) = open(cx);
     let cx = &mut cx;
     send_big(cx, &nav, 200 * 1024);
-    wait(cx, "the Show more button", |cx| {
-        cx.update(|w, cx| {
-            w.draw(cx).clear(cx);
-        });
-        cx.debug_bounds("show-more").is_some()
+    draw_twice(cx);
+    assert!(cx.debug_bounds("show-more").is_none());
+    wait(cx, "the render", |cx| {
+        nav.read_with(cx, |v, cx| {
+            let i = &v.pane.read(cx).insp;
+            matches!(i.view, PayloadView::Done { .. }) && i.more_task.is_none()
+        })
     });
-    // The job for the new message has started, but it has not run yet.
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("show-more").is_some(),
+        "the pane did not draw after the job"
+    );
+    // Each message arrives before the job of the one before it ends. The job for the new message
+    // has started, but it has not run yet.
     send_big(cx, &nav, 300 * 1024);
     assert!(
         nav.read_with(cx, |v, cx| v.pane.read(cx).insp.running),
@@ -705,23 +743,6 @@ fn show_more_stays_available_while_a_new_message_of_the_topic_formats(cx: &mut T
         cx.debug_bounds("show-more").is_some(),
         "Show more is not available while the new text formats"
     );
-}
-
-/// Messages come faster than the formatter ends. Show more stays clickable, and its expansion
-/// still applies to the newest message. It needs no broker.
-#[gpui_kit::test]
-fn show_more_applies_to_the_newest_message_of_a_busy_topic(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    send_big(cx, &nav, 200 * 1024);
-    wait(cx, "the first text", |cx| {
-        cx.update(|w, cx| {
-            w.draw(cx).clear(cx);
-        });
-        cx.debug_bounds("show-more").is_some()
-    });
-    // Each message arrives before the job of the one before it ends.
-    send_big(cx, &nav, 210 * 1024);
     send_big(cx, &nav, 220 * 1024);
     assert!(
         cx.debug_bounds("show-more").is_some(),
@@ -970,7 +991,8 @@ fn new_sheet(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
 }
 
 /// Enter in a text field checks the form like "Save and connect": a wrong Will delay in the
-/// closed Advanced section opens it and takes the focus.
+/// closed Advanced section opens it and takes the focus, and the field below the visible part of
+/// the sheet scrolls into view.
 #[gpui_kit::test]
 fn enter_in_a_field_shows_the_wrong_field_and_focuses_it(cx: &mut TestAppContext) {
     let (mut cx, nav) = open(cx);
@@ -984,6 +1006,21 @@ fn enter_in_a_field_shows_the_wrong_field_and_focuses_it(cx: &mut TestAppContext
     assert_eq!(errors, ["will.delay_secs"]);
     assert_eq!(open, [true, false], "Advanced must open");
     assert_eq!(focus, Some("will.delay_secs"));
+    // The test window draws on a refresh only: one more draw for each frame that is needed.
+    for _ in 0..2 {
+        cx.run_until_parked();
+        cx.update(|w, _| w.refresh());
+    }
+    cx.run_until_parked();
+    let field = cx
+        .debug_bounds("field:will.delay_secs")
+        .expect("the Will delay field is drawn");
+    // The title bar of the sheet is above 40 px and the footer is below `window - 60 px`.
+    let window = cx.update(|w, _| w.viewport_size());
+    assert!(
+        field.top() > px(40.) && field.bottom() < window.height - px(60.),
+        "the field is outside the visible part of the sheet: {field:?}"
+    );
 }
 
 /// One main key for each platform: Cmd on macOS, Ctrl elsewhere. On Windows and Linux the Cmd
@@ -1082,23 +1119,23 @@ fn shortcut_text_comes_from_the_key_bindings(cx: &mut TestAppContext) {
     });
 }
 
-/// Tab can focus a user property row that the scroll area hides. The area scrolls to the row.
-#[gpui_kit::test]
-fn focus_in_a_hidden_user_property_row_scrolls_to_it(cx: &mut TestAppContext) {
+/// Opens the composer of an MQTT 5 profile (the properties are for MQTT 5) and adds `n` user
+/// property rows. The window is active: focus-in events run only in an active window.
+fn composer_with_user_rows(
+    cx: &mut TestAppContext,
+    n: usize,
+) -> (VisualTestContext, Entity<Navigator>) {
     use crate::composer::PropKind;
     let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    // Properties are for MQTT 5. The saved profile of `open` may use another protocol.
     cx.update(|_, cx| {
         nav.update(cx, |v, _| {
             v.settings.profiles[0].protocol = navigator_core::net::Protocol::V5;
             v.profile = v.settings.profiles.first().cloned();
         })
     });
-    // Focus-in events run only in an active window.
     cx.update(|w, _| w.activate_window());
     cx.simulate_keystrokes("secondary-shift-n");
-    for _ in 0..12 {
+    for _ in 0..n {
         cx.update(|w, cx| {
             nav.update(cx, |v, cx| {
                 v.comp.update(cx, |c, cx| c.add_prop(PropKind::User, w, cx))
@@ -1106,149 +1143,62 @@ fn focus_in_a_hidden_user_property_row_scrolls_to_it(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
     }
+    (cx, nav)
+}
+
+/// Three frames: a focus move or a resize needs more than one to settle.
+fn settle(cx: &mut VisualTestContext) {
     for _ in 0..3 {
         cx.update(|w, _| w.refresh());
         cx.run_until_parked();
     }
-    let offset =
-        |cx: &mut VisualTestContext| nav.read_with(cx, |v, c| v.comp.read(c).props_offset());
-    assert!(offset(cx) < px(0.), "the area must show the last row");
-    // Shift+Tab walks up from the last row. The area must follow the focus to the first row.
-    let first = nav.read_with(cx, |v, c| v.comp.read(c).first_user_row_focus());
-    for _ in 0..100 {
-        if cx.update(|w, cx| first.contains_focused(w, cx)) {
-            break;
-        }
-        cx.simulate_keystrokes("shift-tab");
-        for _ in 0..3 {
-            cx.run_until_parked();
-            cx.update(|w, _| w.refresh());
-        }
-    }
-    assert!(
-        cx.update(|w, cx| first.contains_focused(w, cx)),
-        "Shift+Tab did not reach the first row"
-    );
-    // The Name and Value captions (about 28 px) are above the first row: the least scroll shows the row.
-    assert!(
-        offset(cx) >= px(-30.),
-        "the area must show the focused first row: {:?}",
-        offset(cx)
-    );
 }
 
 /// Rows far from the viewport are empty boxes: a focus move draws the whole window, and each input
-/// costs time in every frame. Tab and Shift+Tab still walk through all rows, and the draw count
-/// stays small.
+/// costs time in every frame. Shift+Tab walks up from the last row to the first one, the draw
+/// count stays small, and the area follows the focus: it shows the last row first, and the
+/// focused first row at the end (the least scroll). A window that gets taller shows more rows,
+/// and the first frame after the resize must build them all: the scroll area still has its old
+/// size in that frame. (The walks up and down are two tests: each one takes about 20 s.)
 #[gpui_kit::test]
-fn rows_out_of_view_are_not_built_and_tab_still_walks_them(cx: &mut TestAppContext) {
-    use crate::composer::PropKind;
+fn shift_tab_walks_up_through_rows_that_are_not_built_and_the_area_follows(
+    cx: &mut TestAppContext,
+) {
     const ROWS: usize = 25;
-    let (mut cx, nav) = open(cx);
+    let (mut cx, nav) = composer_with_user_rows(cx, ROWS);
     let cx = &mut cx;
-    cx.update(|_, cx| {
-        nav.update(cx, |v, _| {
-            v.settings.profiles[0].protocol = navigator_core::net::Protocol::V5;
-            v.profile = v.settings.profiles.first().cloned();
-        })
-    });
-    cx.update(|w, _| w.activate_window());
-    cx.simulate_keystrokes("secondary-shift-n");
-    let draw = |cx: &mut VisualTestContext| {
-        for _ in 0..3 {
-            cx.update(|w, _| w.refresh());
-            cx.run_until_parked();
-        }
-    };
-    for _ in 0..ROWS {
-        cx.update(|w, cx| {
-            nav.update(cx, |v, cx| {
-                v.comp.update(cx, |c, cx| c.add_prop(PropKind::User, w, cx))
-            })
-        });
-        cx.run_until_parked();
-    }
-    draw(cx);
+    settle(cx);
     let drawn = |cx: &mut VisualTestContext| nav.read_with(cx, |v, c| v.comp.read(c).drawn_rows());
+    let offset =
+        |cx: &mut VisualTestContext| nav.read_with(cx, |v, c| v.comp.read(c).props_offset());
     assert!(drawn(cx) < ROWS, "all {ROWS} rows were built");
-    for (key, row) in [
-        (
-            "shift-tab",
-            nav.read_with(cx, |v, c| v.comp.read(c).first_user_row_focus()),
-        ),
-        (
-            "tab",
-            nav.read_with(cx, |v, c| v.comp.read(c).last_user_row_focus()),
-        ),
-    ] {
-        let mut steps = 0;
-        while !cx.update(|w, cx| row.contains_focused(w, cx)) {
-            steps += 1;
-            assert!(steps < 6 * ROWS, "{key} did not reach the row");
-            cx.simulate_keystrokes(key);
-            draw(cx);
-            assert!(drawn(cx) < ROWS, "all {ROWS} rows were built after {key}");
-        }
+    assert!(offset(cx) < px(0.), "the area must show the last row");
+    let first = nav.read_with(cx, |v, c| v.comp.read(c).first_user_row_focus());
+    let mut steps = 0;
+    while !cx.update(|w, cx| first.contains_focused(w, cx)) {
+        steps += 1;
+        assert!(steps < 6 * ROWS, "shift-tab did not reach the first row");
+        cx.simulate_keystrokes("shift-tab");
+        settle(cx);
         assert!(
-            nav.read_with(cx, |v, c| v.comp.read(c).props_offset()) <= px(0.),
-            "{key}: bad offset"
+            drawn(cx) < ROWS,
+            "all {ROWS} rows were built after shift-tab"
         );
     }
-    assert!(nav.read_with(cx, |v, c| v.comp.read(c).last_user_row_in_view()));
-    // The user scrolls away from the focused last row: Shift+Tab still goes to the row before it.
-    let last = nav.read_with(cx, |v, c| v.comp.read(c).last_user_value());
-    cx.update(|w, cx| last.update(cx, |i, cx| i.focus(w, cx)));
-    nav.update(cx, |v, cx| {
-        v.comp.update(cx, |c, _| c.scroll_props_to_top())
-    });
-    draw(cx);
-    let (last_row, before) = nav.read_with(cx, |v, c| {
-        let p = v.comp.read(c);
-        (p.last_user_row_focus(), p.user_row_focus(ROWS - 2))
-    });
-    for _ in 0..6 {
-        if !cx.update(|w, cx| last_row.contains_focused(w, cx)) {
-            break;
-        }
-        cx.simulate_keystrokes("shift-tab");
-        draw(cx);
-    }
+    // The Name and Value captions (about 28 px) are above the first row: the least scroll shows
+    // the row.
     assert!(
-        cx.update(|w, cx| before.contains_focused(w, cx)),
-        "Shift+Tab skipped the rows before the last row"
+        offset(cx) <= px(0.) && offset(cx) >= px(-30.),
+        "the area must show the focused first row: {:?}",
+        offset(cx)
     );
-}
 
-/// A window that gets taller shows more rows. The first frame after the resize must build them
-/// all: the scroll area still has its old size in that frame.
-#[gpui_kit::test]
-fn a_taller_window_builds_the_rows_that_it_shows_in_its_first_frame(cx: &mut TestAppContext) {
-    use crate::composer::PropKind;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    cx.update(|_, cx| {
-        nav.update(cx, |v, _| {
-            v.settings.profiles[0].protocol = navigator_core::net::Protocol::V5;
-            v.profile = v.settings.profiles.first().cloned();
-        })
-    });
+    // A taller window: the rows far from the top are built in the first frame after the resize.
+    // The focus is in the last row, which the scroll to the top hides.
     cx.simulate_resize(size(px(1400.), px(600.)));
-    cx.update(|w, _| w.activate_window());
-    cx.simulate_keystrokes("secondary-shift-n");
-    for _ in 0..25 {
-        cx.update(|w, cx| {
-            nav.update(cx, |v, cx| {
-                v.comp.update(cx, |c, cx| c.add_prop(PropKind::User, w, cx))
-            })
-        });
-        cx.run_until_parked();
-    }
-    let settle = |cx: &mut VisualTestContext| {
-        for _ in 0..3 {
-            cx.update(|w, _| w.refresh());
-            cx.run_until_parked();
-        }
-    };
+    settle(cx);
+    let last_value = nav.read_with(cx, |v, c| v.comp.read(c).last_user_value());
+    cx.update(|w, cx| last_value.update(cx, |i, cx| i.focus(w, cx)));
     settle(cx);
     nav.update(cx, |v, cx| {
         v.comp.update(cx, |c, _| c.scroll_props_to_top())
@@ -1257,11 +1207,70 @@ fn a_taller_window_builds_the_rows_that_it_shows_in_its_first_frame(cx: &mut Tes
     cx.simulate_resize(size(px(1400.), px(1100.)));
     settle(cx);
     // The frame with the new height ran inside `simulate_resize`.
-    let first = nav.read_with(cx, |v, c| v.comp.read(c).resized_rows());
-    let settled = nav.read_with(cx, |v, c| v.comp.read(c).drawn_rows());
+    let first_frame = nav.read_with(cx, |v, c| v.comp.read(c).resized_rows());
+    let shown = drawn(cx);
     assert!(
-        first >= settled,
-        "the first frame built {first} rows, the window shows {settled}"
+        first_frame >= shown,
+        "the first frame built {first_frame} rows, the window shows {shown}"
+    );
+}
+
+/// Tab walks down from the first row through all rows to the last one, the draw count stays small,
+/// and the area follows the focus. The user then scrolls away from the focused last row:
+/// Shift+Tab still goes to the row before it.
+#[gpui_kit::test]
+fn tab_walks_down_through_rows_that_are_not_built_and_shift_tab_skips_none(
+    cx: &mut TestAppContext,
+) {
+    const ROWS: usize = 25;
+    let (mut cx, nav) = composer_with_user_rows(cx, ROWS);
+    let cx = &mut cx;
+    settle(cx);
+    let drawn = |cx: &mut VisualTestContext| nav.read_with(cx, |v, c| v.comp.read(c).drawn_rows());
+    // The new rows took the focus. Go to the first row, with the area at the top.
+    let first = nav.read_with(cx, |v, c| v.comp.read(c).first_user_row_focus());
+    let last = nav.read_with(cx, |v, c| v.comp.read(c).last_user_row_focus());
+    nav.update(cx, |v, cx| {
+        v.comp.update(cx, |c, _| c.scroll_props_to_top())
+    });
+    settle(cx);
+    cx.update(|w, cx| first.focus(w, cx));
+    settle(cx);
+    assert!(
+        cx.update(|w, cx| first.contains_focused(w, cx)),
+        "the first row has no focus"
+    );
+    let mut steps = 0;
+    while !cx.update(|w, cx| last.contains_focused(w, cx)) {
+        steps += 1;
+        assert!(steps < 6 * ROWS, "tab did not reach the last row");
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert!(drawn(cx) < ROWS, "all {ROWS} rows were built after tab");
+    }
+    assert!(
+        nav.read_with(cx, |v, c| v.comp.read(c).props_offset()) <= px(0.),
+        "tab: bad offset"
+    );
+    assert!(nav.read_with(cx, |v, c| v.comp.read(c).last_user_row_in_view()));
+    // The user scrolls away from the focused last row: Shift+Tab still goes to the row before it.
+    let last_value = nav.read_with(cx, |v, c| v.comp.read(c).last_user_value());
+    cx.update(|w, cx| last_value.update(cx, |i, cx| i.focus(w, cx)));
+    nav.update(cx, |v, cx| {
+        v.comp.update(cx, |c, _| c.scroll_props_to_top())
+    });
+    settle(cx);
+    let before = nav.read_with(cx, |v, c| v.comp.read(c).user_row_focus(ROWS - 2));
+    for _ in 0..6 {
+        if !cx.update(|w, cx| last.contains_focused(w, cx)) {
+            break;
+        }
+        cx.simulate_keystrokes("shift-tab");
+        settle(cx);
+    }
+    assert!(
+        cx.update(|w, cx| before.contains_focused(w, cx)),
+        "Shift+Tab skipped the rows before the last row"
     );
 }
 
@@ -1392,32 +1401,6 @@ fn shift_tab_to_a_hidden_remove_button_scrolls_to_its_row(cx: &mut TestAppContex
     }
 }
 
-/// A wrong field below the visible part of the sheet scrolls into view when Enter focuses it.
-#[gpui_kit::test]
-fn a_wrong_field_below_the_fold_scrolls_into_view(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    new_sheet(cx, &nav);
-    let sheet = open_sheet(cx, &nav);
-    cx.update(|w, cx| sheet.update(cx, |s, cx| s.make_invalid(true, w, cx)));
-    cx.simulate_keystrokes("enter");
-    // The test window draws on a refresh only: one more draw for each frame that is needed.
-    for _ in 0..2 {
-        cx.run_until_parked();
-        cx.update(|w, _| w.refresh());
-    }
-    cx.run_until_parked();
-    let field = cx
-        .debug_bounds("field:will.delay_secs")
-        .expect("the Will delay field is drawn");
-    // The title bar of the sheet is above 40 px and the footer is below `window - 60 px`.
-    let window = cx.update(|w, _| w.viewport_size());
-    assert!(
-        field.top() > px(40.) && field.bottom() < window.height - px(60.),
-        "the field is outside the visible part of the sheet: {field:?}"
-    );
-}
-
 /// New text in the password field cancels "Remove the saved password". The box is off while
 /// the field has text, so the text never wins in silence.
 #[gpui_kit::test]
@@ -1532,8 +1515,12 @@ fn the_connection_rows_work_with_the_keyboard(cx: &mut TestAppContext) {
 }
 
 /// A sheet that opens from the connection menu returns the focus to the menu button on Escape.
+/// "Discard changes" after Escape in the sheet does the same: the question dialog gives the focus
+/// back late, and it must not win.
 #[gpui_kit::test]
-fn escape_in_the_sheet_from_the_connection_menu_focuses_the_menu_button(cx: &mut TestAppContext) {
+fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_button(
+    cx: &mut TestAppContext,
+) {
     let (mut cx, nav) = open(cx);
     let cx = &mut cx;
     // The last row is "Manage connections…", the third from the end is "Edit…".
@@ -1554,16 +1541,7 @@ fn escape_in_the_sheet_from_the_connection_menu_focuses_the_menu_button(cx: &mut
             cx.update(|w, _| handle.is_focused(w)),
             "the menu button has no focus after the sheet closes ({title})"
         );
-    }
-}
-
-/// "Discard changes" after Escape in the sheet leaves the focus on the menu button. The
-/// question dialog gives the focus back late, and it must not win.
-#[gpui_kit::test]
-fn discard_changes_in_the_sheet_focuses_the_menu_button(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    for (ups, title) in [("up up up", "Edit"), ("up", "Manage")] {
+        // The same sheet with a change: Escape asks, and Discard closes it.
         click(cx, "connection-menu");
         cx.run_until_parked();
         cx.simulate_keystrokes(ups);
@@ -1584,9 +1562,11 @@ fn discard_changes_in_the_sheet_focuses_the_menu_button(cx: &mut TestAppContext)
 }
 
 /// Escape in a menu returns the focus to the button that opened it, not to the window root.
-/// The next Tab then continues from the button.
+/// The next Tab then continues from the button. The same for the menus of the composer:
+/// "Composer actions" and "Add property".
 #[gpui_kit::test]
 fn escape_in_a_menu_returns_the_focus_to_its_button(cx: &mut TestAppContext) {
+    use crate::composer::PropKind;
     let (mut cx, nav) = open(cx);
     let cx = &mut cx;
     for button in ["settings", "connection-menu"] {
@@ -1609,14 +1589,8 @@ fn escape_in_a_menu_returns_the_focus_to_its_button(cx: &mut TestAppContext) {
             "{button} is not in the Tab order"
         );
     }
-}
 
-/// The same for the menus of the composer: "Composer actions" and "Add property".
-#[gpui_kit::test]
-fn escape_in_a_composer_menu_returns_the_focus_to_its_button(cx: &mut TestAppContext) {
-    use crate::composer::PropKind;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
+    // The composer.
     cx.update(|_, cx| {
         nav.update(cx, |v, _| {
             v.settings.profiles[0].protocol = navigator_core::net::Protocol::V5;
@@ -1654,9 +1628,13 @@ fn escape_in_a_composer_menu_returns_the_focus_to_its_button(cx: &mut TestAppCon
 }
 
 /// The composer measures its own width and stacks the property rows below the limit: a user row
-/// has two lines in a narrow window. A window resize changes the stacking.
+/// has two lines in a narrow window. A window resize changes the stacking. The row with the focus
+/// stays in view through the resizes, and when a result line that wraps takes room from the
+/// Properties area.
 #[gpui_kit::test]
-fn the_composer_stacks_its_property_rows_from_its_own_width(cx: &mut TestAppContext) {
+fn the_composer_stacks_its_property_rows_from_its_own_width_and_keeps_the_focused_row_in_view(
+    cx: &mut TestAppContext,
+) {
     use crate::composer::PropKind;
     let (mut cx, nav) = open(cx);
     let cx = &mut cx;
@@ -1726,47 +1704,17 @@ fn the_composer_stacks_its_property_rows_from_its_own_width(cx: &mut TestAppCont
         !stacked && again == wide && in_view,
         "a wide window again: {again:?}"
     );
-}
-
-/// A result line that wraps takes room from the Properties area while the composer stays at its
-/// maximum height. The row with the focus stays in view.
-#[gpui_kit::test]
-fn a_long_result_line_keeps_the_focused_property_row_in_view(cx: &mut TestAppContext) {
-    use crate::composer::PropKind;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    cx.update(|_, cx| {
-        nav.update(cx, |v, _| {
-            v.settings.profiles[0].protocol = navigator_core::net::Protocol::V5;
-            v.profile = v.settings.profiles.first().cloned();
-        })
-    });
-    cx.update(|w, _| w.activate_window());
+    // A result line that wraps takes room from the Properties area while the composer stays at
+    // its maximum height. The row with the focus stays in view.
     cx.simulate_resize(size(px(960.), px(600.)));
-    cx.simulate_keystrokes("secondary-shift-n");
-    for _ in 0..20 {
-        cx.update(|w, cx| {
-            nav.update(cx, |v, cx| {
-                v.comp.update(cx, |c, cx| c.add_prop(PropKind::User, w, cx))
-            })
-        });
-        cx.run_until_parked();
-    }
-    let draw = |cx: &mut VisualTestContext| {
-        for _ in 0..6 {
-            cx.update(|w, _| w.refresh());
-            cx.run_until_parked();
-        }
-        nav.read_with(cx, |v, c| v.comp.read(c).last_user_row_in_view())
-    };
-    let last = nav.read_with(cx, |v, c| v.comp.read(c).last_user_value());
-    cx.update(|w, cx| last.update(cx, |i, cx| i.focus(w, cx)));
-    assert!(draw(cx), "the last row is in view first");
+    let (_, _, in_view) = draw(cx);
+    assert!(in_view, "the last row is in view first");
     let long = "The broker refused the message for a long reason. ".repeat(6);
     nav.update(cx, |v, cx| {
         v.comp.update(cx, |c, cx| c.set_composer_error(&long, cx))
     });
-    assert!(draw(cx), "the focused row is clipped by the result line");
+    let (_, _, in_view) = draw(cx);
+    assert!(in_view, "the focused row is clipped by the result line");
 }
 
 /// A full composer (all the standard properties and many user properties) keeps its action row
@@ -2200,55 +2148,6 @@ fn the_pane_shows_that_the_selected_row_was_removed(cx: &mut TestAppContext) {
         cx.debug_bounds("evicted-note").is_some(),
         "the pane keeps its last frame after the eviction"
     );
-}
-
-/// A finished render draws the pane: the Show more button needs no other event. It needs no
-/// broker.
-#[gpui_kit::test]
-fn a_finished_render_draws_the_pane(cx: &mut TestAppContext) {
-    use super::details::PayloadView;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    send_big(cx, &nav, 200 * 1024);
-    draw_twice(cx);
-    assert!(cx.debug_bounds("show-more").is_none());
-    wait(cx, "the render", |cx| {
-        nav.read_with(cx, |v, cx| {
-            let i = &v.pane.read(cx).insp;
-            matches!(i.view, PayloadView::Done { .. }) && i.more_task.is_none()
-        })
-    });
-    draw_twice(cx);
-    assert!(
-        cx.debug_bounds("show-more").is_some(),
-        "the pane did not draw after the job"
-    );
-}
-
-/// A message that the broker sends for the shown topic reaches the pane through the merge, and
-/// the pane shows the new text.
-#[cfg(feature = "broker-tests")]
-#[gpui_kit::test]
-fn a_broker_message_for_the_shown_topic_updates_the_pane(cx: &mut TestAppContext) {
-    let (mut cx, nav) = start(cx);
-    let cx = &mut cx;
-    let topic = format!("pane/{}", rid());
-    subscribe(cx, &nav, &topic);
-    publish(cx, &topic, "one", true);
-    wait(cx, "the first message", |cx| {
-        nav.read_with(cx, |v, _| v.store.find(&topic).is_some())
-    });
-    nav.update(cx, |v, cx| {
-        let id = v.store.find(&topic).expect("node");
-        v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
-    });
-    wait(cx, "the first text in the pane", |cx| {
-        nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full == "one")
-    });
-    publish(cx, &topic, "two", false);
-    wait(cx, "the second text in the pane", |cx| {
-        nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full == "two")
-    });
 }
 
 /// Clear on a live connection, with a real broker. A message that waits in the net queue when
