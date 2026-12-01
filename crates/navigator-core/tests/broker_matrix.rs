@@ -418,7 +418,7 @@ async fn disconnect_stops_incoming() {
 }
 
 /// A QoS 1 message with a whole packet of exactly 1 MiB (the default `max_packet`) goes out and
-/// comes back, on every transport and both versions (S1 spike case group "c"; the spike is deleted). In MQTT 5
+/// comes back, on TCP, WS and WSS with MQTT 5 and on WSS with MQTT 3.1.1 (S1 spike case group "c"; the spike is deleted). TCP with MQTT 5 is the round trip of `v5_forwarded_copy_carries_a_topic_alias`, which sends the same two sizes through a pass-through proxy. In MQTT 5
 /// Mosquitto adds a Topic Alias property (id 0x23 and 2 bytes: 3 bytes) to the first copy that it
 /// forwards for a topic. The proxy test `v5_forwarded_copy_carries_a_topic_alias` shows this on
 /// the wire. So a v5 packet of 1 MiB - 3 bytes comes back as exactly 1 MiB. The second packet is
@@ -574,7 +574,9 @@ async fn v5_forwarded_copy_carries_a_topic_alias() {
         let m = next_incoming(&mut net).await;
         assert_eq!(m.payload.len(), total - overhead);
         match next_event_within(&mut net, WAIT).await {
-            Event::Published { result, .. } => assert_eq!(result, PublishResult::Acknowledged),
+            Event::Published {
+                op_id: id, result, ..
+            } => assert_eq!((id, result), (op_id, PublishResult::Acknowledged)),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -738,11 +740,6 @@ async fn a_v5_publish_over_the_announced_maximum_packet_size_is_refused_before_t
     );
     assert_eq!(net.status.borrow().state, ConnState::Connected);
     net.shutdown().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn one_mib_over_tcp() {
-    one_mib_round_trip(Protocol::V5, ANON, Transport::Tcp, false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
