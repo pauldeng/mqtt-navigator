@@ -14,6 +14,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 - The net events of a burst (for example the results of many scheduled publishes) are handled in batches.
 
+- The app uses gpui-kit 0.12.0 (gpui-pre 0.3.15).
+
 ## [0.2.9] - 2026-11-29
 
 ### Added
