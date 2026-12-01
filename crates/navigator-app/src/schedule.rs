@@ -32,7 +32,7 @@ pub const GRACE: Duration = Duration::from_secs(2);
 pub const WAKE_GAP: Duration = Duration::from_millis(50);
 /// One wait is at most this long, so a timer under a dropped task ends soon.
 pub const MAX_WAIT: Duration = Duration::from_secs(60);
-/// The broker rejects this many ticks in a row: the job stops.
+/// The broker rejects this many publishes with no accepted publish between them: the job stops.
 const REJECTS_TO_STOP: u32 = 3;
 /// The most results that can still arrive for publishes that were in flight at a disconnect.
 const MAX_UNKNOWN: usize = 256;
@@ -497,10 +497,9 @@ impl JobList {
                 true
             }
             None => {
-                // A tick that did not go out (a limit, a local refusal like a full queue) ends a
-                // streak of rejections.
+                // A tick that did not go out (a limit, a local refusal like a full queue) is not
+                // a broker result: it leaves the streak of rejections as it is.
                 self.list[idx].counts.skipped += 1;
-                self.list[idx].rejects_in_row = 0;
                 false
             }
         }
@@ -540,7 +539,6 @@ impl JobList {
                 self.dispatch(idx, send);
             } else {
                 self.list[idx].counts.skipped += 1;
-                self.list[idx].rejects_in_row = 0;
             }
         }
         if first_id.is_some() {
@@ -578,8 +576,9 @@ impl JobList {
         }
         let c = &mut j.counts;
         let mut stop = None;
-        // A late answer of an older connection changes the counts only: it neither ends nor
-        // makes a streak of rejections, and it never stops the job.
+        // The streak counts broker results only, in the order they arrive: a rejection adds one,
+        // an accepted publish resets it. Skips, local refusals and unknown results leave it
+        // alone. A late answer of an older connection changes the counts only.
         let late = f.unknown;
         match result {
             PublishResult::Sent | PublishResult::Acknowledged => {
@@ -602,9 +601,6 @@ impl JobList {
             PublishResult::Refused(_) => {
                 c.unknown = c.unknown.saturating_sub(u64::from(f.unknown));
                 c.skipped += 1;
-                if !late {
-                    j.rejects_in_row = 0;
-                }
             }
             PublishResult::Invalid(why) => {
                 c.unknown = c.unknown.saturating_sub(u64::from(f.unknown));
@@ -615,9 +611,6 @@ impl JobList {
             // already counts as unknown.
             PublishResult::TimedOut | PublishResult::LostOnDisconnect => {
                 c.unknown += u64::from(!f.unknown);
-                if !late {
-                    j.rejects_in_row = 0;
-                }
             }
         }
         let id = f.job;
@@ -1127,19 +1120,55 @@ mod tests {
     }
 
     #[test]
-    fn the_rejection_streak_needs_rejections_in_a_row() {
+    fn the_rejection_streak_counts_broker_results_in_order() {
+        let reject = PublishResult::Rejected("x".into());
+        // Rejected, skipped (the queue is full), rejected, rejected: the skip does not count.
         let mut r = Rig::new();
         let id = r.add(ms(100), Qos::AtLeastOnce, None);
-        let reject = PublishResult::Rejected("x".into());
-        // Two rejections, then a refusal or a timeout, then two more: the job runs on.
+        let op = r.tick(ms(100))[0];
+        r.jobs.on_result(op, &reject);
+        r.jobs.tick(r.t0 + ms(200), &mut |_| Err(Skip));
+        assert_eq!(r.counts(id).skipped, 1);
+        for k in 3..=4u64 {
+            let op = r.tick(ms(100 * k))[0];
+            r.jobs.on_result(op, &reject);
+        }
+        assert!(matches!(r.state(id), State::Stopped(_)));
+        // A stale tick (a late wake-up) is skipped and does not count either.
+        let mut r = Rig::new();
+        let id = r.add(ms(100), Qos::AtLeastOnce, None);
+        let op = r.tick(ms(100))[0];
+        r.jobs.on_result(op, &reject);
+        assert!(r.tick(ms(5000)).is_empty());
+        assert_eq!(r.state(id), State::Running);
+        for k in [5100, 5200] {
+            let op = r.tick(ms(k))[0];
+            r.jobs.on_result(op, &reject);
+        }
+        assert!(matches!(r.state(id), State::Stopped(_)));
+        // A refusal or a timeout between rejections does not count either.
+        let mut r = Rig::new();
+        let id = r.add(ms(100), Qos::AtLeastOnce, None);
+        for (k, result) in [
+            (1, &reject),
+            (2, &PublishResult::Refused("Not connected.".into())),
+            (3, &reject),
+            (4, &PublishResult::TimedOut),
+            (5, &reject),
+        ] {
+            let op = r.tick(ms(100 * k))[0];
+            r.jobs.on_result(op, result);
+            // Only the third rejection stops the job.
+            assert_eq!(matches!(r.state(id), State::Stopped(_)), k == 5);
+        }
+        // An acknowledged publish resets the streak.
+        let mut r = Rig::new();
+        let id = r.add(ms(100), Qos::AtLeastOnce, None);
         for (k, result) in [
             (1, &reject),
             (2, &reject),
-            (3, &PublishResult::Refused("Not connected.".into())),
+            (3, &PublishResult::Acknowledged),
             (4, &reject),
-            (5, &reject),
-            (6, &PublishResult::TimedOut),
-            (7, &reject),
         ] {
             let op = r.tick(ms(100 * k))[0];
             r.jobs.on_result(op, result);
@@ -1227,41 +1256,6 @@ mod tests {
         // The new grid starts at 550 ms: 750 ms and 950 ms are missed at 1000 ms.
         r.jobs.connection_changed(true, r.t0 + ms(1000));
         assert_eq!(r.counts(id).skipped, 7);
-    }
-
-    #[test]
-    fn a_local_refusal_of_the_send_ends_a_streak_of_rejections() {
-        let mut r = Rig::new();
-        let id = r.add(ms(100), Qos::AtLeastOnce, None);
-        let reject = PublishResult::Rejected("x".into());
-        for k in 1..=2u64 {
-            let op = r.tick(ms(100 * k))[0];
-            r.jobs.on_result(op, &reject);
-        }
-        // The queue is full: the send fails at once and the tick is skipped.
-        r.jobs.tick(r.t0 + ms(300), &mut |_| Err(Skip));
-        assert_eq!(r.counts(id).skipped, 1);
-        for k in 4..=5u64 {
-            let op = r.tick(ms(100 * k))[0];
-            r.jobs.on_result(op, &reject);
-        }
-        assert_eq!(r.state(id), State::Running);
-    }
-
-    #[test]
-    fn a_tick_that_a_limit_holds_back_ends_a_streak_of_rejections() {
-        let mut r = Rig::new();
-        let id = r.add(ms(100), Qos::AtLeastOnce, None);
-        let reject = PublishResult::Rejected("x".into());
-        for k in 1..=2u64 {
-            let op = r.tick(ms(100 * k))[0];
-            r.jobs.on_result(op, &reject);
-        }
-        // The third publish has no answer yet: the tick at 400 ms is skipped (busy).
-        let op = r.tick(ms(300))[0];
-        assert!(r.tick(ms(400)).is_empty());
-        r.jobs.on_result(op, &reject);
-        assert_eq!(r.state(id), State::Running);
     }
 
     #[test]
