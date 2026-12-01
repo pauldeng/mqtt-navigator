@@ -315,7 +315,7 @@ The result shows below the payload and, if it is not routine, in the list row. A
 **Schedule…** (in the composer **⋯** menu, or **Publish: Schedule…** in the command palette while the composer is open) repeats the message of the composer at a fixed interval (**Every**) or at times of the clock (**Cron**).
 
 1. Fill the composer as for a normal publish.
-2. Choose **Schedule…**.
+2. Choose **Schedule…**. The focus is on **Publish every**, so you can type the interval at once.
 3. Choose the **Every** tab and set **Publish every**: a number and a unit (ms, s, min or h). The least interval is 100 ms (10 messages a second). The most is 24 h. For a schedule by the clock (for example "each weekday at 09:00"), use the **Cron** tab (see below).
 4. Set **Stop after** to a number of messages, or leave it empty to run until you stop the job.
 5. Keep **Publish once now** on to send the first message at once. It is off while you are not connected.

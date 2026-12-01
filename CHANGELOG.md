@@ -15,12 +15,13 @@ All notable changes to this project are in this file. The format follows [Keep a
 - The net events of a burst (for example the results of many scheduled publishes) are handled in batches.
 
 - The app uses gpui-kit 0.12.0 (gpui-pre 0.3.15).
-- The menu items **Remove** (subscription) and **Clear retained…** show in the danger colour.
-- A confirm dialog puts the focus on its first button, **Cancel**. Space presses that button. In **Clear**, **Reconnect**, **Switch connection**, **Discard changes** and **Delete**, press Enter to confirm. In **Clear retained…**, Enter closes the dialog. The other dialogs focus their first control in the same way: in **Options**, Space changes the first switch. **History** puts the focus on **Close**, so Enter closes it.
+- The menu items **Remove** (subscription and scheduled job) and **Clear retained…** show in the danger colour.
+- A confirm dialog puts the focus on its first button, **Cancel**. Space presses that button. In **Clear**, **Reconnect**, **Switch connection**, **Discard changes**, **Delete** and **Remove all** (scheduled jobs), press Enter to confirm. In **Clear retained…**, Enter closes the dialog. In the dialogs that the app builds (**Clear retained…**, **Schedule…** and **Options…**), Enter submits only from a text input. On a button, a switch or a tab, Enter does what that control does. (For example, Tab to **Clear retained message** and Enter clears the message, Tab to **Cancel** and Enter does not start a schedule, and Enter on **Publish once now** switches it.) The other dialogs focus their first control in the same way: in **Options**, Space changes the first switch. **History** puts the focus on **Close**, so Enter closes it. **Schedule…** puts the focus on **Publish every** (**Every**) or on the **Second** field (**Cron**). **Start** and **Cancel** give the focus back to the control that had it. A dialog that a **⋯** menu opens (**Clear retained…**, **Options…**, **Change schedule…**) gives the focus back to the **⋯** button of the details pane, to the subscription list or to the **Scheduled** section.
 
 ### Fixed
 
 - A row in **History** shows its whole focus ring.
+- The focus no longer stays on a control that is gone (for example after the last scheduled job is removed, or after **Discard changes** collapses a section of the connection sheet). It goes to the sheet that is open (the name field of the connection sheet, the pane of the details sheet), or else to the window. A Tab after a dialog closes can no longer leave the focus behind an open sheet.
 
 ## [0.2.9] - 2026-11-29
 

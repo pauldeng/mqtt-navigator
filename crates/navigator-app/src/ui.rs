@@ -98,6 +98,8 @@ pub(crate) fn dialog_restore_wait() -> Duration {
 const CONTEXT: &str = "Navigator";
 const LIST_CONTEXT: &str = "NavigatorList";
 const HIST_CONTEXT: &str = "NavigatorHistory";
+/// The key context of the body and the footer of a dialog of the app (see `init`).
+pub(crate) const DIALOG_BODY: &str = "DialogBody";
 
 /// A key binding. `secondary-` is the main key of the platform: Cmd on macOS, Ctrl on Windows
 /// and Linux. (`KeyBinding::new` panics on `secondary-`.)
@@ -151,6 +153,11 @@ pub fn init(cx: &mut App) {
         // The jump button is inside the list area, whose Enter opens the details. Let the button
         // take its own Enter.
         KeyBinding::new("enter", NoAction, Some("JumpStrip")),
+        // In a dialog of the app, Enter submits only from a text input. Any other control (a
+        // button, a switch, a tab) takes its own Enter: without this the dialog takes it as
+        // "confirm" (Clear retained would close without a clear, Cancel of Schedule would start
+        // the job). An input of the dialog submits on its own `PressEnter` event.
+        KeyBinding::new("enter", NoAction, Some(DIALOG_BODY)),
         // In a narrow window, Enter opens the details sheet of the selected row.
         KeyBinding::new("enter", OpenDetails, Some(LIST_CONTEXT)),
         // The payload editor inserts a tab for Tab. In the composer, Tab moves the focus.
@@ -1035,6 +1042,9 @@ pub struct Navigator {
     list_scroll: UniformListScrollHandle,
     tree_scroll: UniformListScrollHandle,
     subs_scroll: UniformListScrollHandle,
+    /// The subscription list. A closed row menu gives the focus to it (and so does the dialog
+    /// that the menu opened).
+    pub(super) subs_focus: FocusHandle,
     /// The subscription rows, as a cached view: a message flood redraws the main view each frame,
     /// and this list stays as it was until `sub_list_sig` changes.
     sub_list: Entity<SubList>,
@@ -1281,6 +1291,7 @@ impl Navigator {
             list_scroll: UniformListScrollHandle::new(),
             tree_scroll: UniformListScrollHandle::new(),
             subs_scroll: UniformListScrollHandle::new(),
+            subs_focus: cx.focus_handle(),
             sub_list: {
                 let app = cx.weak_entity();
                 cx.new(|_| SubList { app })
@@ -2863,6 +2874,7 @@ impl Navigator {
         let weak = cx.entity().downgrade();
         let (filter, qos, state) = (s.filter.clone(), s.qos, s.state.clone());
         let v5 = self.composer_protocol() == Protocol::V5;
+        let focus = self.subs_focus.clone();
         // A click on the button must not toggle "Show only" on the row.
         div()
             .id((row_id.clone(), "menu-wrap"))
@@ -2870,12 +2882,17 @@ impl Navigator {
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 Button::new((row_id.clone(), "menu"))
+                    .debug_selector({
+                        let filter = filter.clone();
+                        move || format!("sub-menu-{filter}")
+                    })
                     .ghost()
                     .xsmall()
                     .icon(IconName::Ellipsis)
                     .tab_stop(true)
                     .tooltip("Subscription actions")
                     .dropdown_menu(move |menu, _, _| {
+                        let menu = menu.action_context(focus.clone());
                         sub_menu_items(menu, &weak, &filter, qos, &state, active, v5)
                     }),
             )
@@ -3004,14 +3021,14 @@ impl Navigator {
                         .text_color(muted)
                         .child(options_text(&options)),
                 )
-                .child(Self::options_form(
+                .child(div().key_context(DIALOG_BODY).child(Self::options_form(
                     weak.clone(),
                     filter.clone(),
                     options,
                     locked,
-                ))
+                )))
                 .footer(
-                    h_flex().justify_end().child(
+                    h_flex().key_context(DIALOG_BODY).justify_end().child(
                         Button::new("sub-options-close")
                             .label("Close")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
@@ -3210,18 +3227,21 @@ impl Navigator {
 
     /// The rows of the subscription list. `SubList` draws it.
     fn render_sub_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        uniform_list(
-            "subs",
-            self.subs.rows.len(),
-            cx.processor(|v, range: std::ops::Range<usize>, _window, cx| {
-                let theme = cx.theme().clone();
-                range.map(|i| v.sub_row(i, &theme, cx)).collect()
-            }),
+        div().size_full().track_focus(&self.subs_focus).child(
+            uniform_list(
+                "subs",
+                self.subs.rows.len(),
+                cx.processor(|v, range: std::ops::Range<usize>, _window, cx| {
+                    let theme = cx.theme().clone();
+                    range.map(|i| v.sub_row(i, &theme, cx)).collect()
+                }),
+            )
+            .track_scroll(&self.subs_scroll)
+            .size_full()
+            // The inset is inside the list: the wheel region reaches the pane edge, as the bar
+            // does.
+            .px_2(),
         )
-        .track_scroll(&self.subs_scroll)
-        .size_full()
-        // The inset is inside the list: the wheel region reaches the pane edge, as the bar does.
-        .px_2()
     }
 
     /// Changes when the subscription list must draw again: rows or their states, the shown
@@ -4218,6 +4238,32 @@ fn status_items(f: &StatusFacts) -> StatusItems {
     }
 }
 
+impl Navigator {
+    /// The control that takes the focus when none has it, or when the one that has it is gone or
+    /// is behind a sheet. An open sheet owns the focus: the name field of the connection sheet,
+    /// or the pane of the details sheet. Else the root, so that the key bindings of the app
+    /// work. The root does not take the focus behind a sheet: `Esc` would no longer close it.
+    fn focus_live_owner(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_sheet(cx) {
+            if self.sheet_open {
+                let pane = self.pane.read(cx).insp.pane_focus.clone();
+                pane.focus(window, cx);
+            } else if let Some(sheet) = self.sheet.as_ref().and_then(WeakEntity::upgrade) {
+                let target = sheet.read(cx).focus_target(cx);
+                target.focus(window, cx);
+            }
+            return;
+        }
+        self.root_focus.focus(window, cx);
+    }
+
+    /// A sheet is open, and a control of the window behind it has the focus (a Tab after a
+    /// dialog that closed, with no restore yet). The root and everything in it is behind a sheet.
+    fn focus_behind_sheet(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        window.has_active_sheet(cx) && self.root_focus.contains_focused(window, cx)
+    }
+}
+
 impl Render for Navigator {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.metrics.frame_start(window);
@@ -4241,7 +4287,7 @@ impl Render for Navigator {
                 this.update_in(cx, |v, window, cx| {
                     v.root_focus_task = None;
                     if !window.has_active_dialog(cx) && window.focused(cx).is_none() {
-                        v.root_focus.focus(window, cx);
+                        v.focus_live_owner(window, cx);
                     }
                     // Draw again: the checks of `render` that the wait held back run now.
                     cx.notify();
@@ -4250,10 +4296,9 @@ impl Render for Navigator {
             }));
         }
         if window.focused(cx).is_none() && self.root_focus_task.is_none() && !dialog {
-            let root = self.root_focus.clone();
-            cx.defer_in(window, move |_, window, cx| {
+            cx.defer_in(window, move |v, window, cx| {
                 if window.focused(cx).is_none() {
-                    root.focus(window, cx);
+                    v.focus_live_owner(window, cx);
                 }
             });
         }
@@ -4297,17 +4342,20 @@ impl Render for Navigator {
         }
         let chips = self.render_chips(cx);
         let show_details = self.details_open && !self.narrow;
-        // The pane is gone (a resize hid it) and a control of it holds the focus: the root takes
-        // it. The sheet keeps its own focus. After the draw, `is_rendered` tells if the handle is
-        // in the frame without the pane.
-        if let (false, Some(held), true) = (
-            show_details || self.sheet_open,
-            window.focused(cx),
-            self.root_focus_task.is_none(),
-        ) {
+        // One rule for a focus that is lost: the control that holds the focus is not in the frame
+        // (a resize hid the pane, the last job went, a section collapsed), or it is behind an
+        // open sheet. Then the nearest live owner takes it (`focus_live_owner`). After the draw,
+        // `is_rendered` tells if the handle is in the frame. No dialog is open. A focus behind a
+        // sheet is never right: it moves at once. The other case waits for the restore of a closed
+        // dialog (`root_focus_task`).
+        if let (Some(held), false) = (window.focused(cx), dialog) {
+            let wait = self.root_focus_task.is_some();
             cx.defer_in(window, move |v, window, cx| {
-                if window.focused(cx).as_ref() == Some(&held) && !held.is_rendered(window) {
-                    v.root_focus.focus(window, cx);
+                if window.has_active_dialog(cx) || window.focused(cx).as_ref() != Some(&held) {
+                    return;
+                }
+                if v.focus_behind_sheet(window, cx) || (!wait && !held.is_rendered(window)) {
+                    v.focus_live_owner(window, cx);
                 }
             });
         }
@@ -4483,13 +4531,19 @@ fn sub_menu_items(
         .disabled(locked),
     );
     if v5 {
-        menu = menu
-            .item(item("Options…", |v, f, w, cx| v.open_sub_options(f, w, cx)).disabled(locked));
+        // The menu closes first and gives the focus to the list. The dialog then gives it back.
+        menu = menu.item(
+            item("Options…", |_, f, w, cx| {
+                let f = f.to_string();
+                cx.defer_in(w, move |v, w, cx| v.open_sub_options(&f, w, cx));
+            })
+            .disabled(locked),
+        );
     }
     if matches!(state, SubState::Failed(_)) {
         menu = menu.item(item("Retry", |v, f, _, cx| v.retry_sub(f, cx)));
     } else if retry_remove {
-        menu = menu.item(item("Retry remove", |v, f, _, cx| v.remove_sub(f, cx)));
+        menu = menu.item(item("Retry remove", |v, f, _, cx| v.remove_sub(f, cx)).danger());
     }
     menu.separator().item(
         item("Remove", |v, f, _, cx| v.remove_sub(f, cx))
