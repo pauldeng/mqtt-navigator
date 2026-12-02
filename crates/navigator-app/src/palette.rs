@@ -3,6 +3,7 @@
 
 use navigator_core::decode::{Endian, NumberKind};
 use navigator_core::settings::ThemeMode;
+use navigator_core::store::TreeSort;
 
 use crate::composer::PayloadMode;
 use crate::inspector::DecoderPick;
@@ -79,6 +80,8 @@ pub enum Cmd {
     MemoryLimit(u32),
     /// Seconds that a topic stays fresh in the Tree (one of `FRESH_OPTIONS_SECS`). 0: off.
     FreshSecs(u32),
+    /// The order of the sibling topics in the Tree.
+    SortTopics(TreeSort),
     ResetLayout,
     OpenLogFolder,
     CopyDiagnostics,
@@ -130,6 +133,8 @@ pub struct Facts {
     pub memory_mib: u32,
     /// The fresh time of the Tree now, in seconds. 0: off.
     pub fresh_secs: u32,
+    /// The choice of the Tree sort: the waiting choice while paused, else the active sort.
+    pub tree_sort: TreeSort,
     /// The check for a new version at start is on.
     pub check_updates: bool,
     /// The QoS of the subscription in "Show only". `None`: no subscription is in Show only.
@@ -238,11 +243,30 @@ pub fn fresh_menu_values(current: u32) -> Vec<u32> {
     v
 }
 
+/// The items of the "Sort topics" menu, in order.
+pub const SORT_OPTIONS: [TreeSort; 4] = [
+    TreeSort::NewAtTop,
+    TreeSort::NewAtBottom,
+    TreeSort::NameAsc,
+    TreeSort::NameDesc,
+];
+
+/// The text of a Tree sort, for the menu and the tooltip.
+pub fn sort_text(sort: TreeSort) -> &'static str {
+    match sort {
+        TreeSort::NewAtTop => "New topics at the top",
+        TreeSort::NewAtBottom => "New topics at the bottom",
+        TreeSort::NameAsc => "Name A to Z",
+        TreeSort::NameDesc => "Name Z to A",
+    }
+}
+
 /// The row of the palette that matches the current state is marked.
 pub fn is_current(e: &Entry, f: &Facts) -> bool {
     match e.cmd {
         Cmd::MemoryLimit(m) => m == f.memory_mib,
         Cmd::FreshSecs(s) => s == f.fresh_secs,
+        Cmd::SortTopics(o) => o == f.tree_sort,
         _ => false,
     }
 }
@@ -776,6 +800,30 @@ pub static COMMANDS: &[Entry] = &[
         Cmd::FreshSecs(120),
         always,
     ),
+    e(
+        "sort-new-top",
+        "Sort topics: New topics at the top",
+        Cmd::SortTopics(TreeSort::NewAtTop),
+        always,
+    ),
+    e(
+        "sort-new-bottom",
+        "Sort topics: New topics at the bottom",
+        Cmd::SortTopics(TreeSort::NewAtBottom),
+        always,
+    ),
+    e(
+        "sort-name-asc",
+        "Sort topics: Name A to Z",
+        Cmd::SortTopics(TreeSort::NameAsc),
+        always,
+    ),
+    e(
+        "sort-name-desc",
+        "Sort topics: Name Z to A",
+        Cmd::SortTopics(TreeSort::NameDesc),
+        always,
+    ),
     e("reset-layout", "Reset the layout", Cmd::ResetLayout, always),
     e(
         "open-log-folder",
@@ -1271,5 +1319,26 @@ mod tests {
         let big = fresh_rows(121);
         assert_eq!(big.last(), Some(&(Cmd::FreshSecs(121), true)));
         assert_eq!(fresh_rows(20).len(), 9, "a listed value adds no row");
+    }
+
+    #[test]
+    fn sort_entries_match_the_menu_and_mark_the_choice() {
+        use super::{SORT_OPTIONS, sort_text};
+        for order in SORT_OPTIONS {
+            let f = Facts {
+                tree_sort: order,
+                ..Facts::default()
+            };
+            let listed: Vec<_> = super::rows(&f)
+                .into_iter()
+                .filter(|r| matches!(r.cmd, Cmd::SortTopics(_)))
+                .collect();
+            assert_eq!(listed.len(), SORT_OPTIONS.len());
+            for (row, o) in listed.iter().zip(SORT_OPTIONS) {
+                assert_eq!(row.cmd, Cmd::SortTopics(o));
+                assert_eq!(row.label, format!("Sort topics: {}", sort_text(o)));
+                assert_eq!(row.current, o == order);
+            }
+        }
     }
 }

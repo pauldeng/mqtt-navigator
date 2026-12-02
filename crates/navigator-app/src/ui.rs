@@ -46,7 +46,7 @@ use navigator_core::net::{
 use navigator_core::settings::{Load, RowHeight, Settings, ThemeMode, ViewMode};
 use navigator_core::store::{
     Direction, DirectionFilter, Insert, Limits, ListFilter, Msg, NodeId, RowId, RowView,
-    SendStatus, TopicStore, TreeFilter,
+    SendStatus, TopicStore, TreeFilter, TreeSort,
 };
 use navigator_core::text::display_safe;
 use uuid::Uuid;
@@ -209,6 +209,35 @@ struct Anchor {
     next: Option<RowId>,
     /// Pixels of the row that are above the viewport.
     px: f32,
+}
+
+/// The last painted viewport of the Tree. It is the anchor: when rows change, the next render
+/// finds the painted topics again and puts the viewport back to their place.
+struct TreePaint {
+    /// The store epoch: ids belong to one store.
+    epoch: u64,
+    /// The index of the first recorded row, and the ids of the rows from there: up to
+    /// `ANCHOR_ABOVE` above the viewport and the painted rows (at most `ANCHOR_ROWS`).
+    first: usize,
+    ids: Vec<NodeId>,
+    /// The row height of that layout, the end of the scroll range, and the rem of the window.
+    h: f32,
+    max: f32,
+    rem: f32,
+    scale: f32,
+}
+
+/// The most rows that the painted record keeps: more than a tall window shows.
+const ANCHOR_ROWS: usize = 96;
+/// Of them, the rows above the viewport (a small scroll up still finds its topic).
+const ANCHOR_ABOVE: usize = 32;
+
+/// A row that the Tree must show: the store epoch, the topic and the place in the viewport. The
+/// render resolves it against the published rows, so it never names a stale index.
+struct TreeReveal {
+    epoch: u64,
+    node: NodeId,
+    strategy: ScrollStrategy,
 }
 
 /// The row at the top of the viewport and the pixels of it that are above the viewport.
@@ -998,6 +1027,11 @@ pub struct Navigator {
     /// The visible top row of the list and its pixel offset in the row. Kept while Follow is
     /// off, so that new rows do not move the content under the viewport.
     anchor: Option<Anchor>,
+    /// The same for the Tree (see `resolve_tree_anchor`).
+    tree_paint: Option<TreePaint>,
+    tree_reveal: Option<TreeReveal>,
+    /// The Sort button of the Tree header. Escape in its menu returns the focus here.
+    sort_focus: FocusHandle,
     /// Local time zone offset in seconds. It is read once in the background.
     utc_offset: i32,
     root_focus: FocusHandle,
@@ -1048,6 +1082,10 @@ pub struct Navigator {
     pane_reset: bool,
     /// Pixels of one rem in the last frame. Row heights follow it (zoom).
     rem: f32,
+    /// The display scale of the window and the design row height of the Tree snapped to its
+    /// device pixels (see `resolve_tree_anchor`).
+    scale: f32,
+    tree_row_snapped: f32,
     list_scroll: UniformListScrollHandle,
     tree_scroll: UniformListScrollHandle,
     subs_scroll: UniformListScrollHandle,
@@ -1301,6 +1339,9 @@ impl Navigator {
             debounce: None,
             kick,
             anchor: None,
+            tree_paint: None,
+            tree_reveal: None,
+            sort_focus: cx.focus_handle(),
             utc_offset: 0,
             root_focus,
             dialog_open: false,
@@ -1326,6 +1367,8 @@ impl Navigator {
             expand_restore: None,
             pane_reset: false,
             rem: 16.,
+            scale: 1.,
+            tree_row_snapped: TREE_ROW_H,
             list_scroll: UniformListScrollHandle::new(),
             tree_scroll: UniformListScrollHandle::new(),
             subs_scroll: UniformListScrollHandle::new(),
@@ -1407,14 +1450,15 @@ impl Navigator {
                 }),
             ],
         };
+        this.spawn_write_errors(writer_errors_rx, window, cx);
+        // Only the command line sets a profile now: `apply_settings` can pick a saved one.
+        let from_cli = this.profile.is_some();
+        // The saved sort applies before the connection starts.
+        this.apply_settings(load, window, cx);
         // The command line gives a session profile: connect at once, as before.
-        if this.profile.is_some()
-            && let Err(why) = this.send_connect()
-        {
+        if from_cli && let Err(why) = this.send_connect() {
             tracing::warn!(%why, "The command line connection is not valid");
         }
-        this.spawn_write_errors(writer_errors_rx, window, cx);
-        this.apply_settings(load, window, cx);
         this
     }
 
@@ -1930,6 +1974,64 @@ impl Navigator {
         state.base_handle.set_offset(offset);
     }
 
+    /// Puts the viewport of the Tree back to the place of the last painted one (the anchor). The
+    /// render calls it after `publish()` and before the scroll request. Rows that came in above
+    /// the viewport, or a new order, move the topics. The first painted topic that still has a
+    /// row keeps its pixel place in the viewport. A list at the top stays at the top.
+    fn resolve_tree_anchor(&mut self) {
+        let Some(p) = self
+            .tree_paint
+            .take()
+            .filter(|p| p.epoch == self.store.epoch())
+        else {
+            return;
+        };
+        let state = self.tree_scroll.0.borrow();
+        let mut offset = state.base_handle.offset();
+        // The offset can hold a wheel delta that GPUI clamps only when it paints. Clamp it to
+        // the old range, and write it back: the new, larger range must not take the excess.
+        let raw = -f32::from(offset.y);
+        let now = raw.clamp(0., p.max);
+        // A wheel that went past the old range is always written back, however small.
+        let over = raw != now;
+        let mut put = |top: f32| {
+            if over || (top + f32::from(offset.y)).abs() >= 0.5 {
+                offset.y = px(-top);
+                state.base_handle.set_offset(offset);
+            }
+        };
+        if now < 0.5 || p.h <= 0. {
+            put(now);
+            return;
+        }
+        let i = (now / p.h).floor() as usize;
+        // ponytail: a fling longer than the recorded rows has no ids to follow. The pixel offset
+        // stays and the list clamps it. Keep the ids of a wider range if this shows.
+        let Some(start) = i.checked_sub(p.first).filter(|s| *s < p.ids.len()) else {
+            put(now);
+            return;
+        };
+        let above = now - i as f32 * p.h;
+        // After a change of the zoom or the display scale, the rows have the height of the
+        // design. The displacement inside the viewport keeps the old pixels.
+        let h = if (self.rem - p.rem).abs() < 0.01 && (self.scale - p.scale).abs() < 0.01 {
+            p.h
+        } else {
+            self.tree_row_snapped
+        };
+        // Nothing moved: the same topic is at the same row, with the same height.
+        if h == p.h && self.store.rows().get(i) == p.ids.get(start) {
+            put(now);
+            return;
+        }
+        let Some((k, row)) = self.store.first_row_of(&p.ids[start..]) else {
+            put(now);
+            return;
+        };
+        // Row `k` below the first one was `k` old rows lower in the viewport.
+        put((row as f32 * h + above - k as f32 * p.h).max(0.));
+    }
+
     /// Asks the frame loop for a frame. The channel holds one kick, so more kicks merge.
     fn kick_work(&self) {
         // A full channel means a frame is already due.
@@ -2387,6 +2489,8 @@ impl Navigator {
             return false;
         };
         let (has_children, expanded) = (node.has_children, node.expanded);
+        // A reveal of the old selection must not scroll back to it.
+        self.tree_reveal = None;
         self.sel_topic = Some(id);
         self.sel_msg = None;
         self.detail_of = DetailOf::Topic;
@@ -2506,9 +2610,11 @@ impl Navigator {
                     self.detail_of = DetailOf::Topic;
                     self.selection += 1;
                     self.reveal_details();
-                    if let Some(n) = next {
-                        self.tree_scroll.scroll_to_item(n, ScrollStrategy::Nearest);
-                    }
+                    self.tree_reveal = Some(TreeReveal {
+                        epoch: self.store.epoch(),
+                        node: id,
+                        strategy: ScrollStrategy::Nearest,
+                    });
                     self.sync_details(cx);
                     cx.notify();
                 }
@@ -2540,6 +2646,7 @@ impl Navigator {
         // The Messages view has no fade timer: drop it now, not at the next draw.
         if view == View::Messages {
             self.fade = None;
+            self.tree_reveal = None;
         }
         self.sync_filter_placeholder(window, cx);
         self.settings.ui.view = match view {
@@ -2562,9 +2669,11 @@ impl Navigator {
                     }
                     self.kick_work();
                     self.sel_topic = Some(node);
-                    if let Some(i) = self.store.rows().iter().position(|r| *r == node) {
-                        self.tree_scroll.scroll_to_item(i, ScrollStrategy::Center);
-                    }
+                    self.tree_reveal = Some(TreeReveal {
+                        epoch: self.store.epoch(),
+                        node,
+                        strategy: ScrollStrategy::Center,
+                    });
                 }
             }
             View::Messages => {
@@ -3435,6 +3544,47 @@ impl Navigator {
                         .prefix(IconName::Search),
                 ),
             )
+            .when(!messages, |d| {
+                let (choice, waiting) = (self.tree_sort_choice(), self.store.pending_tree_sort());
+                let weak = weak.clone();
+                let focus = self.sort_focus.clone();
+                d.child(
+                    Button::new("sort-topics")
+                        .debug_selector(|| "sort-topics".into())
+                        .small()
+                        .ghost()
+                        .icon(gpui_kit::assets::IconName::ArrowDownUp)
+                        .accessibility_label("Sort topics")
+                        .track_focus(&self.sort_focus)
+                        .tooltip(format!(
+                            "Sort topics: {}",
+                            crate::palette::sort_text(choice)
+                        ))
+                        .dropdown_menu(move |menu, _, _| {
+                            // Escape returns the focus to the button (the action context).
+                            let menu = menu.action_context(focus.clone());
+                            crate::palette::SORT_OPTIONS
+                                .into_iter()
+                                .fold(menu, |menu, order| {
+                                    let weak = weak.clone();
+                                    // A choice that waits for Resume is the checked one.
+                                    let label = if waiting == Some(order) {
+                                        format!("{} (at Resume)", crate::palette::sort_text(order))
+                                    } else {
+                                        crate::palette::sort_text(order).to_owned()
+                                    };
+                                    menu.item(
+                                        PopupMenuItem::new(label)
+                                            .checked(choice == order)
+                                            .on_click(move |_, _, cx| {
+                                                weak.update(cx, |v, cx| v.set_tree_sort(order, cx))
+                                                    .ok();
+                                            }),
+                                    )
+                                })
+                        }),
+                )
+            })
             .when(messages, |d| {
                 d.child(
                     Button::new("direction")
@@ -3475,6 +3625,7 @@ impl Navigator {
             })
             .child(
                 Button::new("pause")
+                    .debug_selector(|| "pause".into())
                     .small()
                     .ghost()
                     .icon(if paused {
@@ -4060,9 +4211,29 @@ impl Navigator {
         &mut self,
         range: std::ops::Range<usize>,
         now: u32,
+        (view_h, item_h, count): (Pixels, Pixels, usize),
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // Record the painted viewport: it is the anchor of the next render.
+        let rows = self.store.rows();
+        let h = f32::from(item_h);
+        if rows.len() == count && range.end <= count {
+            let first = range.start.saturating_sub(ANCHOR_ABOVE);
+            self.tree_paint = Some(TreePaint {
+                epoch: self.store.epoch(),
+                first,
+                ids: rows[first..range.end]
+                    .iter()
+                    .take(ANCHOR_ROWS)
+                    .copied()
+                    .collect(),
+                h,
+                max: (h * count as f32 - f32::from(view_h)).max(0.),
+                rem: self.rem,
+                scale: window.scale_factor(),
+            });
+        }
         let x_ticks = navigator_core::tick::secs_to_ticks(self.settings.ui.fresh_secs);
         let mut next = None;
         if x_ticks > 0 && window.is_visible() && self.view == View::Tree {
@@ -4104,6 +4275,28 @@ impl Navigator {
         // The one place that publishes the Tree: the rows change only here.
         let count = self.store.publish().len();
         self.walk_skipped = false;
+        let epoch = self.store.epoch();
+        // The painted viewport is the anchor. It comes first: a reveal that needs no scroll
+        // must not undo it.
+        if count > 0 {
+            self.resolve_tree_anchor();
+        } else {
+            self.tree_paint = None;
+        }
+        if let Some(r) = self.tree_reveal.take().filter(|r| r.epoch == epoch) {
+            // A target that the store removed has no row to show: the reveal ends.
+            if self.store.get(r.node).is_none() {
+            } else if let Some(i) = self.store.row_index(r.node) {
+                self.tree_scroll.scroll_to_item(i, r.strategy);
+                // A filter scan can still open branches above the row: ask again after it.
+                if self.store.publication_coming() {
+                    self.tree_reveal = Some(r);
+                }
+            } else if self.store.pending_publish() || self.store.publication_coming() {
+                // The row comes with a publication that is on its way.
+                self.tree_reveal = Some(r);
+            }
+        }
         if count == 0 {
             self.fade = None;
             return self.render_empty(cx);
@@ -4472,6 +4665,8 @@ impl Render for Navigator {
         self.metrics.frame_start(window);
         self.arm_frame(window, cx);
         self.rem = f32::from(window.rem_size());
+        self.scale = window.scale_factor();
+        self.tree_row_snapped = f32::from(window.pixel_snap(px(self.scaled(TREE_ROW_H))));
         // Key bindings of the app need a focused control inside the root. With no focus (the
         // window starts inactive, or a click on an empty area), the root takes it.
         //
@@ -5003,16 +5198,19 @@ impl UniformListDecoration for FadeProbe {
     fn compute(
         &self,
         visible_range: std::ops::Range<usize>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _scroll_offset: Point<Pixels>,
-        _item_height: Pixels,
-        _item_count: usize,
+        item_height: Pixels,
+        item_count: usize,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
         let now = self.now;
+        let paint = (bounds.size.height, item_height, item_count);
         self.view
-            .update(cx, |v, cx| v.fade_probe(visible_range, now, window, cx))
+            .update(cx, |v, cx| {
+                v.fade_probe(visible_range, now, paint, window, cx)
+            })
             .ok();
         div().into_any_element()
     }

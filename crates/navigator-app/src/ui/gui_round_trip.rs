@@ -14,7 +14,6 @@ use navigator_core::settings::{Load, Settings};
 use navigator_core::store::{Direction, RowView};
 use uuid::Uuid;
 
-#[cfg(feature = "broker-tests")]
 use super::View;
 use super::{ConnState, Navigator, SubState};
 
@@ -199,6 +198,11 @@ fn open_on(cx: &mut TestAppContext, port: u16, v5: bool) -> (VisualTestContext, 
         notice: None,
         read_only: false,
     };
+    open_load(cx, load)
+}
+
+/// Opens the window with these settings. It does not connect.
+fn open_load(cx: &mut TestAppContext, load: Load) -> (VisualTestContext, Entity<Navigator>) {
     let (win, nav) = cx.update(|cx| {
         let (win, nav) = gpui_kit::open_window(
             gpui_kit::WindowOptions {
@@ -3636,4 +3640,607 @@ fn fresh_topics_turn_on_with_a_message_and_fade_with_one_timer(cx: &mut TestAppC
     nav.update(cx, |v, cx| v.clear_messages(true, cx));
     assert!(nav.read_with(cx, |v, _| v.fade.is_none()));
     assert_eq!(deadline(cx), None);
+}
+
+/// The full topics of the rows that the Tree shows now.
+fn tree_topics(cx: &mut VisualTestContext, nav: &Entity<Navigator>) -> Vec<String> {
+    draw_twice(cx);
+    nav.read_with(cx, |v, _| {
+        v.store
+            .rows()
+            .iter()
+            .filter_map(|id| v.store.get(*id).map(|n| n.topic.to_owned()))
+            .collect()
+    })
+}
+
+/// Opens the Sort menu with the pointer and chooses item `k` (0 based) with the keyboard.
+fn choose_sort(cx: &mut VisualTestContext, k: usize) {
+    click(cx, "sort-topics");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes(&format!("{}enter", "down ".repeat(k + 1)));
+    cx.run_until_parked();
+    // A live sort is a held walk: it publishes in a frame that the merge reserved.
+    wait(cx, "the sort to publish", |cx| {
+        draw_twice(cx);
+        cx.update(|w, cx| {
+            w.root::<Navigator>()
+                .flatten()
+                .is_none_or(|nav| !nav.read(cx).store.pending_publish())
+        })
+    });
+}
+
+fn tree_view(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.set_view(View::Tree, w, cx)));
+    draw_twice(cx);
+}
+
+/// With a real broker: each item of the Sort menu gives its order. The choice is saved at once.
+/// It stays through Clear and applies again with the saved settings. While paused, a choice waits
+/// for Resume (the menu shows it as checked), and Clear keeps it.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn the_sort_menu_orders_the_tree_and_a_paused_choice_waits_for_resume(app: &mut TestAppContext) {
+    use navigator_core::store::TreeSort;
+    let (mut cx, nav) = start(app);
+    let cx = &mut cx;
+    let root = format!("sort{}", rid());
+    subscribe(cx, &nav, &format!("{root}/#"));
+    for (i, name) in ["b", "a", "c"].into_iter().enumerate() {
+        let topic = format!("{root}/{name}");
+        publish(cx, &topic, "x", i == 0);
+        wait(cx, "the message", |cx| {
+            nav.read_with(cx, |v, _| v.store.find(&topic).is_some())
+        });
+    }
+    tree_view(cx, &nav);
+    nav.update(cx, |v, cx| {
+        let id = v.store.find(&root).expect("root");
+        v.store.set_expanded(id, true);
+        cx.notify();
+    });
+    let want = |names: [&str; 3]| -> Vec<String> {
+        std::iter::once(root.clone())
+            .chain(names.map(|n| format!("{root}/{n}")))
+            .collect()
+    };
+    // The order of arrival is b, a, c. The default shows the newest first.
+    assert_eq!(tree_topics(cx, &nav), want(["c", "a", "b"]));
+    let items = [
+        (TreeSort::NewAtBottom, ["b", "a", "c"]),
+        (TreeSort::NameAsc, ["a", "b", "c"]),
+        (TreeSort::NameDesc, ["c", "b", "a"]),
+        (TreeSort::NewAtTop, ["c", "a", "b"]),
+    ];
+    for (k, (sort, names)) in [(1, items[0]), (2, items[1]), (3, items[2]), (0, items[3])] {
+        choose_sort(cx, k);
+        assert_eq!(nav.read_with(cx, |v, _| v.settings.ui.tree_sort), sort);
+        assert_eq!(tree_topics(cx, &nav), want(names), "{sort:?}");
+    }
+
+    // Clear keeps the sort. A new epoch gets it too.
+    choose_sort(cx, 2);
+    nav.update(cx, |v, cx| v.clear_messages(true, cx));
+    assert_eq!(
+        nav.read_with(cx, |v, _| v.store.tree_sort()),
+        TreeSort::NameAsc
+    );
+    choose_sort(cx, 3);
+    // Paused: the choice waits. The old order stays on screen.
+    for name in ["b", "a", "c"] {
+        let topic = format!("{root}/{name}");
+        publish(cx, &topic, "y", false);
+        wait(cx, "the message", |cx| {
+            nav.read_with(cx, |v, _| v.store.find(&topic).is_some())
+        });
+    }
+    nav.update(cx, |v, cx| {
+        let id = v.store.find(&root).expect("root");
+        v.store.set_expanded(id, true);
+        cx.notify();
+    });
+    assert_eq!(tree_topics(cx, &nav), want(["c", "b", "a"]));
+    click(cx, "pause");
+    wait(cx, "the paused snapshot", |cx| {
+        draw_twice(cx);
+        nav.read_with(cx, |v, _| !v.store.has_work())
+    });
+    choose_sort(cx, 1);
+    nav.read_with(cx, |v, _| {
+        assert_eq!(v.settings.ui.tree_sort, TreeSort::NewAtBottom, "not saved");
+        assert_eq!(v.store.tree_sort(), TreeSort::NameDesc);
+        assert_eq!(v.store.pending_tree_sort(), Some(TreeSort::NewAtBottom));
+        assert_eq!(v.tree_sort_choice(), TreeSort::NewAtBottom);
+    });
+    assert_eq!(
+        tree_topics(cx, &nav),
+        want(["c", "b", "a"]),
+        "moved while paused"
+    );
+    // Clear keeps the pause and the waiting choice.
+    nav.update(cx, |v, cx| v.clear_messages(true, cx));
+    nav.read_with(cx, |v, _| {
+        assert_eq!(v.store.tree_sort(), TreeSort::NameDesc);
+        assert_eq!(v.store.pending_tree_sort(), Some(TreeSort::NewAtBottom));
+    });
+    click(cx, "pause");
+    draw_twice(cx);
+    nav.read_with(cx, |v, _| {
+        assert_eq!(v.store.tree_sort(), TreeSort::NewAtBottom);
+        assert_eq!(v.store.pending_tree_sort(), None);
+    });
+
+    // A restart: the menu saved the sort through `persist()`. A new window starts with the file.
+    let file = std::env::temp_dir().join(format!("nav-sort-{}.json", rid()));
+    let (errors, _errors_rx) = tokio::sync::mpsc::channel(4);
+    nav.update(cx, |v, _| {
+        v.writer = Some(crate::persist::Writer::start(file.clone(), errors));
+    });
+    choose_sort(cx, 2);
+    let mut done = nav.read_with(cx, |v, _| v.writer.as_ref().expect("writer").flush());
+    wait(cx, "the settings file", |_| done.try_recv().is_ok());
+    let load = navigator_core::settings::load(&file);
+    std::fs::remove_file(&file).ok();
+    assert_eq!(load.settings.ui.tree_sort, TreeSort::NameAsc);
+    let (cx2, nav2) = open_load(app, load);
+    assert_eq!(
+        nav2.read_with(&cx2, |v, _| v.store.tree_sort()),
+        TreeSort::NameAsc
+    );
+}
+
+/// The Sort menu opens with the pointer and with the keyboard in a small window at 150 % zoom.
+/// It chooses the first and the last item, and Escape closes it and returns the focus.
+#[gpui_kit::test]
+fn the_sort_menu_works_with_pointer_and_keyboard_in_a_narrow_window(cx: &mut TestAppContext) {
+    use navigator_core::store::TreeSort;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    // The zoom is the theme font size: a redraw sets the rem size from it.
+    cx.update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(24.));
+    cx.simulate_resize(size(px(960.), px(600.)));
+    tree_view(cx, &nav);
+    assert_eq!(nav.read_with(cx, |v, _| v.rem), 24., "no 150 % zoom");
+    let b = cx.debug_bounds("sort-topics").expect("the Sort button");
+    let win = cx.update(|w, _| w.viewport_size());
+    assert!(
+        b.right() <= win.width && b.bottom() <= win.height,
+        "the Sort button is outside the window: {b:?}"
+    );
+    let focus = nav.read_with(cx, |v, _| v.sort_focus.clone());
+    let sort = |cx: &mut VisualTestContext| nav.read_with(cx, |v, _| v.store.tree_sort());
+    // Pointer: open, Escape.
+    click(cx, "sort-topics");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|w, _| focus.is_focused(w)),
+        "no focus after Escape"
+    );
+    // Keyboard: the last item, then the first item, each time from the button.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("down down down down enter");
+    cx.run_until_parked();
+    assert_eq!(sort(cx), TreeSort::NameDesc);
+    cx.update(|w, cx| focus.focus(w, cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(sort(cx), TreeSort::NewAtTop);
+    // Keyboard: open and close with Escape.
+    cx.update(|w, cx| focus.focus(w, cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|w, _| focus.is_focused(w)),
+        "no focus after Escape"
+    );
+    assert_eq!(sort(cx), TreeSort::NewAtTop);
+}
+
+/// Stores `n` topics `t00`... (the last one is the newest) like a merge does.
+fn insert_topics(cx: &mut VisualTestContext, nav: &Entity<Navigator>, names: &[String]) {
+    for name in names {
+        insert_msg(cx, nav, name, "x");
+    }
+}
+
+/// The index of the top visible row and the pixels of it above the viewport.
+fn tree_top(cx: &mut VisualTestContext, nav: &Entity<Navigator>) -> (usize, f32) {
+    nav.read_with(cx, |v, _| {
+        let top = -f32::from(v.tree_scroll.0.borrow().base_handle.offset().y);
+        super::top_row(top.max(0.), v.tree_paint.as_ref().map_or(28., |p| p.h))
+    })
+}
+
+/// Scrolls the Tree to `top` pixels, as a wheel does (the offset is not clamped until a draw).
+fn scroll_tree_to(cx: &mut VisualTestContext, nav: &Entity<Navigator>, top: f32) {
+    nav.update(cx, |v, cx| {
+        v.tree_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(gpui_kit::point(px(0.), px(-top)));
+        cx.notify();
+    });
+    draw_twice(cx);
+}
+
+/// The scroll checks of the Tree. `font` is the theme font size: 16 is the default zoom, and
+/// 17 gives a row height of 29.75 px, which is not a whole pixel.
+fn scroll_anchor_checks(cx: &mut TestAppContext, font: f32) {
+    use navigator_core::store::TreeSort;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    cx.update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(font));
+    tree_view(cx, &nav);
+    draw_twice(cx);
+    let names: Vec<String> = (0..80).map(|i| format!("t{i:02}")).collect();
+    insert_topics(cx, &nav, &names);
+    draw_twice(cx);
+    // At the top: the newest topic is the first row.
+    assert_eq!(tree_top(cx, &nav), (0, 0.));
+    insert_topics(cx, &nav, &["new0".to_owned()]);
+    assert_eq!(tree_topics(cx, &nav)[0], "new0");
+    assert_eq!(tree_top(cx, &nav), (0, 0.), "the list left the top");
+
+    // Scrolled down by 40 rows and a part of a row. The measured row height is the unit.
+    let h = nav.read_with(cx, |v, _| v.tree_paint.as_ref().expect("painted").h);
+    assert!(
+        font == 16. || (h - h.round()).abs() > 0.01,
+        "row height {h}"
+    );
+    scroll_tree_to(cx, &nav, 40. * h + 9.);
+    let (i, above) = tree_top(cx, &nav);
+    assert_eq!((i, above.round()), (40, 9.), "row height {h}");
+    let seen = tree_topics(cx, &nav)[i].clone();
+    // Three topics come in above (as a merge: sample, then insert).
+    for k in 0..3 {
+        insert_topics(cx, &nav, &[format!("up{k}")]);
+        draw_twice(cx);
+        let (i, above) = tree_top(cx, &nav);
+        assert_eq!(tree_topics(cx, &nav)[i], seen, "the top row changed");
+        assert_eq!((i, above.round()), (41 + k, 9.), "the row moved");
+    }
+
+    // A wheel scroll to the top after the sample stays at the top: no row shift is added.
+    nav.update(cx, |v, _| {
+        v.tree_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(gpui_kit::point(px(0.), px(0.)));
+    });
+    insert_topics(cx, &nav, &["up3".to_owned(), "up4".to_owned()]);
+    draw_twice(cx);
+    assert_eq!(tree_top(cx, &nav), (0, 0.), "the wheel top moved down");
+    assert_eq!(tree_topics(cx, &nav)[0], "up4");
+    // A wheel scroll that goes on after the sample keeps its pixels.
+    scroll_tree_to(cx, &nav, 40. * h + 9.);
+    let seen = tree_topics(cx, &nav)[tree_top(cx, &nav).0].clone();
+    nav.update(cx, |v, _| {
+        v.tree_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(gpui_kit::point(px(0.), px(-(40. * h + 9. + 2.5 * h))));
+    });
+    insert_topics(cx, &nav, &["up5".to_owned()]);
+    draw_twice(cx);
+    let (i, above) = tree_top(cx, &nav);
+    assert_eq!(
+        tree_topics(cx, &nav)[i - 2],
+        seen,
+        "the wheel delta is lost"
+    );
+    assert!((above - (9. + 0.5 * h)).abs() < 0.6, "pixels {above}");
+
+    // A sort change: the top topic keeps its place, found with the new order.
+    scroll_tree_to(cx, &nav, 40. * h + 9.);
+    let (before, seen) = (
+        tree_top(cx, &nav),
+        tree_topics(cx, &nav)[tree_top(cx, &nav).0].clone(),
+    );
+    nav.update(cx, |v, cx| {
+        v.set_tree_sort(TreeSort::NameAsc, cx);
+        // The rebuild is a held walk: the merge reserves its time (the old rows stay until then).
+        assert!(v.store.walk_bound().is_some(), "the walk is not reserved");
+    });
+    wait(cx, "the walk", |cx| {
+        draw_twice(cx);
+        nav.read_with(cx, |v, _| !v.store.pending_publish())
+    });
+    let top = tree_top(cx, &nav);
+    assert_eq!(tree_topics(cx, &nav)[top.0], seen, "another topic on top");
+    assert!((top.1 - before.1).abs() < 0.6, "{top:?} {before:?}");
+    nav.update(cx, |v, cx| v.set_tree_sort(TreeSort::NewAtTop, cx));
+    nav.update(cx, |v, _| v.store.begin_batch());
+    scroll_tree_to(cx, &nav, 0.);
+
+    // Two rows of the viewport go (a branch closes): the next row that survives keeps its place.
+    let low: Vec<String> = (0..40).map(|i| format!("m{i:02}")).collect();
+    let mid: Vec<String> = (0..4).map(|i| format!("g/x{i}")).collect();
+    let high: Vec<String> = (0..40).map(|i| format!("n{i:02}")).collect();
+    for set in [&low, &mid, &high] {
+        insert_topics(cx, &nav, set);
+    }
+    nav.update(cx, |v, cx| {
+        let g = v.store.find("g").expect("g");
+        v.store.set_expanded(g, true);
+        cx.notify();
+    });
+    let rows = tree_topics(cx, &nav);
+    let at = rows.iter().position(|t| t == "g/x3").expect("row");
+    scroll_tree_to(cx, &nav, at as f32 * h + 5.);
+    assert_eq!(tree_top(cx, &nav).0, at);
+    let g = nav.read_with(cx, |v, _| v.store.find("g").expect("g"));
+    nav.update(cx, |v, cx| {
+        v.store.set_expanded(g, false);
+        v.kick_work();
+        cx.notify();
+    });
+    draw_twice(cx);
+    let (i, above) = tree_top(cx, &nav);
+    let rows = tree_topics(cx, &nav);
+    // g/x3..g/x0 are gone. The row after them was 4 rows below the top: it stays there.
+    let survivor = rows.iter().position(|t| t == "m39").expect("m39");
+    assert_eq!(survivor, i + 4, "the survivor moved");
+    assert_eq!(above.round(), 5., "the pixels moved");
+
+    // A reveal wins over the anchor, and it is resolved against the published rows.
+    nav.update(cx, |v, cx| {
+        let id = v.store.find("t30").expect("topic");
+        v.tree_reveal = Some(super::TreeReveal {
+            epoch: v.store.epoch(),
+            node: id,
+            strategy: gpui_kit::ScrollStrategy::Top,
+        });
+        cx.notify();
+    });
+    insert_topics(cx, &nav, &["a-second".to_owned()]);
+    draw_twice(cx);
+    // The top strategy of GPUI can leave one row above the topic.
+    let at = tree_topics(cx, &nav)
+        .iter()
+        .position(|t| t == "t30")
+        .expect("row");
+    let top = tree_top(cx, &nav).0;
+    assert!(top <= at && at <= top + 1, "top {top}, topic at {at}");
+    // Clear with an anchor and a reveal pending drops both.
+    scroll_tree_to(cx, &nav, 10. * h + 3.);
+    nav.update(cx, |v, cx| {
+        let id = v.store.find("t20").expect("topic");
+        v.tree_reveal = Some(super::TreeReveal {
+            epoch: v.store.epoch(),
+            node: id,
+            strategy: gpui_kit::ScrollStrategy::Top,
+        });
+        assert!(v.tree_paint.is_some(), "nothing painted");
+        v.clear_messages(true, cx);
+        assert!(v.tree_paint.is_none() && v.tree_reveal.is_none());
+    });
+    insert_topics(cx, &nav, &["after".to_owned()]);
+    draw_twice(cx);
+    assert_eq!(tree_top(cx, &nav), (0, 0.));
+}
+
+/// New topics above the viewport do not move the visible rows (the default order shows new topics
+/// at the top). At the top of the list the new topic shows at the top. A reveal wins. A sort
+/// change and a closed branch keep the visible rows.
+#[gpui_kit::test]
+fn a_new_topic_above_the_viewport_keeps_the_visible_rows_and_at_the_top_it_shows(
+    cx: &mut TestAppContext,
+) {
+    scroll_anchor_checks(cx, 16.);
+}
+
+/// The same with a row height that is not a whole pixel (29.75 px).
+#[gpui_kit::test]
+fn the_tree_anchor_holds_with_a_fractional_row_height(cx: &mut TestAppContext) {
+    scroll_anchor_checks(cx, 17.);
+}
+
+/// A reveal of a topic that a new paused snapshot will show stays pending while the snapshot
+/// builds. It ends when the snapshot is published, with the row in view.
+#[gpui_kit::test]
+fn a_reveal_waits_for_the_paused_snapshot_that_opens_its_ancestors(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    tree_view(cx, &nav);
+    insert_topics(cx, &nav, &["x/y/z".to_owned()]);
+    let fill: Vec<String> = (0..60).map(|i| format!("f{i:02}")).collect();
+    insert_topics(cx, &nav, &fill);
+    draw_twice(cx);
+    nav.update(cx, |v, cx| {
+        v.store.set_paused(true);
+        v.kick_work();
+        cx.notify();
+    });
+    wait(cx, "the first snapshot", |cx| {
+        draw_twice(cx);
+        nav.read_with(cx, |v, _| !v.store.has_work())
+    });
+    nav.update(cx, |v, cx| {
+        let z = v.store.find("x/y/z").expect("z");
+        // The ancestors open: a new snapshot starts. The reveal names the topic now.
+        for p in ["x", "x/y"] {
+            let id = v.store.find(p).expect("ancestor");
+            v.store.set_expanded(id, true);
+        }
+        assert!(v.store.has_work(), "no new snapshot");
+        v.kick_work();
+        v.tree_reveal = Some(super::TreeReveal {
+            epoch: v.store.epoch(),
+            node: z,
+            strategy: gpui_kit::ScrollStrategy::Center,
+        });
+        cx.notify();
+    });
+    // The first draw is before the snapshot is complete: the reveal stays.
+    cx.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(
+        nav.read_with(cx, |v, _| v.tree_reveal.is_some()),
+        "the reveal ended before its row"
+    );
+    wait(cx, "the new snapshot", |cx| {
+        draw_twice(cx);
+        nav.read_with(cx, |v, _| v.tree_reveal.is_none())
+    });
+    assert!(tree_topics(cx, &nav).contains(&"x/y/z".to_owned()));
+}
+
+/// Starts a Tree with 80 topics `t00`... in name order, scrolled to row 40 and 9 px. Returns the
+/// row height.
+fn name_ordered_tree(cx: &mut VisualTestContext, nav: &Entity<Navigator>) -> f32 {
+    use navigator_core::store::TreeSort;
+    tree_view(cx, nav);
+    let names: Vec<String> = (0..80).map(|i| format!("t{i:02}")).collect();
+    insert_topics(cx, nav, &names);
+    nav.update(cx, |v, cx| v.set_tree_sort(TreeSort::NameAsc, cx));
+    wait(cx, "the walk", |cx| {
+        draw_twice(cx);
+        nav.read_with(cx, |v, _| !v.store.pending_publish())
+    });
+    let h = nav.read_with(cx, |v, _| v.tree_paint.as_ref().expect("painted").h);
+    scroll_tree_to(cx, nav, 40. * h + 9.);
+    h
+}
+
+/// A wheel scroll that is not painted yet, and an insert between the painted top row and the
+/// row that the wheel reached: the viewport shows the row that the wheel reached.
+#[gpui_kit::test]
+fn an_insert_between_the_anchor_and_a_pending_wheel_keeps_the_row_the_wheel_reached(
+    cx: &mut TestAppContext,
+) {
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    let h = name_ordered_tree(cx, &nav);
+    assert_eq!(tree_topics(cx, &nav)[tree_top(cx, &nav).0 + 10], "t50");
+    nav.update(cx, |v, _| {
+        v.tree_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(gpui_kit::point(px(0.), px(-(50. * h + 9.))));
+    });
+    // "t42x" sorts between t42 and t43: below the old top row, above the row of the wheel.
+    insert_topics(cx, &nav, &["t42x".to_owned()]);
+    draw_twice(cx);
+    let (i, above) = tree_top(cx, &nav);
+    assert_eq!(
+        tree_topics(cx, &nav)[i],
+        "t50",
+        "another row after the wheel"
+    );
+    assert!((above - 9.).abs() < 0.6, "pixels {above}");
+}
+
+/// Pause with the live rows still on screen (the snapshot is not built yet): a new topic above
+/// the viewport does not move it.
+#[gpui_kit::test]
+fn pause_with_live_rows_and_a_new_root_keeps_the_viewport(cx: &mut TestAppContext) {
+    use navigator_core::store::TreeSort;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    let h = name_ordered_tree(cx, &nav);
+    nav.update(cx, |v, cx| {
+        // The first paused snapshot is not built: the Tree shows the live rows.
+        v.store.set_paused(true);
+        v.set_tree_sort(TreeSort::NameAsc, cx);
+    });
+    let (before, seen) = (
+        tree_top(cx, &nav),
+        tree_topics(cx, &nav)[tree_top(cx, &nav).0].clone(),
+    );
+    insert_topics(cx, &nav, &["a-root".to_owned()]);
+    draw_twice(cx);
+    let top = tree_top(cx, &nav);
+    assert_eq!(tree_topics(cx, &nav)[top.0], seen, "another topic on top");
+    assert!(
+        (top.1 - before.1).abs() < 0.6 && top.0 >= before.0,
+        "{top:?} {before:?} {h}"
+    );
+}
+
+/// Sets the Tree scroll as a wheel does, with no draw.
+fn wheel_tree_to(cx: &mut VisualTestContext, nav: &Entity<Navigator>, top: f32) {
+    nav.update(cx, |v, _| {
+        v.tree_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(gpui_kit::point(px(0.), px(-top)));
+    });
+}
+
+/// A small wheel scroll up (the row above the painted top) and then an insert above the viewport
+/// keep the topic under the pointer.
+#[gpui_kit::test]
+fn a_small_scroll_up_and_an_insert_above_keep_the_topic(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    let h = name_ordered_tree(cx, &nav);
+    let want = tree_topics(cx, &nav)[38].clone();
+    wheel_tree_to(cx, &nav, 38. * h + 9.);
+    insert_topics(cx, &nav, &["a-root".to_owned()]);
+    draw_twice(cx);
+    let (i, above) = tree_top(cx, &nav);
+    assert_eq!(
+        tree_topics(cx, &nav)[i],
+        want,
+        "another topic after the wheel"
+    );
+    assert!((above - 9.).abs() < 0.6, "pixels {above}");
+}
+
+/// A viewport at the bottom with a wheel down that is not painted, and a row appended below:
+/// the excess of the wheel does not scroll into the new row.
+#[gpui_kit::test]
+fn a_wheel_at_the_bottom_and_an_appended_row_do_not_move_the_viewport(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    let h = name_ordered_tree(cx, &nav);
+    let max = nav.read_with(cx, |v, _| {
+        f32::from(v.tree_scroll.0.borrow().base_handle.max_offset().y)
+    });
+    scroll_tree_to(cx, &nav, max);
+    let (before, want) = (
+        tree_top(cx, &nav),
+        tree_topics(cx, &nav)[tree_top(cx, &nav).0].clone(),
+    );
+    wheel_tree_to(cx, &nav, max + 5. * h);
+    // "zz" sorts last: it goes below the viewport.
+    insert_topics(cx, &nav, &["zz".to_owned()]);
+    draw_twice(cx);
+    let top = tree_top(cx, &nav);
+    assert_eq!(tree_topics(cx, &nav)[top.0], want, "the viewport moved");
+    assert!((top.1 - before.1).abs() < 0.6, "{top:?} {before:?}");
+}
+
+/// A change of the zoom while the Tree is scrolled deep keeps the topic at the top.
+#[gpui_kit::test]
+fn a_zoom_change_keeps_the_top_topic(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    name_ordered_tree(cx, &nav);
+    let want = tree_topics(cx, &nav)[tree_top(cx, &nav).0].clone();
+    cx.update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(24.));
+    draw_twice(cx);
+    draw_twice(cx);
+    let top = tree_top(cx, &nav).0;
+    assert_eq!(
+        tree_topics(cx, &nav)[top],
+        want,
+        "another topic after the zoom"
+    );
 }

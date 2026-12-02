@@ -106,6 +106,7 @@ impl Navigator {
             Cmd::ThemePreset(id) => self.set_preset(id, window, cx),
             Cmd::MemoryLimit(mib) => self.set_memory_limit(mib, cx),
             Cmd::FreshSecs(secs) => self.set_fresh_secs(secs, cx),
+            Cmd::SortTopics(order) => self.set_tree_sort(order, cx),
             Cmd::ResetLayout => {
                 self.expanded = false;
                 self.expand_restore = None;
@@ -170,6 +171,24 @@ impl Navigator {
         }
         self.persist();
         cx.notify();
+    }
+
+    /// Sets the order of the topics in the Tree. The choice is saved at once. Paused, the store
+    /// keeps it for Resume. The next render publishes the new order.
+    pub(super) fn set_tree_sort(&mut self, order: TreeSort, cx: &mut Context<Self>) {
+        self.store.set_tree_sort(order);
+        self.settings.ui.tree_sort = order;
+        self.persist();
+        // The rebuild is a held walk: the next merge allocation reserves its time.
+        self.kick_work();
+        cx.notify();
+    }
+
+    /// The sort that the user chose: the waiting one while paused, else the active one.
+    pub(super) fn tree_sort_choice(&self) -> TreeSort {
+        self.store
+            .pending_tree_sort()
+            .unwrap_or_else(|| self.store.tree_sort())
     }
 
     pub(super) fn set_row_height(&mut self, two_lines: bool, cx: &mut Context<Self>) {

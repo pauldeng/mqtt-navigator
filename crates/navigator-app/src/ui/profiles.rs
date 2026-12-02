@@ -144,6 +144,8 @@ impl Navigator {
         self.sync_filter_placeholder(window, cx);
         // Core clamps the saved value. The clamped one shows. A lower limit makes work.
         self.apply_memory_limit(ui.store_budget_mib);
+        // The saved sort applies before the connection starts.
+        self.store.set_tree_sort(ui.tree_sort);
         self.kick_work();
         if self.user_resized {
             // The user was faster than the file. The new size wins.
@@ -481,6 +483,9 @@ impl Navigator {
         self.sel_topic = None;
         self.detail_of = DetailOf::Nothing;
         self.anchor = None;
+        // Ids repeat across stores: the Tree anchor and reveal of the old store end here.
+        self.tree_paint = None;
+        self.tree_reveal = None;
         // The new store has no fresh row. A fade timer of the old rows must not wake the view.
         self.fade = None;
         // The new store does not count rows: Follow and its counter start again together.
