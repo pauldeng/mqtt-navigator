@@ -165,6 +165,12 @@ fn ten_thousand_messages_per_second_through_net_and_store() {
         };
 
         let mut store = TopicStore::new(limits());
+        // LOAD_SORT=recent_first (or another `TreeSort` name) runs the store in that order.
+        if let Ok(sort) = std::env::var("LOAD_SORT") {
+            store.set_tree_sort(
+                serde_json::from_value(serde_json::Value::String(sort)).expect("LOAD_SORT"),
+            );
+        }
         let (mut received, mut duplicates, mut bad) = (0u64, 0u64, 0u64);
         // One flag for each sequence number. 10 000 msg/s for 6 min is 3.6 MB.
         let mut seen: Vec<bool> = Vec::new();

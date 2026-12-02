@@ -125,9 +125,19 @@ pub enum TreeSort {
     NameAsc,
     /// Name, Z to A.
     NameDesc,
+    /// The topic with the newest message first. "Updated" means a message on the topic or
+    /// below it. The order changes in steps (see `TopicStore::publish_step`).
+    RecentFirst,
+    /// The topic with the newest message last.
+    RecentLast,
 }
 
 impl TreeSort {
+    /// A recency order: the key is the last message, which changes, so the rows are not spliced.
+    pub fn is_recent(self) -> bool {
+        matches!(self, Self::RecentFirst | Self::RecentLast)
+    }
+
     /// Where sibling `a` goes, compared with sibling `b`, in this order.
     fn sibling_cmp(self, a: &Node, b: &Node) -> Ordering {
         match self {
@@ -135,6 +145,8 @@ impl TreeSort {
             Self::NameDesc => b.name.cmp(&a.name),
             Self::NewAtBottom => a.born.cmp(&b.born),
             Self::NewAtTop => b.born.cmp(&a.born),
+            // No fixed key: the recency lists give the order (see `row_place`).
+            Self::RecentFirst | Self::RecentLast => Ordering::Equal,
         }
     }
 }
@@ -145,6 +157,12 @@ enum Children<'a> {
     NameRev(std::iter::Rev<Values<'a, Box<str>, NodeId>>),
     /// The arrival list from slot `at`, forward or backward.
     Arrival {
+        store: &'a TopicStore,
+        at: u32,
+        back: bool,
+    },
+    /// The recency list from slot `at`, forward or backward.
+    Recency {
         store: &'a TopicStore,
         at: u32,
         back: bool,
@@ -164,6 +182,12 @@ impl Iterator for Children<'_> {
                 *at = if *back { n.prev } else { n.next };
                 Some(id)
             }
+            Self::Recency { store, at, back } => {
+                let id = store.id_of(*at)?;
+                let n = &store.nodes[id.ix()];
+                *at = if *back { n.rprev } else { n.rnext };
+                Some(id)
+            }
         }
     }
 }
@@ -171,9 +195,10 @@ impl Iterator for Children<'_> {
 /// No node: the end of a sibling list.
 const NIL: u32 = u32::MAX;
 
-/// Bytes that the arrival list and `born` add to a node (`born`, `prev`, `next`, `head`, `tail`).
-/// The store charges them for each arena slot that has no live node.
-const NODE_NEW_BYTES: usize = size_of::<u64>() + 4 * size_of::<u32>();
+/// Bytes that the sibling lists and `born` add to a node (`born`, and `prev`, `next`, `head`,
+/// `tail` for the arrival list and for the recency list). The store charges them for each arena
+/// slot that has no live node.
+const NODE_NEW_BYTES: usize = size_of::<u64>() + 2 * 4 * size_of::<u32>();
 
 /// Identity of one row of the message list. Never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -434,6 +459,12 @@ struct Node {
     /// The first and the last child in the arrival list.
     head: u32,
     tail: u32,
+    /// The recency list: the siblings, the last message first. A message moves its topic and
+    /// each parent level to the front. Same layout as the arrival list.
+    rprev: u32,
+    rnext: u32,
+    rhead: u32,
+    rtail: u32,
 }
 
 /// A retained message that the broker is known to keep.
@@ -798,6 +829,16 @@ struct SnapJob {
     /// A child is found again by its name or by its arrival link, so new nodes can arrive between
     /// two steps.
     stack: Vec<SnapFrame>,
+    /// A recency order: the nodes in a fixed order (at most `SNAPSHOT_MAX_ROWS`). The job copies
+    /// their data in this order and skips the ids that are gone. `at` is the next one.
+    fixed: Option<Vec<NodeId>>,
+    /// The first step builds `fixed` from these published rows. None: one walk of the live lists.
+    window: Option<std::ops::Range<usize>>,
+    /// The job uses the published flags, because its rows are the published ones.
+    pub_flags: bool,
+    at: usize,
+    /// Bytes of `fixed` that the job charged to `new_bytes`.
+    fixed_charge: usize,
 }
 
 struct SnapFrame {
@@ -846,6 +887,35 @@ pub struct TopicStore {
     /// The first and the last root in the arrival list.
     root_head: u32,
     root_tail: u32,
+    /// The first and the last root in the recency list.
+    root_rhead: u32,
+    root_rtail: u32,
+    /// The recency order of the live lists differs from the published rows, and a step can
+    /// change a visible row. A recency step runs only when this is set (see `publish_step`).
+    order_dirty: bool,
+    /// Duration of the last rebuild walk.
+    last_walk: Duration,
+    /// The first row on screen, as the view told the store (see `set_view_top`).
+    view_top: usize,
+    /// The Tree is painted (the view says so): its published rows are on screen.
+    tree_shown: bool,
+    /// Pause in a recency sort: the published rows that the first snapshot job copies.
+    /// `reset_snapshot_walk` takes it.
+    pause_window: Option<std::ops::Range<usize>>,
+    /// The recency step has its reserved merge allocation (see `set_step_reserved`).
+    step_reserved: bool,
+    /// Paused in a recency order: the published rows stay as they are until the first snapshot
+    /// is published (see `pinned`).
+    pinned_rows: bool,
+    /// An expansion came while the rows were pinned: one more snapshot runs after the first
+    /// one installs.
+    restart_after: bool,
+
+    /// Nodes that the last rebuild walk visited.
+    last_visited: usize,
+    /// The new snapshot was built with the flags of a complete scan (`install_snapshot` then
+    /// publishes them).
+    new_scan: bool,
     /// Rows that the splices moved since the last batch or rebuild (see `shift_ok`).
     shifted: usize,
     /// Full walks of the rows. For tests and measures.
@@ -985,6 +1055,18 @@ impl TopicStore {
             pending_sort: None,
             root_head: NIL,
             root_tail: NIL,
+            root_rhead: NIL,
+            root_rtail: NIL,
+            order_dirty: false,
+            last_walk: Duration::ZERO,
+            view_top: 0,
+            tree_shown: false,
+            pause_window: None,
+            step_reserved: false,
+            pinned_rows: false,
+            restart_after: false,
+            last_visited: 0,
+            new_scan: false,
             shifted: 0,
             walks: 0,
             order: BTreeMap::new(),
@@ -1247,6 +1329,10 @@ impl TopicStore {
                 next: NIL,
                 head: NIL,
                 tail: NIL,
+                rprev: NIL,
+                rnext: NIL,
+                rhead: NIL,
+                rtail: NIL,
             });
             self.node_bytes += node_cost(name.len(), end);
             match leaf {
@@ -1261,10 +1347,16 @@ impl TopicStore {
                 }
             };
             self.link_tail(leaf, id);
+            self.rlink_front(leaf, id);
             // Only the first new node can show up in the rows: the others are below a new
-            // (collapsed) node. With a tree filter, `tree_test` decides.
+            // (collapsed) node. With a tree filter, `tree_test` decides. A recency order does
+            // not splice: the new topic shows at the next step.
             if i == 0 && !self.pub_filtered && !self.rows_dirty && self.children_shown(parent) {
-                self.splice_new_row(id);
+                if self.sort.is_recent() {
+                    self.order_dirty = true;
+                } else {
+                    self.splice_new_row(id);
+                }
             }
             // The published flags (while a scan runs for another filter): the node is hidden.
             if self.pub_filtered && self.scan != Scan::None {
@@ -1381,6 +1473,24 @@ impl TopicStore {
                 n.subtree_topics += 1;
             }
             up = n.parent;
+        }
+
+        // The recency lists: this node and each parent level go to the front of their siblings.
+        // A move that changes a link and can change a visible row asks for a step.
+        let mut level = id;
+        loop {
+            let parent = self.nodes[level.ix()].parent;
+            if self.move_front(parent, level)
+                && self.sort.is_recent()
+                && !self.order_dirty
+                && self.row_shown(parent, level)
+            {
+                self.order_dirty = true;
+            }
+            match parent {
+                Some(p) => level = p,
+                None => break,
+            }
         }
 
         // The list row.
@@ -1621,6 +1731,16 @@ impl TopicStore {
     /// A rebuild that the shift count asked for waits for a merge allocation that reserved its
     /// time (see [`TopicStore::walk_bound`]).
     pub fn publish(&mut self) -> &[NodeId] {
+        self.publish_step(false)
+    }
+
+    /// Like [`publish`](Self::publish). With `step_ok`, a recency step (`order_dirty`) also runs:
+    /// one rebuild walk in the recency order of the lists, in place. The caller sets `step_ok`
+    /// when its gates are open and its interval has passed (see [`TopicStore::step_gap`]). A
+    /// step never runs paused, and not while a walk waits for its reserved merge allocation.
+    /// A rebuild for another reason (a sort or filter change, a walk of the shift count) also
+    /// shows the live order, and ends the step.
+    pub fn publish_step(&mut self, step_ok: bool) -> &[NodeId] {
         self.shifted = 0;
         if self.paused {
             if self.new_ready {
@@ -1635,14 +1755,28 @@ impl TopicStore {
         if self.paused && self.snap_pub {
             return &self.snap_rows;
         }
-        if self.rows_dirty && self.auto_walk != AutoWalk::Held {
+        if self.pinned() {
+            return &self.rows;
+        }
+        let step = step_ok
+            && self.order_dirty
+            && self.sort.is_recent()
+            && !self.paused
+            && self.step_reserved
+            && self.auto_walk != AutoWalk::Held;
+        if (self.rows_dirty && self.auto_walk != AutoWalk::Held) || step {
             let t = Instant::now();
             let mut rows = std::mem::take(&mut self.rows);
             rows.clear();
             let visited = self.walk_rows(self.children_in(self.sort, None), &mut rows);
             self.rows = rows;
-            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let spent = t.elapsed();
+            let ns = u64::try_from(spent.as_nanos()).unwrap_or(u64::MAX);
             self.walk_ns = (ns / visited.max(1) as u64).max(1);
+            self.last_walk = spent;
+            self.last_visited = visited;
+            self.order_dirty = false;
+            self.step_reserved = false;
             self.rows_dirty = false;
             self.rows_stale = false;
             self.auto_walk = AutoWalk::None;
@@ -1665,16 +1799,24 @@ impl TopicStore {
     /// snapshot is scanned once for the whole set, not once for each id.
     pub fn first_row_of(&self, ids: &[NodeId]) -> Option<(usize, usize)> {
         let frozen = self.paused && self.snap_pub;
-        if frozen || self.rows_dirty || self.rows_stale {
+        // A recency order scans for each id (no key), so one scan of the rows does it for all.
+        if frozen || self.rows_dirty || self.rows_stale || self.sort.is_recent() {
             let at: std::collections::HashMap<NodeId, usize> =
                 ids.iter().enumerate().map(|(k, id)| (*id, k)).collect();
-            return self
-                .rows()
-                .iter()
-                .enumerate()
-                .filter(|(_, id)| frozen || self.live(**id).is_some())
-                .filter_map(|(row, id)| Some((*at.get(id)?, row)))
-                .min();
+            let mut best: Option<(usize, usize)> = None;
+            for (row, id) in self.rows().iter().enumerate() {
+                let Some(&k) = at.get(id) else { continue };
+                if !frozen && self.live(*id).is_none() {
+                    continue;
+                }
+                if best.is_none_or(|b| (k, row) < b) {
+                    best = Some((k, row));
+                    if k == 0 {
+                        break; // the highest priority: no later row can beat it
+                    }
+                }
+            }
+            return best;
         }
         ids.iter()
             .enumerate()
@@ -1723,7 +1865,15 @@ impl TopicStore {
     /// cannot visit more). `None`: no such walk waits. The merge allocation keeps this time
     /// free, or the walk gets a frame of its own (see `navigator-app/src/ingest.rs`).
     pub fn walk_bound(&self) -> Option<Duration> {
-        (self.auto_walk != AutoWalk::None && !self.frozen())
+        self.walk_bound_with(false)
+    }
+
+    /// Like [`walk_bound`](Self::walk_bound). With `step_ok` (the caller allows a recency step in
+    /// the next render), a due step is a walk too, so the merge reserves its time. The caller
+    /// must pass the same `step_ok` to `publish_step` in that render.
+    pub fn walk_bound_with(&self, step_ok: bool) -> Option<Duration> {
+        let step = step_ok && self.order_dirty && self.sort.is_recent() && !self.paused;
+        ((self.auto_walk != AutoWalk::None || step) && !self.frozen())
             .then(|| Duration::from_nanos(self.walk_ns.saturating_mul(self.live_nodes as u64)))
     }
 
@@ -1744,7 +1894,64 @@ impl TopicStore {
     /// The Tree shows a published snapshot: `publish` never walks the rows (Resume rebuilds
     /// them), so no walk waits and no time is reserved for one.
     fn frozen(&self) -> bool {
-        self.paused && self.snap_pub
+        self.paused && (self.snap_pub || self.pinned())
+    }
+
+    /// Paused in a recency order: the first snapshot is not published yet (a failed or parked job keeps the pin). The rows stay as they
+    /// are (no walk, no removal pass), so the copy is what was on screen.
+    fn pinned(&self) -> bool {
+        self.paused && self.pinned_rows
+    }
+
+    /// A recency step is due: the lists changed the order of the rows (or their members) since
+    /// the last walk. A step runs only when the caller passes `step_ok` to
+    /// [`publish_step`](Self::publish_step). This is not work (`has_work`): it needs no merge
+    /// time, only a render.
+    pub fn order_dirty(&self) -> bool {
+        self.order_dirty && self.sort.is_recent()
+    }
+
+    /// The caller says whether the allocation that starts now keeps the time of a walk free (or
+    /// gives the walk its own frame). Call it before the ingest of each allocation. A step that
+    /// becomes due during the allocation waits for the next one (see `step_waiting`), and a
+    /// later allocation with no reservation cancels the reservation.
+    pub fn set_step_reserved(&mut self, on: bool) {
+        self.step_reserved = on && self.order_dirty;
+    }
+
+    /// A recency step is due, but no merge allocation reserved its time yet: the caller asks
+    /// for an allocation (a kick), so the step does not wait for a message. This is not work.
+    pub fn step_waiting(&self) -> bool {
+        self.order_dirty() && !self.step_reserved && !self.paused
+    }
+
+    /// Nodes that the last rebuild walk visited, also the hidden ones.
+    pub fn last_walk_visited(&self) -> usize {
+        self.last_visited
+    }
+
+    /// The view tells the store that the Tree is painted (its published rows are on screen).
+    /// A new store (Clear) starts with false. Pause in a recency order copies the published rows
+    /// only if this is true.
+    pub fn set_tree_shown(&mut self, on: bool) {
+        self.tree_shown = on;
+    }
+
+    /// The time of the last rebuild walk (a step or another rebuild).
+    pub fn last_walk(&self) -> Duration {
+        self.last_walk
+    }
+
+    /// The cost limit: the least time between two steps, 50 times the last walk. So steps take
+    /// at most 2 % of the UI thread, also when the interval is shorter.
+    pub fn step_gap(&self) -> Duration {
+        self.last_walk.saturating_mul(50)
+    }
+
+    /// Tells the store the first row that is on screen. Pause in a recency sort takes the
+    /// published rows around it (see `set_paused`). The view calls this after each publication.
+    pub fn set_view_top(&mut self, row: usize) {
+        self.view_top = row;
     }
 
     /// A user action or a new filter result changes the rows by a rebuild at the next render.
@@ -1771,8 +1978,19 @@ impl TopicStore {
         self.snap = std::mem::take(&mut self.new_snap);
         self.snap_bytes = std::mem::take(&mut self.new_bytes);
         self.snap_pub = true;
+        self.pinned_rows = false;
+        self.pause_window = None;
+        if std::mem::take(&mut self.restart_after) && self.scan != Scan::Done {
+            self.reset_snapshot_walk();
+        }
         if self.scan == Scan::Done {
-            self.swap_flags();
+            if self.new_scan {
+                self.swap_flags();
+            } else {
+                // The rows and flags on screen are the published ones. The result of the scan
+                // gets its own walk.
+                self.reset_snapshot_walk();
+            }
         }
     }
 
@@ -1798,6 +2016,7 @@ impl TopicStore {
         if self.rows_dirty {
             self.rows = self.rebuild_rows();
             self.rows_dirty = false;
+            self.order_dirty = false;
             self.rows_stale = false;
             self.auto_walk = AutoWalk::None;
         }
@@ -1858,6 +2077,16 @@ impl TopicStore {
                 at: tail,
                 back: true,
             },
+            TreeSort::RecentFirst => Children::Recency {
+                store: self,
+                at: self.rends(parent).0,
+                back: false,
+            },
+            TreeSort::RecentLast => Children::Recency {
+                store: self,
+                at: self.rends(parent).1,
+                back: true,
+            },
         }
     }
 
@@ -1913,6 +2142,82 @@ impl TopicStore {
             self.set_ends(parent, None, Some(prev));
         } else {
             self.nodes[next as usize].prev = prev;
+        }
+    }
+
+    /// The first and the last child in the recency list of `parent`.
+    fn rends(&self, parent: Option<NodeId>) -> (u32, u32) {
+        match parent {
+            None => (self.root_rhead, self.root_rtail),
+            Some(p) => (self.nodes[p.ix()].rhead, self.nodes[p.ix()].rtail),
+        }
+    }
+
+    fn set_rends(&mut self, parent: Option<NodeId>, head: Option<u32>, tail: Option<u32>) {
+        let (h, t) = match parent {
+            None => (&mut self.root_rhead, &mut self.root_rtail),
+            Some(p) => {
+                let n = &mut self.nodes[p.ix()];
+                (&mut n.rhead, &mut n.rtail)
+            }
+        };
+        if let Some(v) = head {
+            *h = v;
+        }
+        if let Some(v) = tail {
+            *t = v;
+        }
+    }
+
+    /// Puts a node at the front of the recency list of its siblings: O(1).
+    fn rlink_front(&mut self, parent: Option<NodeId>, id: NodeId) {
+        let head = self.rends(parent).0;
+        let n = &mut self.nodes[id.ix()];
+        (n.rprev, n.rnext) = (NIL, head);
+        if head == NIL {
+            self.set_rends(parent, Some(id.idx), Some(id.idx));
+        } else {
+            self.nodes[head as usize].rprev = id.idx;
+            self.set_rends(parent, Some(id.idx), None);
+        }
+    }
+
+    /// Takes a node out of the recency list of its siblings: O(1).
+    fn runlink(&mut self, parent: Option<NodeId>, id: NodeId) {
+        let (prev, next) = (self.nodes[id.ix()].rprev, self.nodes[id.ix()].rnext);
+        if prev == NIL {
+            self.set_rends(parent, Some(next), None);
+        } else {
+            self.nodes[prev as usize].rnext = next;
+        }
+        if next == NIL {
+            self.set_rends(parent, None, Some(prev));
+        } else {
+            self.nodes[next as usize].rprev = prev;
+        }
+    }
+
+    /// Moves a node to the front of its siblings. Returns false (and changes no link) when it is
+    /// the first one already.
+    fn move_front(&mut self, parent: Option<NodeId>, id: NodeId) -> bool {
+        if self.rends(parent).0 == id.idx {
+            return false;
+        }
+        self.runlink(parent, id);
+        self.rlink_front(parent, id);
+        true
+    }
+
+    /// True if node `id` (a child of `parent`) is a published row, or can be one: its parent is
+    /// open. A tree filter also needs the node to be visible.
+    fn row_shown(&self, parent: Option<NodeId>, id: NodeId) -> bool {
+        if self.pub_filtered {
+            let flag = |n: NodeId| self.tree_flags.get(n.ix()).copied().unwrap_or(0);
+            flag(id) & T_VISIBLE != 0 && parent.is_none_or(|p| flag(p) & T_OPEN != 0)
+        } else {
+            // The immediate parent only: a node below a collapsed ancestor is a rare, cheap
+            // walk with no change (plan 6.2). No climb up the tree for each level.
+            parent.is_none_or(|p| self.nodes[p.ix()].expanded)
         }
     }
 
@@ -1998,7 +2303,19 @@ impl TopicStore {
 
     /// Place of a node in `rows`, or the place where it would go. The rows are sorted by path,
     /// level by level (depth first, siblings in the active order), so this is a binary search.
+    ///
+    /// A recency order has no key, and the published rows can be older than the lists: the
+    /// rows are scanned (a user action or a removal, O(visible rows)).
+    // ponytail: a linear scan in a recency order. Keep the row index of each node if a scan of
+    // 100 000 rows (about 100 us) matters.
     fn row_place(&self, id: NodeId) -> Result<usize, usize> {
+        if self.sort.is_recent() {
+            return self
+                .rows
+                .iter()
+                .position(|r| *r == id)
+                .ok_or(self.rows.len());
+        }
         self.rows.binary_search_by(|r| self.row_cmp(*r, id))
     }
 
@@ -2036,12 +2353,12 @@ impl TopicStore {
                 self.dirty_now(); // a user action: no wait for a merge
             }
         } else {
-            let end = at
-                + 1
-                + self.rows[at + 1..]
-                    .iter()
-                    .take_while(|r| self.nodes[r.ix()].depth > depth)
-                    .count();
+            // The end of the branch: the first live row that is not deeper. A stale id (a removed
+            // node, or a reused slot) is skipped: its slot says nothing about the branch.
+            let end = self.rows[at + 1..]
+                .iter()
+                .position(|r| self.live(*r).is_some_and(|n| n.depth <= depth))
+                .map_or(self.rows.len(), |k| at + 1 + k);
             if self.shift_ok(self.rows.len() - end) {
                 self.rows.drain(at + 1..end);
             } else {
@@ -2155,7 +2472,9 @@ impl TopicStore {
         {
             n.expanded = expanded;
             // A tree filter shows its own set of rows, so the flag does not change them.
-            if !self.pub_filtered && !self.rows_dirty {
+            if self.pinned() {
+                self.restart_after = true;
+            } else if !self.pub_filtered && !self.rows_dirty {
                 self.splice_toggle(id);
             }
             if self.paused {
@@ -2487,6 +2806,9 @@ impl TopicStore {
             self.snap_pub = false;
             self.snap_job = None;
             self.snap_parked = false;
+            self.pinned_rows = false;
+            self.restart_after = false;
+            self.pause_window = None;
             self.drop_new_snapshot();
             if self.scan == Scan::Parked {
                 self.scan = Scan::Run;
@@ -2757,6 +3079,7 @@ impl TopicStore {
         loop {
             let parent = self.nodes[id.ix()].parent;
             self.unlink(parent, id);
+            self.runlink(parent, id);
             // The rows first: the place of the node is found by its path.
             // The published rows and flags first. The next render leaves the node out (a rebuild
             // or a removal pass), so a removed node never stays published.
@@ -2764,7 +3087,13 @@ impl TopicStore {
             if self.pub_filtered {
                 was_visible = self.tree_flags[id.ix()] & T_VISIBLE != 0;
                 self.rows_stale |= was_visible;
+                self.order_dirty |= was_visible && self.sort.is_recent();
                 self.tree_flags[id.ix()] = 0;
+            } else if !self.rows_dirty && self.children_shown(parent) && self.sort.is_recent() {
+                // No splice in a recency order: the removal pass drops the row, and a step
+                // follows.
+                self.rows_stale = true;
+                self.order_dirty = true;
             } else if !self.rows_dirty && self.children_shown(parent) {
                 match self.row_place(id) {
                     Ok(at) => {
@@ -2826,6 +3155,10 @@ impl TopicStore {
                 next: NIL,
                 head: NIL,
                 tail: NIL,
+                rprev: NIL,
+                rnext: NIL,
+                rhead: NIL,
+                rtail: NIL,
             };
             self.node_bytes -= node_cost(name.len(), topic.len());
             self.free.push(id.idx);
@@ -3029,6 +3362,59 @@ impl TopicStore {
         }
     }
 
+    /// At most `SNAPSHOT_MAX_ROWS` published rows around the first row on screen
+    /// (`set_view_top`). The view anchor keeps the top row in place when the snapshot replaces
+    /// the rows.
+    fn window_range(&self) -> std::ops::Range<usize> {
+        let len = self.rows.len();
+        let start = (self.view_top.saturating_sub(SNAPSHOT_MAX_ROWS / 2))
+            .min(len.saturating_sub(SNAPSHOT_MAX_ROWS));
+        start..(start + SNAPSHOT_MAX_ROWS).min(len)
+    }
+
+    /// The rows of the snapshot from one walk of the live lists, in the active (recency) order,
+    /// with the rules of `snap_step` (the `born` cutoff, the snapshot flags).
+    // ponytail: one walk in one call, as the rebuild of the rows is. Slice it if a paused
+    // expansion in a recency order shows frames over budget.
+    fn snap_order(&self, cap: usize) -> Vec<NodeId> {
+        let use_scan = self.scan == Scan::Done;
+        let filtered = if use_scan {
+            self.tf.active
+        } else {
+            self.pub_filtered
+        };
+        let flags = if use_scan {
+            &self.scan_flags
+        } else {
+            &self.tree_flags
+        };
+        let mut ids = Vec::with_capacity(cap);
+        let mut stack = vec![self.children_in(self.sort, None)];
+        while let Some(it) = stack.last_mut() {
+            let Some(id) = it.next() else {
+                stack.pop();
+                continue;
+            };
+            let f = flags.get(id.ix()).copied().unwrap_or(0);
+            let n = &self.nodes[id.ix()];
+            if n.born > self.born_cutoff || (filtered && f & T_SNAP_VISIBLE == 0) {
+                continue;
+            }
+            if ids.len() >= cap {
+                break;
+            }
+            ids.push(id);
+            if if filtered {
+                f & T_SNAP_OPEN != 0
+            } else {
+                n.expanded
+            } {
+                stack.push(self.children_in(self.sort, Some(id)));
+            }
+        }
+        ids
+    }
+
     /// One step of the list filter rebuild. The rebuild scans from new to old, so the newest
     /// matches show first. Returns true if the scan has more rows.
     fn list_step(&mut self, n: usize) -> bool {
@@ -3129,8 +3515,13 @@ impl TopicStore {
             }
         }
         // A match with no scan in flight changes the published flags: the next render rebuilds.
+        // In a recency order the change waits for the next step.
         if !scanning {
-            self.dirty_now();
+            if self.sort.is_recent() {
+                self.order_dirty = true;
+            } else {
+                self.dirty_now();
+            }
         }
     }
 
@@ -3138,11 +3529,19 @@ impl TopicStore {
     /// Resume. A restart of the walk (`reset_snapshot_walk`) keeps it.
     fn start_snapshot(&mut self) {
         self.born_cutoff = self.seq;
+        // A recency order: the snapshot takes the order on screen, so Pause does not move the
+        // rows. The rows stay as they are until the first step of the job copies them (see
+        // `pinned`). With no painted Tree (for example the Messages view), the job walks the live
+        // lists once.
+        let pin = self.sort.is_recent() && self.tree_shown;
+        self.pause_window = pin.then(|| self.window_range());
+        self.pinned_rows = pin;
         // Every match so far is not newer than the cutoff.
         for f in self.tree_flags.iter_mut().chain(&mut self.scan_flags) {
             *f = (*f & (T_MATCH | T_VISIBLE | T_OPEN)) | ((*f & (T_VISIBLE | T_OPEN)) << 2);
         }
         self.restart_baseline();
+        self.pinned_rows = pin && self.snap_job.is_some();
     }
 
     /// Asks for a new snapshot (an expansion, the end of a filter scan, a filter change). The
@@ -3157,12 +3556,26 @@ impl TopicStore {
             return;
         }
         self.new_ready = false;
+        // The old job frees its id vector, so its charge goes too.
+        if let Some(old) = self.snap_job.take() {
+            self.new_bytes = self.new_bytes.saturating_sub(old.fixed_charge);
+        }
+        // A recency order has no stable walk over the live lists (a message moves a node), so
+        // the first step makes a fixed order: the rows of Pause, or one live walk. Requests
+        // between two steps join into one job, so they cost one walk.
         self.snap_job = Some(SnapJob {
             fresh: true,
             stack: vec![SnapFrame {
                 parent: None,
                 last: None,
             }],
+            fixed: None,
+            // While the rows are pinned, every job copies the same range of them. The pin ends
+            // only when a snapshot installs, at Resume, or with the store.
+            window: self.pause_window.clone().filter(|_| self.pinned_rows),
+            pub_flags: false,
+            at: 0,
+            fixed_charge: 0,
         });
     }
 
@@ -3204,6 +3617,8 @@ impl TopicStore {
                 id.filter(|id| self.nodes[id.ix()].born <= self.born_cutoff)
             }
             TreeSort::NewAtTop => self.id_of(last.map_or(tail, |l| self.nodes[l.ix()].prev)),
+            // A recency snapshot walks a fixed order (`snap_order`), never the live lists.
+            TreeSort::RecentFirst | TreeSort::RecentLast => None,
         }
     }
 
@@ -3220,10 +3635,41 @@ impl TopicStore {
             // The first step of a restart drops what the job before it had built.
             job.fresh = false;
             self.drop_new_snapshot();
+            if self.sort.is_recent() {
+                // The ids are charged before they are allocated: the room below the hard
+                // ceiling limits their number (at most 10 000, 80 KB).
+                let room = self.hard_limit().saturating_sub(self.used()) / size_of::<NodeId>();
+                let cap = room.min(SNAPSHOT_MAX_ROWS);
+                let wanted = job
+                    .window
+                    .as_ref()
+                    .map_or(self.live_nodes > 0, |w| !w.is_empty());
+                if cap == 0 && wanted {
+                    // No room for even one id: this is not an empty tree. The restart parks and
+                    // the published view stays (a budget change, Clear or Resume tries again).
+                    self.drop_new_snapshot();
+                    self.snap_parked = true;
+                    return false;
+                }
+                let ids = match job.window.take() {
+                    Some(w) => {
+                        job.pub_flags = true;
+                        let end = w.end.min(self.rows.len());
+                        let start = w.start.min(end);
+                        let mut v = Vec::with_capacity((end - start).min(cap));
+                        v.extend_from_slice(&self.rows[start..end.min(start + cap)]);
+                        v
+                    }
+                    None => self.snap_order(cap),
+                };
+                job.fixed_charge = ids.capacity() * size_of::<NodeId>();
+                self.new_bytes += job.fixed_charge;
+                job.fixed = Some(ids);
+            }
         }
         // A complete scan that waits for its snapshot gives its flags. Else the snapshot shows
         // the published view, also while a scan runs or is parked.
-        let use_scan = self.scan == Scan::Done;
+        let use_scan = self.scan == Scan::Done && !job.pub_flags;
         let filtered = if use_scan {
             self.tf.active
         } else {
@@ -3233,13 +3679,26 @@ impl TopicStore {
         let mut done = false;
         'walk: while left > 0 {
             left -= 1;
-            let Some(&SnapFrame { parent, last }) = job.stack.last() else {
-                done = true;
-                break;
-            };
-            let Some(id) = self.next_child(parent, last) else {
-                job.stack.pop();
-                continue;
+            let id = if let Some(ids) = &job.fixed {
+                let Some(&id) = ids.get(job.at) else {
+                    done = true;
+                    break;
+                };
+                job.at += 1;
+                if self.live(id).is_none() {
+                    continue; // removed since the order was taken
+                }
+                id
+            } else {
+                let Some(&SnapFrame { parent, last }) = job.stack.last() else {
+                    done = true;
+                    break;
+                };
+                let Some(id) = self.next_child(parent, last) else {
+                    job.stack.pop();
+                    continue;
+                };
+                id
             };
             // The flags of the current filter: a complete scan that waits for its snapshot, or the
             // published ones.
@@ -3281,7 +3740,9 @@ impl TopicStore {
                 let cost = SNAP_OVERHEAD + entry.preview.len();
                 while self.used() + cost > self.limits.budget {
                     if left == 0 {
-                        break 'walk; // the node is not handled yet: the next step starts here
+                        // The node is not handled yet: the next step starts here.
+                        job.at = job.at.saturating_sub(usize::from(job.fixed.is_some()));
+                        break 'walk;
                     }
                     left -= 1;
                     if !self.evict_one() {
@@ -3303,7 +3764,7 @@ impl TopicStore {
             if let Some(top) = job.stack.last_mut() {
                 top.last = Some(id);
             }
-            if open {
+            if open && job.fixed.is_none() {
                 job.stack.push(SnapFrame {
                     parent: Some(id),
                     last: None,
@@ -3311,6 +3772,8 @@ impl TopicStore {
             }
         }
         if done || job.stack.is_empty() {
+            self.new_bytes = self.new_bytes.saturating_sub(job.fixed_charge);
+            self.new_scan = use_scan;
             self.new_ready = true;
             self.new_rev = self.tree_rev;
             return false;
@@ -3582,7 +4045,7 @@ mod tests {
                 hist_n += 1;
             }
         }
-        if !s.rows_dirty {
+        if !s.rows_dirty && !(s.sort.is_recent() && s.order_dirty) {
             assert_eq!(
                 s.rows,
                 s.rebuild_rows(),
@@ -3614,6 +4077,20 @@ mod tests {
             }
             assert_eq!(prev, tail, "tail");
             assert_eq!(seen.len(), s.children_of(parent).len(), "all children");
+            // The recency list: all the live children, with consistent links.
+            let (rhead, rtail) = s.rends(parent);
+            let (mut at, mut prev, mut count) = (rhead, NIL, 0);
+            while at != NIL {
+                let n = &s.nodes[at as usize];
+                assert!(
+                    n.live && n.parent == parent && n.rprev == prev,
+                    "recency link"
+                );
+                (prev, at) = (at, n.rnext);
+                count += 1;
+            }
+            assert_eq!(prev, rtail, "recency tail");
+            assert_eq!(count, s.children_of(parent).len(), "recency: all children");
         }
         for n in s.nodes.iter().filter(|n| n.live) {
             assert!(n.born >= 1 && n.born <= s.seq);
@@ -7349,5 +7826,793 @@ mod tests {
         assert!(s.sweep_bound().is_none());
         s.rows_stale = true;
         assert!(s.sweep_bound().is_some());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Recency orders (P3a)
+    // -----------------------------------------------------------------------------------------
+
+    const RECENT: [TreeSort; 2] = [TreeSort::RecentFirst, TreeSort::RecentLast];
+
+    /// A recency step in the next allocation: it reserves the walk, and the render runs it.
+    fn step(s: &mut TopicStore) {
+        s.begin_batch();
+        s.set_step_reserved(true);
+        s.publish_step(true);
+    }
+
+    /// A store in a recency order with `a` (open, with `a/x` and `a/y`), `b` and `c`, all
+    /// published. The newest topic is `c`.
+    fn recent_store(order: TreeSort) -> TopicStore {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(order);
+        for t in ["a/x", "a/y", "b", "c"] {
+            s.insert(msg(t, b"1"));
+        }
+        let a = s.find("a").expect("a");
+        s.set_expanded(a, true);
+        s.shown();
+        step(&mut s);
+        s.set_tree_shown(true);
+        s
+    }
+
+    #[test]
+    fn a_message_moves_its_topic_and_each_parent_to_the_front() {
+        let mut s = TopicStore::new(big());
+        for t in ["a/x/1", "a/y", "b", "c"] {
+            s.insert(msg(t, b"1"));
+        }
+        let first = |s: &TopicStore, p: Option<NodeId>| child_paths(s, TreeSort::RecentFirst, p);
+        let last = |s: &TopicStore, p: Option<NodeId>| child_paths(s, TreeSort::RecentLast, p);
+        assert_eq!(first(&s, None), ["c", "b", "a"]);
+        assert_eq!(last(&s, None), ["a", "b", "c"]);
+        let (a, ax) = (s.find("a").expect("a"), s.find("a/x").expect("a/x"));
+        assert_eq!(first(&s, Some(a)), ["a/y", "a/x"]);
+        s.insert(msg("a/x/1", b"2"));
+        assert_eq!(first(&s, None), ["a", "c", "b"], "the parent level moved");
+        assert_eq!(first(&s, Some(a)), ["a/x", "a/y"], "the middle level moved");
+        assert_eq!(last(&s, Some(a)), ["a/y", "a/x"]);
+        assert_eq!(first(&s, Some(ax)), ["a/x/1"]);
+        audit(&s);
+    }
+
+    #[test]
+    fn order_dirty_follows_real_changes_of_visible_rows() {
+        for order in RECENT {
+            let mut s = recent_store(order);
+            assert!(!s.order_dirty());
+            // The topic is first already (the newest is `c`): no change, no step.
+            s.insert(msg("c", b"2"));
+            assert!(!s.order_dirty(), "{order:?}: already first");
+            // A move in an open parent, and a move of a root, change visible rows.
+            s.insert(msg("b", b"2"));
+            assert!(s.order_dirty(), "{order:?}: a root moved");
+            step(&mut s);
+            assert!(!s.order_dirty(), "{order:?}: the step clears it");
+            s.insert(msg("a/x", b"2"));
+            assert!(s.order_dirty(), "{order:?}: a child of an open parent");
+            step(&mut s);
+            // A collapsed parent hides its children: a move below it changes no row.
+            let a = s.find("a").expect("a");
+            s.set_expanded(a, false);
+            s.insert(msg("a/y", b"2"));
+            assert!(!s.order_dirty(), "{order:?}: collapsed");
+            // A new topic asks for a step; so does a message that moves its root.
+            s.insert(msg("d", b"1"));
+            assert!(s.order_dirty(), "{order:?}: new topic");
+            audit(&s);
+        }
+    }
+
+    #[test]
+    fn a_step_gives_the_recency_order_and_keeps_the_rows_capacity() {
+        for (order, want) in [
+            (
+                TreeSort::RecentFirst,
+                ["b", "a", "a/x", "a/y", "d", "c"].map(String::from),
+            ),
+            (
+                TreeSort::RecentLast,
+                ["c", "d", "a", "a/y", "a/x", "b"].map(String::from),
+            ),
+        ] {
+            let mut s = recent_store(order);
+            s.insert(msg("d", b"1"));
+            s.insert(msg("a/y", b"1"));
+            s.insert(msg("a/x", b"1"));
+            s.insert(msg("a", b"1"));
+            s.insert(msg("b", b"1"));
+            // The rows do not change without the step: no new topic, no new order.
+            let before = row_paths(&mut s);
+            assert!(!before.contains(&"d".to_string()), "{order:?}: no splice");
+            assert_eq!(s.publish().len(), before.len());
+            let cap = s.rows.capacity();
+            assert!(cap >= want.len());
+            let ptr = s.rows.as_ptr();
+            s.begin_batch();
+            s.set_step_reserved(true);
+            let got: Vec<_> = s
+                .publish_step(true)
+                .to_vec()
+                .into_iter()
+                .map(|id| s.path(id))
+                .collect();
+            assert_eq!(got, want, "{order:?}");
+            assert_eq!((s.rows.capacity(), s.rows.as_ptr()), (cap, ptr), "in place");
+            assert!(!s.order_dirty());
+            assert_eq!(s.rows, s.rebuild_rows());
+            audit(&s);
+        }
+    }
+
+    #[test]
+    fn an_expansion_in_a_recency_order_equals_a_rebuild_and_keeps_the_other_rows() {
+        let mut s = recent_store(TreeSort::RecentFirst);
+        // The live order changes; the published rows wait for the step.
+        s.insert(msg("b/p", b"1"));
+        s.insert(msg("b/q", b"1"));
+        s.insert(msg("a/y", b"1"));
+        let published = row_paths(&mut s);
+        assert_eq!(published, ["c", "b", "a", "a/y", "a/x"].map(String::from));
+        let b = s.find("b").expect("b");
+        s.set_expanded(b, true);
+        // The children of `b` are in their live order, and the other rows keep their order.
+        assert_eq!(
+            row_paths(&mut s),
+            ["c", "b", "b/q", "b/p", "a", "a/y", "a/x"].map(String::from)
+        );
+        s.set_expanded(b, false);
+        assert_eq!(row_paths(&mut s), published);
+        // With nothing pending, an expansion gives the rebuild.
+        step(&mut s);
+        s.set_expanded(b, true);
+        assert_eq!(s.rows, s.rebuild_rows());
+        audit(&s);
+    }
+
+    #[test]
+    fn an_evicted_visible_row_leaves_at_once_without_a_later_message() {
+        for order in RECENT {
+            let mut s = recent_store(order);
+            let before = row_paths(&mut s);
+            s.remove_leaf(s.find("b").expect("b"));
+            // The next render, with no step and no message: no blank row.
+            let rows = s.publish().to_vec();
+            assert_eq!(rows.len(), before.len() - 1, "{order:?}");
+            assert!(rows.iter().all(|id| s.live(*id).is_some()), "{order:?}");
+            // The rows below it stay in their order.
+            let mut want = before.clone();
+            want.retain(|p| p != "b");
+            assert_eq!(row_paths(&mut s), want, "{order:?}");
+            assert!(s.order_dirty(), "{order:?}: the step follows");
+            step(&mut s);
+            assert_eq!(s.rows, s.rebuild_rows());
+            assert!(!s.order_dirty());
+            // A reused slot at the same index is a new topic with no row.
+            let new = stored(s.insert(msg("z", b"1")));
+            assert!(s.rows.iter().all(|id| *id != new));
+            audit(&s);
+        }
+    }
+
+    #[test]
+    fn a_gated_step_is_not_work_and_its_walk_is_reserved_only_when_allowed() {
+        let mut s = recent_store(TreeSort::RecentFirst);
+        s.insert(msg("b", b"2"));
+        assert!(s.order_dirty());
+        assert!(!s.has_work(), "a gated step is not work");
+        assert!(s.walk_bound().is_none());
+        assert!(s.walk_bound_with(false).is_none());
+        assert!(
+            s.walk_bound_with(true).is_some(),
+            "an allowed step is a walk"
+        );
+        // `step_ok = false` changes nothing.
+        let rows = s.rows.clone();
+        s.publish_step(false);
+        assert_eq!(s.rows, rows);
+        assert!(s.order_dirty());
+        step(&mut s);
+        assert!(s.walk_bound_with(true).is_none());
+        // The cost limit is 50 walks.
+        assert_eq!(s.step_gap(), s.last_walk() * 50);
+        // A static order has no step.
+        s.set_tree_sort(TreeSort::NameAsc);
+        s.shown();
+        s.insert(msg("b", b"3"));
+        assert!(!s.order_dirty() && s.walk_bound_with(true).is_none());
+    }
+
+    #[test]
+    fn a_step_never_runs_paused_and_a_sort_change_clears_it() {
+        let mut s = recent_store(TreeSort::RecentFirst);
+        s.insert(msg("b", b"2"));
+        s.set_paused(true);
+        drain(&mut s);
+        step(&mut s);
+        assert!(s.order_dirty(), "paused");
+        s.set_paused(false);
+        s.shown();
+        assert!(!s.order_dirty(), "Resume rebuilds");
+    }
+
+    #[test]
+    fn pause_in_a_recency_order_keeps_the_order_on_screen() {
+        for order in RECENT {
+            let mut s = recent_store(order);
+            let on_screen = row_paths(&mut s);
+            // The live order changes (not yet stepped), then the pause.
+            s.insert(msg("a", b"2"));
+            s.insert(msg("b", b"2"));
+            s.set_paused(true);
+            s.insert(msg("c", b"2"));
+            s.insert(msg("new", b"1"));
+            drain(&mut s);
+            assert_eq!(row_paths(&mut s), on_screen, "{order:?}");
+            assert_eq!(s.snap.len(), on_screen.len());
+            // The counts are copied (the message after the pause shows too, as in a static order).
+            let c = s.find("c").expect("c");
+            assert_eq!(s.get(c).expect("c").msg_count, 2);
+            // An expansion while paused walks the live lists once: the order changes then.
+            let a = s.find("a").expect("a");
+            s.set_expanded(a, false);
+            drain(&mut s);
+            let live: Vec<_> = child_paths(&s, order, None)
+                .into_iter()
+                .filter(|p| p != "new")
+                .collect();
+            assert_eq!(row_paths(&mut s), live, "{order:?}");
+            // An eviction while the snapshot builds leaves no dead id in it.
+            s.set_paused(false);
+            s.shown();
+            audit(&s);
+        }
+    }
+
+    #[test]
+    fn a_pause_with_no_published_rows_walks_the_live_lists() {
+        // The Messages view: the Tree never published.
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::RecentFirst);
+        for t in ["a", "b", "c"] {
+            s.insert(msg(t, b"1"));
+        }
+        assert!(s.rows.is_empty());
+        s.set_paused(true);
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["c", "b", "a"].map(String::from));
+    }
+
+    #[test]
+    fn pause_takes_a_window_of_the_published_rows_around_the_view() {
+        let mut s = TopicStore::new(many_nodes());
+        s.set_tree_sort(TreeSort::RecentFirst);
+        for i in 0..SNAPSHOT_MAX_ROWS * 3 {
+            s.insert(msg(&format!("t{i:06}"), b"1"));
+        }
+        s.shown();
+        step(&mut s);
+        s.set_tree_shown(true);
+        let rows = s.rows.clone();
+        assert_eq!(rows.len(), SNAPSHOT_MAX_ROWS * 3);
+        s.set_view_top(SNAPSHOT_MAX_ROWS * 2);
+        s.set_paused(true);
+        drain(&mut s);
+        let first = SNAPSHOT_MAX_ROWS * 2 - SNAPSHOT_MAX_ROWS / 2;
+        assert_eq!(s.shown(), &rows[first..first + SNAPSHOT_MAX_ROWS]);
+        // The charge of the fixed order goes when the job ends.
+        assert_eq!(s.new_bytes, 0);
+        s.set_paused(false);
+        s.set_view_top(0);
+        s.shown();
+        s.set_paused(true);
+        drain(&mut s);
+        assert_eq!(s.shown(), &rows[..SNAPSHOT_MAX_ROWS]);
+        audit(&s);
+    }
+
+    #[test]
+    fn recency_lists_survive_removals_and_slot_reuse() {
+        let mut s = TopicStore::new(big());
+        for t in ["x", "y", "z"] {
+            s.insert(msg(t, b"1"));
+        }
+        let first = |s: &TopicStore| child_paths(s, TreeSort::RecentFirst, None);
+        let last = |s: &TopicStore| child_paths(s, TreeSort::RecentLast, None);
+        assert_eq!(first(&s), ["z", "y", "x"]);
+        s.insert(msg("x", b"2"));
+        assert_eq!(first(&s), ["x", "z", "y"]);
+        // The middle one goes, and a new topic takes its slot: it is the newest.
+        let z = s.find("z").expect("z");
+        s.remove_leaf(z);
+        let w = stored(s.insert(msg("w", b"1")));
+        assert_eq!(w.idx, z.idx);
+        assert_eq!(first(&s), ["w", "x", "y"]);
+        assert_eq!(last(&s), ["y", "x", "w"]);
+        audit(&s);
+        // The head and the tail go.
+        for t in ["w", "y"] {
+            s.remove_leaf(s.find(t).expect("topic"));
+            audit(&s);
+        }
+        assert_eq!((first(&s), last(&s)), (vec!["x".into()], vec!["x".into()]));
+        s.remove_leaf(s.find("x").expect("x"));
+        assert!(first(&s).is_empty() && last(&s).is_empty());
+        assert_eq!((s.root_rhead, s.root_rtail), (NIL, NIL));
+        // A parent that goes with its last child leaves no link behind.
+        s.insert(msg("p/a", b"1"));
+        s.insert(msg("q", b"1"));
+        s.remove_leaf(s.find("p/a").expect("p/a"));
+        assert_eq!(first(&s), ["q"]);
+        audit(&s);
+    }
+
+    #[test]
+    fn the_recency_fields_are_part_of_the_charge() {
+        // Two lists: born, and prev, next, head, tail for each list.
+        assert_eq!(NODE_NEW_BYTES, 8 + 8 * 4);
+        let mut s = TopicStore::new(big());
+        for i in 0..50 {
+            s.insert(msg(&format!("t{i}/x"), b"1"));
+        }
+        let cap = s.nodes.capacity();
+        let live = s.live_nodes;
+        assert_eq!(s.slack_bytes(), (cap - live) * NODE_NEW_BYTES);
+        while let Some(&id) = s.touch.values().next() {
+            s.remove_leaf(id);
+        }
+        assert_eq!(s.stats().used_bytes, s.list_bytes + cap * NODE_NEW_BYTES);
+    }
+
+    /// Random inserts, removals, expansions, sorts and steps keep the lists whole, and a step
+    /// always equals a rebuild.
+    #[test]
+    fn random_operations_keep_the_recency_lists_and_the_step_equal_to_a_rebuild() {
+        let mut rng = Rng(0xA5A5_1234_9876_4321);
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::RecentFirst);
+        for round in 0..3000 {
+            let topic = format!("{}/{}/{}", rng.below(4), rng.below(4), rng.below(3));
+            match rng.below(10) {
+                0..=5 => {
+                    s.insert(msg(&topic, b"1"));
+                }
+                6 => {
+                    if let Some(id) = s.find(&topic) {
+                        s.set_expanded(id, rng.below(2) == 0);
+                    }
+                }
+                7 => {
+                    if let Some(&id) = s.touch.values().nth(rng.below(8)) {
+                        s.remove_leaf(id);
+                    }
+                }
+                8 => s.set_tree_sort(RECENT[rng.below(2)]),
+                _ => {
+                    s.begin_batch();
+                    step(&mut s);
+                    assert_eq!(s.rows, s.rebuild_rows(), "round {round}");
+                }
+            }
+            audit(&s);
+        }
+    }
+
+    /// The walk of a step, with 100 000 visible rows, and with the 200 000-node cap and a
+    /// sparse filter. The 4 ms target is a release number: the bound here is for a debug build
+    /// on a shared runner.
+    #[test]
+    fn the_step_walk_time_at_100k_rows_and_at_the_node_cap() {
+        let limits = || Limits {
+            topic_cap: 200_000,
+            ..many_nodes()
+        };
+        let mut s = TopicStore::new(limits());
+        s.set_tree_sort(TreeSort::RecentFirst);
+        for r in 0..10u32 {
+            s.insert(msg(&format!("r{r}/x"), b"1"));
+            s.set_expanded(s.find(&format!("r{r}")).expect("root"), true);
+        }
+        for i in 0..100_000u32 {
+            s.insert(msg(&format!("r{}/{i:06}", i % 10), b"1"));
+        }
+        s.shown();
+        step(&mut s);
+        assert!(s.rows.len() > 100_000, "{}", s.rows.len());
+        let mut best = Duration::MAX;
+        for k in 0..5u32 {
+            s.insert(msg(&format!("r{}/{k:06}", k % 10), b"2"));
+            assert!(s.order_dirty());
+            step(&mut s);
+            best = best.min(s.last_walk());
+        }
+        eprintln!(
+            "step walk, {} visible rows: {best:?} ({:?} per node), gap {:?}",
+            s.rows.len(),
+            best / s.rows.len() as u32,
+            s.step_gap()
+        );
+        assert!(best < Duration::from_millis(400), "{best:?}");
+        assert_eq!(s.last_walk_visited(), s.live_nodes);
+        assert_eq!(s.rows, s.rebuild_rows());
+
+        // Near the node cap (200 000; the eviction starts at 95 %), with a filter that shows 10
+        // topics: the walk visits the siblings too.
+        let mut s = TopicStore::new(limits());
+        s.set_tree_sort(TreeSort::RecentFirst);
+        for i in 0..189_900u32 {
+            s.insert(msg(&format!("r{}/{i:06}", i % 4), b"1"));
+        }
+        // A match under every root, so the walk opens every root and visits all the siblings.
+        for i in 0..10u32 {
+            s.insert(msg(&format!("r{}/needle{i}", i % 4), b"1"));
+        }
+        s.set_tree_filter(filter("needle"));
+        drain(&mut s);
+        s.shown();
+        step(&mut s);
+        assert!(s.live_nodes >= 189_900, "{}", s.live_nodes);
+        assert_eq!(s.rows.len(), 14, "4 roots and 10 matches");
+        let mut best = Duration::MAX;
+        for i in 0..5u32 {
+            s.insert(msg(&format!("r{}/needle{i}", i % 4), b"2"));
+            assert!(s.order_dirty());
+            step(&mut s);
+            best = best.min(s.last_walk());
+            assert_eq!(
+                s.last_walk_visited(),
+                s.live_nodes,
+                "the walk visits every node"
+            );
+        }
+        eprintln!(
+            "step walk, {} nodes visited, {} visible rows: {best:?}",
+            s.last_walk_visited(),
+            s.rows.len()
+        );
+        assert!(best < Duration::from_millis(400), "{best:?}");
+        assert_eq!(s.rows, s.rebuild_rows());
+    }
+
+    #[test]
+    fn a_filter_match_in_a_recency_order_waits_for_the_step() {
+        let mut s = recent_store(TreeSort::RecentFirst);
+        s.set_tree_filter(filter("x"));
+        drain(&mut s);
+        // The user's filter change rebuilds at once, with no step.
+        assert_eq!(row_paths(&mut s), ["a", "a/x"].map(String::from));
+        // A new match is automatic: it waits for the step.
+        s.insert(msg("a/x2", b"1"));
+        s.insert(msg("b/x", b"1"));
+        assert!(s.order_dirty());
+        assert!(!s.rows_dirty);
+        s.publish();
+        assert_eq!(s.rows.len(), 2);
+        step(&mut s);
+        assert_eq!(s.rows, s.rebuild_rows());
+        assert!(s.rows.len() >= 3);
+        audit(&s);
+    }
+
+    #[test]
+    fn a_step_that_becomes_due_in_an_allocation_waits_for_the_next_one() {
+        let mut s = recent_store(TreeSort::RecentFirst);
+        s.begin_batch(); // the allocation starts with a clean order: it reserves no walk
+        s.insert(msg("b", b"2"));
+        assert!(s.order_dirty() && s.step_waiting());
+        let rows = s.rows.clone();
+        s.publish_step(true);
+        assert_eq!(s.rows, rows, "no step without a reservation");
+        // The removal pass stays available while the step waits.
+        s.remove_leaf(s.find("c").expect("c"));
+        let rows = s.publish_step(true).to_vec();
+        assert!(rows.iter().all(|id| s.live(*id).is_some()) && rows.len() == 4);
+        assert!(s.order_dirty());
+        // An allocation that keeps no time free does not reserve it either.
+        s.begin_batch();
+        s.set_step_reserved(false);
+        s.publish_step(true);
+        assert!(s.order_dirty() && s.step_waiting());
+        // The next allocation reserves it.
+        s.begin_batch();
+        s.set_step_reserved(true);
+        assert!(!s.step_waiting() && s.walk_bound_with(true).is_some());
+        s.publish_step(true);
+        assert_eq!(s.rows, s.rebuild_rows());
+        assert!(!s.order_dirty() && !s.step_waiting());
+    }
+
+    #[test]
+    fn pause_binds_the_rows_and_the_flags_of_one_filter() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::RecentFirst);
+        s.insert(msg("a", b"1"));
+        s.insert(msg("b", b"1"));
+        s.set_tree_filter(filter("a"));
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["a"]);
+        s.set_tree_shown(true);
+        // Filter B has scanned, and render has not published it yet.
+        s.set_tree_filter(filter("b"));
+        drain(&mut s);
+        assert_eq!(s.scan, Scan::Done);
+        s.set_paused(true);
+        drain(&mut s);
+        // Pause freezes what is on screen. The result of the scan comes with its own walk.
+        assert_eq!(row_paths(&mut s), ["a"]);
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["b"]);
+        audit(&s);
+    }
+
+    #[test]
+    fn pause_keeps_the_rows_of_a_pending_sort_change_and_walks_without_a_painted_tree() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
+        s.insert(msg("alpha", b"1"));
+        s.insert(msg("zeta", b"1"));
+        assert_eq!(row_paths(&mut s), ["alpha", "zeta"]);
+        s.set_tree_shown(true);
+        // A sort change waits for its walk: the rows on screen are the name order.
+        s.set_tree_sort(TreeSort::RecentFirst);
+        assert!(s.rows_dirty);
+        s.set_paused(true);
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["alpha", "zeta"]);
+        s.set_paused(false);
+        s.shown();
+        // Clear in the Messages view: the new store has no painted Tree, and its rows are
+        // empty, though topics arrive.
+        s.set_tree_shown(false);
+        let _old = s.take_messages();
+        assert!(!s.rows_dirty && s.rows.is_empty());
+        s.insert(msg("p", b"1"));
+        s.insert(msg("q", b"1"));
+        s.set_paused(true);
+        drain(&mut s);
+        assert_eq!(
+            row_paths(&mut s),
+            ["p", "q"]
+                .map(String::from)
+                .iter()
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_collapse_after_an_eviction_and_a_slot_reuse_leaves_no_child() {
+        let mut s = recent_store(TreeSort::RecentFirst);
+        assert_eq!(
+            row_paths(&mut s),
+            ["c", "b", "a", "a/y", "a/x"].map(String::from)
+        );
+        // The first child goes, and a new root takes its slot.
+        let y = s.find("a/y").expect("a/y");
+        s.remove_leaf(y);
+        let z = stored(s.insert(msg("z", b"1")));
+        assert_eq!(z.idx, y.idx);
+        let a = s.find("a").expect("a");
+        s.set_expanded(a, false);
+        s.publish_step(false);
+        assert_eq!(row_paths(&mut s), ["c", "b", "a"].map(String::from));
+        audit(&s);
+    }
+
+    #[test]
+    fn the_fixed_order_of_a_snapshot_stays_below_the_hard_ceiling() {
+        let mut s = TopicStore::new(mid_limits());
+        s.set_tree_sort(TreeSort::RecentFirst);
+        let mut i = 0;
+        while matches!(
+            s.insert(msg(&format!("t/{i}"), &[0u8; 600])),
+            Insert::Stored(_)
+        ) {
+            i += 1;
+        }
+        s.shown();
+        s.set_tree_shown(true);
+        let room = s.hard_limit() - s.used();
+        assert!(room < 80_000, "{room}");
+        s.set_paused(true);
+        assert!(s.used() <= s.hard_limit(), "right after Pause");
+        while s.work(Instant::now()) {
+            assert!(s.used() <= s.hard_limit(), "during the job");
+        }
+        assert!(s.used() <= s.hard_limit());
+        s.shown();
+        s.set_paused(false);
+        assert_eq!(s.new_bytes, 0);
+    }
+
+    #[test]
+    fn the_first_paused_snapshot_holds_its_rows_and_queues_the_filter_result_behind_it() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
+        for i in 0..40 {
+            s.insert(msg(&format!("t{i:02}"), b"1"));
+        }
+        let on_screen = row_paths(&mut s);
+        s.set_tree_shown(true);
+        s.set_tree_sort(TreeSort::RecentFirst); // pending: the rows on screen are the name order
+        s.set_paused(true);
+        // The first step copies the ids and the snapshot is not complete. A render in between
+        // keeps the painted rows.
+        s.work(Instant::now());
+        assert!(s.snap_job.is_some());
+        s.begin_batch();
+        assert_eq!(s.publish().len(), 40);
+        assert_eq!(row_paths(&mut s), on_screen);
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), on_screen);
+        // A scan that completes while the first snapshot builds waits behind it: publication of
+        // the first snapshot queues work, which the render reports through `has_work`.
+        let mut t = TopicStore::new(big());
+        t.set_tree_sort(TreeSort::RecentFirst);
+        t.insert(msg("a", b"1"));
+        t.insert(msg("b", b"1"));
+        t.set_tree_filter(filter("a"));
+        drain(&mut t);
+        t.shown();
+        t.set_tree_shown(true);
+        t.set_tree_filter(filter("b"));
+        t.set_paused(true);
+        t.work(Instant::now()); // the first job copies the ids; the scan is not done
+        while t.scan == Scan::Run {
+            t.work(Instant::now());
+        }
+        // The first job goes on; the finished scan queued its restart behind it.
+        drain(&mut t);
+        assert!(!t.has_work());
+        t.begin_batch();
+        t.publish();
+        assert!(t.has_work(), "the publication queued the next snapshot");
+        drain(&mut t);
+        assert_eq!(row_paths(&mut t), ["b"]);
+        audit(&t);
+    }
+
+    #[test]
+    fn a_restart_that_cannot_reserve_an_id_parks_and_keeps_the_snapshot() {
+        let mut s = TopicStore::new(mid_limits());
+        s.set_tree_sort(TreeSort::RecentFirst);
+        for i in 0..5 {
+            s.insert(msg(&format!("t{i}"), b"1"));
+        }
+        s.shown();
+        s.set_tree_shown(true);
+        s.set_paused(true);
+        drain(&mut s);
+        s.shown();
+        let kept = s.snap_rows.clone();
+        assert_eq!(kept.len(), 5);
+        // A lower limit leaves no room for an id: the restart parks.
+        s.limits.budget = 1;
+        let a = s.find("t0").expect("t0");
+        s.set_expanded(a, true);
+        drain(&mut s);
+        assert!(s.snap_parked && s.snap_job.is_none());
+        s.shown();
+        assert_eq!(s.snap_rows, kept, "the published snapshot stays");
+        assert!(s.snap_pub);
+    }
+
+    #[test]
+    fn replacing_a_snapshot_job_releases_its_id_charge() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::RecentFirst);
+        for i in 0..50 {
+            s.insert(msg(&format!("t{i}"), b"1"));
+        }
+        s.shown();
+        s.set_paused(true);
+        s.work(Instant::now());
+        assert!(s.snap_job.as_ref().is_some_and(|j| j.fixed_charge > 0));
+        let held = s.new_bytes;
+        assert!(held > 0);
+        s.reset_snapshot_walk();
+        assert!(s.new_bytes < held, "the charge went with the old job");
+    }
+
+    #[test]
+    fn first_row_of_stops_at_the_first_candidate() {
+        let mut s = recent_store(TreeSort::RecentFirst);
+        let rows = s.rows.clone();
+        let ids = [rows[0], rows[3], rows[1]];
+        assert_eq!(s.first_row_of(&ids), Some((0, 0)));
+        assert_eq!(s.first_row_of(&[rows[3], rows[1]]), Some((0, 3)));
+        s.remove_leaf(s.find("b").expect("b"));
+        assert_eq!(s.first_row_of(&[rows[1], rows[2]]), Some((1, 2)));
+    }
+
+    /// A store in name order with 40 topics on screen, then a pending recency sort.
+    fn pending_sort_store() -> (TopicStore, Vec<String>) {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
+        for i in 0..40 {
+            s.insert(msg(&format!("t{i:02}"), b"1"));
+        }
+        let on_screen = row_paths(&mut s);
+        s.set_tree_shown(true);
+        s.set_tree_sort(TreeSort::RecentFirst);
+        (s, on_screen)
+    }
+
+    #[test]
+    fn a_parked_first_snapshot_keeps_the_pin_and_the_range_until_a_budget_change() {
+        let (mut s, on_screen) = pending_sort_store();
+        let budget = s.limits.budget;
+        s.limits.budget = 1; // no room for one id
+        s.set_paused(true);
+        drain(&mut s);
+        assert!(s.snap_parked && !s.snap_pub);
+        // The pending sort must not rebuild the paused rows.
+        s.begin_batch();
+        assert_eq!(s.publish().to_vec(), s.rows);
+        assert_eq!(row_paths(&mut s), on_screen);
+        s.set_budget(budget);
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), on_screen, "from the saved range");
+        assert!(!s.pinned());
+    }
+
+    #[test]
+    fn a_filter_change_during_the_first_snapshot_keeps_the_pin() {
+        let (mut s, on_screen) = pending_sort_store();
+        s.set_paused(true);
+        s.work(Instant::now());
+        assert!(s.snap_job.is_some());
+        s.set_tree_filter(filter("t1"));
+        s.begin_batch();
+        assert_eq!(
+            row_paths(&mut s),
+            on_screen,
+            "the old filter, the old order"
+        );
+        let mut guard = 0;
+        while (s.has_work() || s.pending_publish()) && guard < 1000 {
+            drain(&mut s);
+            s.shown();
+            guard += 1;
+        }
+        let want: Vec<String> = (10..20).rev().map(|i| format!("t{i}")).collect();
+        assert_eq!(row_paths(&mut s), want);
+        assert!(!s.pinned());
+        audit(&s);
+    }
+
+    #[test]
+    fn an_expansion_while_pinned_runs_one_more_snapshot_after_the_first() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
+        for i in 0..40 {
+            s.insert(msg(&format!("t{i:02}"), b"1"));
+        }
+        s.insert(msg("t05/child", b"1"));
+        let on_screen = row_paths(&mut s);
+        s.set_tree_shown(true);
+        s.set_tree_sort(TreeSort::RecentFirst);
+        s.set_paused(true);
+        s.work(Instant::now());
+        let t5 = s.find("t05").expect("t05");
+        s.set_expanded(t5, true);
+        s.begin_batch();
+        assert_eq!(
+            row_paths(&mut s),
+            on_screen,
+            "the pinned rows do not change"
+        );
+        let mut guard = 0;
+        while (s.has_work() || s.pending_publish()) && guard < 1000 {
+            drain(&mut s);
+            s.shown();
+            guard += 1;
+        }
+        let rows = row_paths(&mut s);
+        assert_eq!(rows.len(), on_screen.len() + 1);
+        assert!(rows.contains(&"t05/child".to_string()));
+        assert!(!s.pinned() && !s.restart_after);
     }
 }

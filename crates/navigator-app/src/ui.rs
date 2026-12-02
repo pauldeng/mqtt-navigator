@@ -1715,7 +1715,7 @@ impl Navigator {
                     (
                         v.held.is_some(),
                         // A held walk needs the next allocation, also if a kick is lost.
-                        v.store.has_work() || v.store.walk_held(),
+                        v.store.has_work() || v.store.walk_held() || v.step_waiting(),
                         v.backlog.on(),
                     )
                 }) else {
@@ -1774,7 +1774,15 @@ impl Navigator {
         if !ingest::walk_wanted(self.visible, self.view == View::Tree, self.walk_skipped) {
             return None;
         }
-        self.store.walk_bound()
+        // The same `step_ok` as the render passes to `publish_step`.
+        self.store.walk_bound_with(true)
+    }
+
+    /// A recency step waits for an allocation that can reserve its walk: the Tree can draw. A
+    /// hidden window or another view asks for none, so the loop does not spin.
+    fn step_waiting(&self) -> bool {
+        self.store.step_waiting()
+            && ingest::walk_wanted(self.visible, self.view == View::Tree, self.walk_skipped)
     }
 
     /// The one place that runs a merge allocation: the merge, the redraw and the metrics line.
@@ -1806,6 +1814,8 @@ impl Navigator {
         {
             self.walk_skipped = true;
             self.last_alloc = Some(now);
+            // The walk gets its own frame: a due step runs in it.
+            self.store.set_step_reserved(true);
             self.store.begin_batch();
             self.redraw(cx);
             return;
@@ -1824,7 +1834,8 @@ impl Navigator {
         let msgs = self.counts.dequeued - dequeued;
         // A walk that this merge made due (the shift count) waits for the next allocation, which
         // reserves its time. No message may be due, so ask for it.
-        if self.store.walk_held() {
+        // The same for a recency step that became due during this merge.
+        if self.store.walk_held() || self.step_waiting() {
             self.kick_work();
         }
         // Backlog mode needs the draw: `render` registers its frame callback.
@@ -2049,7 +2060,10 @@ impl Navigator {
         let start = Instant::now();
         // The render after this merge may walk the tree (the shift count of the splices). The
         // merge leaves the time of that walk free, so the frame stays within its budget.
-        if let Some(bound) = self.walk_bound() {
+        let bound = self.walk_bound();
+        // A step runs only in a render after an allocation that kept its time free.
+        self.store.set_step_reserved(bound.is_some());
+        if let Some(bound) = bound {
             plan = ingest::reserve_walk(plan, bound);
         } else if ingest::walk_wanted(self.visible, self.view == View::Tree, self.walk_skipped)
             && let Some(bound) = self.store.sweep_bound()
@@ -2677,6 +2691,8 @@ impl Navigator {
                 }
             }
             View::Messages => {
+                // The Tree is not painted now: Pause in a recency sort walks the live lists.
+                self.store.set_tree_shown(false);
                 // The details keep the message, also when the list does not have the row now.
                 let index = self
                     .sel_msg
@@ -4215,6 +4231,8 @@ impl Navigator {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // Pause in a recency sort takes the rows around the first painted row.
+        self.store.set_view_top(range.start);
         // Record the painted viewport: it is the anchor of the next render.
         let rows = self.store.rows();
         let h = f32::from(item_h);
@@ -4272,8 +4290,16 @@ impl Navigator {
     }
 
     fn render_tree(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // The one place that publishes the Tree: the rows change only here.
-        let count = self.store.publish().len();
+        // The one place that publishes the Tree: the rows change only here. P3a: a recency
+        // step always runs. P3b adds the hold and the interval gates.
+        let work = self.store.has_work();
+        let count = self.store.publish_step(true).len();
+        self.store.set_tree_shown(true);
+        // A publication can queue work (the next paused snapshot) or leave a step that waits for
+        // a reservation. The loop may sleep, so ask for an allocation.
+        if (!work && self.store.has_work()) || self.store.step_waiting() {
+            self.kick_work();
+        }
         self.walk_skipped = false;
         let epoch = self.store.epoch();
         // The painted viewport is the anchor. It comes first: a reveal that needs no scroll

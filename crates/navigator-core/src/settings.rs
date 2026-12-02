@@ -66,6 +66,30 @@ pub struct UiState {
     /// for this field only; the rest of the file loads.
     #[serde(deserialize_with = "tree_sort_from_file")]
     pub tree_sort: crate::store::TreeSort,
+    /// Milliseconds between two reorders of the Tree in a recency sort. The file value goes
+    /// through [`decode_reorder_ms`]; a wrong value never fails the file.
+    #[serde(deserialize_with = "reorder_ms_from_file")]
+    pub reorder_ms: u32,
+}
+
+/// The allowed values of [`UiState::reorder_ms`]. 0 is "Instant".
+pub const REORDER_MS_OPTIONS: [u32; 5] = [0, 1000, 2000, 3000, 5000];
+/// Value of [`UiState::reorder_ms`] when the file has none, or a value that is not allowed.
+pub const REORDER_MS_DEFAULT: u32 = 2000;
+
+/// A number that is in [`REORDER_MS_OPTIONS`] is kept. Any other value gives the default.
+pub fn decode_reorder_ms(v: &serde_json::Value) -> u32 {
+    match v.as_f64() {
+        Some(n) => REORDER_MS_OPTIONS
+            .into_iter()
+            .find(|&o| f64::from(o) == n)
+            .unwrap_or(REORDER_MS_DEFAULT),
+        None => REORDER_MS_DEFAULT,
+    }
+}
+
+fn reorder_ms_from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(decode_reorder_ms(&serde_json::Value::deserialize(d)?))
 }
 
 /// Largest value of [`UiState::fresh_secs`].
@@ -128,6 +152,7 @@ impl Default for UiState {
             check_updates: true,
             fresh_secs: FRESH_SECS_DEFAULT,
             tree_sort: crate::store::TreeSort::default(),
+            reorder_ms: REORDER_MS_DEFAULT,
         }
     }
 }
@@ -386,6 +411,7 @@ mod tests {
             check_updates: false,
             fresh_secs: 5,
             tree_sort: crate::store::TreeSort::NameDesc,
+            reorder_ms: 5000,
         };
         save_atomic(&path, &s).expect("save");
         let l = load(&path);
@@ -505,7 +531,9 @@ mod tests {
 
     #[test]
     fn tree_sort_is_decoded_and_never_fails_the_file() {
-        use crate::store::TreeSort::{NameAsc, NameDesc, NewAtBottom, NewAtTop};
+        use crate::store::TreeSort::{
+            NameAsc, NameDesc, NewAtBottom, NewAtTop, RecentFirst, RecentLast,
+        };
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("settings.json");
         for (value, want) in [
@@ -513,7 +541,9 @@ mod tests {
             ("\"new_at_bottom\"", NewAtBottom),
             ("\"name_asc\"", NameAsc),
             ("\"name_desc\"", NameDesc),
-            ("\"recent_first\"", NewAtTop),
+            ("\"recent_first\"", RecentFirst),
+            ("\"recent_last\"", RecentLast),
+            ("\"recent\"", NewAtTop),
             ("\"\"", NewAtTop),
             ("3", NewAtTop),
             ("null", NewAtTop),
@@ -534,6 +564,42 @@ mod tests {
         // An older file has no field.
         fs::write(&path, r#"{"ui":{}}"#).expect("write");
         assert_eq!(load(&path).settings.ui.tree_sort, NewAtTop);
+    }
+
+    #[test]
+    fn reorder_ms_is_decoded_and_never_fails_the_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("settings.json");
+        for (value, want) in [
+            ("0", 0),
+            ("1000", 1000),
+            ("2000", 2000),
+            ("3000", 3000),
+            ("5000", 5000),
+            ("3000.0", 3000),
+            ("1500", 2000),
+            ("-1000", 2000),
+            ("4000", 2000),
+            ("2000.5", 2000),
+            ("\"1000\"", 2000),
+            ("null", 2000),
+            ("true", 2000),
+            ("{\"a\":1}", 2000),
+            ("[1000]", 2000),
+        ] {
+            let text = format!(
+                r#"{{"profiles":[{{"name":"p"}}],"ui":{{"reorder_ms":{value},"fresh_secs":7,"check_updates":false}}}}"#
+            );
+            fs::write(&path, text).expect("write");
+            let l = load(&path);
+            assert_eq!(l.notice, None, "{value}");
+            assert_eq!(l.settings.ui.reorder_ms, want, "{value}");
+            assert_eq!(l.settings.ui.fresh_secs, 7, "{value}");
+            assert_eq!(l.settings.profiles[0].name, "p", "{value}");
+        }
+        // An older file has no field.
+        fs::write(&path, r#"{"ui":{}}"#).expect("write");
+        assert_eq!(load(&path).settings.ui.reorder_ms, 2000);
     }
 
     #[test]
