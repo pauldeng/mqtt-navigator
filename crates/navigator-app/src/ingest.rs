@@ -80,6 +80,45 @@ pub fn plan(has_work: bool, backlog: bool, over_budget: bool) -> Plan {
     }
 }
 
+/// True if a rebuild walk of this bound (see `TopicStore::walk_bound`) leaves the ingest of
+/// this plan no time. The walk then gets its own frame: the merge skips this allocation and
+/// waits for the next one.
+pub fn walk_needs_frame(plan: Plan, bound: Duration) -> bool {
+    bound >= plan.ingest
+}
+
+/// True if the next draw can run a waiting walk, so the merge reserves its time: the window is
+/// visible and shows the Tree. Otherwise ingest must not wait for a draw.
+///
+/// A walk that got its one skip (`skipped`) is not wanted again: a draw that does not come
+/// cannot hold the ingest for more than one allocation.
+// ponytail: after the skip a stalled draw gets the walk in one long frame at its next render.
+pub fn walk_wanted(visible: bool, tree_view: bool, skipped: bool) -> bool {
+    visible && tree_view && !skipped
+}
+
+/// The plan with the time of a walk that the next render does kept free: the merge ingests and
+/// works for a shorter time by `bound`. Use it only when `walk_needs_frame` is false.
+pub fn reserve_walk(plan: Plan, bound: Duration) -> Plan {
+    Plan {
+        ingest: plan.ingest.saturating_sub(bound),
+        work: plan.work.saturating_sub(bound),
+    }
+}
+
+/// The most time that a merge reserves for a removal pass of the next draw (see
+/// `TopicStore::sweep_bound`). The pass is much cheaper than a walk of the same nodes.
+// ponytail: ceilings. A larger pass can overrun the frame (slice the pass if it matters). A node
+// watermark that an insert crosses inside one allocation evicts rows that the merge did not
+// reserve for (defer the node eviction if it matters).
+const SWEEP_MAX: Duration = Duration::from_micros(1600);
+
+/// The plan with the time of a possible removal pass kept free (at most `SWEEP_MAX`).
+/// It leaves at least half of the ingest time, so no plan becomes a maintenance-only frame.
+pub fn reserve_sweep(plan: Plan, bound: Duration) -> Plan {
+    reserve_walk(plan, bound.min(SWEEP_MAX).min(plan.ingest / 2))
+}
+
 /// The message that starts the next allocation. `None`: the net queue or the kick channel is
 /// closed and the loop must end. `Some(None)`: a kick, no message.
 ///
@@ -120,7 +159,9 @@ pub struct Timing {
 }
 
 /// Runs one allocation. `pull` takes one message from the queue and handles it. It returns false
-/// when the queue is empty. It always runs once: the caller may hold a message already.
+/// when the queue is empty. It runs once also with an empty queue: the caller may hold a message
+/// already. A plan with no ingest time (or no work time) starts no ingest (or no work), so the
+/// caller keeps its message.
 pub fn run(
     store: &mut TopicStore,
     start: Instant,
@@ -130,7 +171,8 @@ pub fn run(
     let ingest_end = start + plan.ingest;
     let mut t = Timing::default();
     store.begin_batch();
-    while pull(store) {
+    // No ingest time: the allocation is for a reserved walk. Nothing starts.
+    while !plan.ingest.is_zero() && pull(store) {
         t.messages += 1;
         if Instant::now() >= ingest_end {
             break;
@@ -138,7 +180,7 @@ pub fn run(
     }
     let work_start = Instant::now();
     t.ingest = work_start - start;
-    if store.has_work() {
+    if !plan.work.is_zero() && store.has_work() {
         store.work(start + plan.work);
         t.work = work_start.elapsed();
     }
@@ -185,6 +227,59 @@ mod tests {
             assert!(p.work + HEADROOM <= FRAME_BUDGET, "{p:?}");
         }
         assert!(plan(true, false, false).ingest < plan(false, false, false).ingest);
+    }
+
+    #[test]
+    fn a_walk_that_does_not_fit_gets_its_own_frame() {
+        let ms = Duration::from_micros;
+        let p = plan(true, false, false);
+        // A walk bound of 1.25 ms fits: the merge gets that much less.
+        assert!(!walk_needs_frame(p, ms(1250)));
+        let r = reserve_walk(p, ms(1250));
+        assert_eq!((r.ingest, r.work), (ms(1750), ms(2000)));
+        // A bound above the allocation (3.25 ms) gives the walk its own frame.
+        // The bound of the ingest time (3 ms here) leaves no ingest time: its own frame.
+        assert!(!walk_needs_frame(p, ms(2999)));
+        assert!(walk_needs_frame(p, ms(3000)));
+        assert!(walk_needs_frame(p, ms(3250)));
+        // The over-budget backlog plan has less ingest time.
+        assert!(walk_needs_frame(plan(true, true, true), ms(1500)));
+        // The reserve never goes below zero, and ingest stays within work.
+        let r = reserve_walk(p, ms(3250));
+        assert_eq!((r.ingest, r.work), (ms(0), ms(0)));
+    }
+
+    #[test]
+    fn a_plan_with_no_time_starts_no_ingest_and_no_work() {
+        let mut store = TopicStore::new(Limits::default());
+        let zero = reserve_walk(plan(true, false, false), WORK_END);
+        let mut pulled = 0;
+        let t = run(&mut store, Instant::now(), zero, |_| {
+            pulled += 1;
+            true
+        });
+        assert_eq!((pulled, t.messages), (0, 0), "the held message stays");
+        assert!(t.work.is_zero());
+        // A sweep reserve is capped, so eviction pressure never takes the whole allocation.
+        for (work, backlog, over) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let p = reserve_sweep(plan(work, backlog, over), Duration::from_secs(1));
+            assert!(
+                !p.ingest.is_zero() && !p.work.is_zero(),
+                "{work} {backlog} {over}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_visible_tree_reserves_a_walk() {
+        assert!(walk_wanted(true, true, false));
+        assert!(!walk_wanted(false, true, false) && !walk_wanted(true, false, false));
+        assert!(!walk_wanted(true, true, true), "one skip for each walk");
     }
 
     #[test]
