@@ -1661,6 +1661,50 @@ impl TopicStore {
         &self.rows
     }
 
+    /// The first of `ids` that has a row: its place in `ids` and its row index. A paused
+    /// snapshot is scanned once for the whole set, not once for each id.
+    pub fn first_row_of(&self, ids: &[NodeId]) -> Option<(usize, usize)> {
+        let frozen = self.paused && self.snap_pub;
+        if frozen || self.rows_dirty || self.rows_stale {
+            let at: std::collections::HashMap<NodeId, usize> =
+                ids.iter().enumerate().map(|(k, id)| (*id, k)).collect();
+            return self
+                .rows()
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| frozen || self.live(**id).is_some())
+                .filter_map(|(row, id)| Some((*at.get(id)?, row)))
+                .min();
+        }
+        ids.iter()
+            .enumerate()
+            .find_map(|(k, id)| Some((k, self.row_index(*id)?)))
+    }
+
+    /// A publication is on its way: a paused snapshot builds or waits for its render, or a
+    /// filter scan runs. The Tree shows the old rows until then.
+    pub fn publication_coming(&self) -> bool {
+        self.scan == Scan::Run || (self.paused && (self.snap_job.is_some() || self.new_ready))
+    }
+
+    /// The index of a node in [`rows`](Self::rows), or `None` when the node is gone or has no
+    /// row. The rows are in the active order, so this is a binary search (the comparator of the
+    /// splices). A paused snapshot, or rows that wait for a rebuild, are scanned once instead.
+    pub fn row_index(&self, id: NodeId) -> Option<usize> {
+        let rows = self.rows();
+        let scan = || rows.iter().position(|r| *r == id);
+        // A removed node has no row, also in a snapshot (its entry would be a blank row).
+        self.live(id)?;
+        if self.paused && self.snap_pub {
+            return scan();
+        }
+        match self.row_place(id) {
+            Ok(i) if rows.get(i) == Some(&id) => Some(i),
+            _ if self.rows_dirty || self.rows_stale => scan(),
+            _ => None,
+        }
+    }
+
     /// The rows need a rebuild or a removal pass, or a result waits: the next render changes
     /// the Tree.
     pub fn pending_publish(&self) -> bool {
@@ -2018,7 +2062,10 @@ impl TopicStore {
         self.pending_sort = None;
         if order != self.sort {
             self.sort = order;
-            self.dirty_now();
+            // The old rows stay on screen until the walk publishes, in a frame that the merge
+            // reserved for it (see `walk_bound`).
+            self.rows_dirty = true;
+            self.auto_walk = AutoWalk::Held;
         }
     }
 
@@ -5300,6 +5347,33 @@ mod tests {
     /// The paths of the children of `parent`, in the order `order`.
     fn child_paths(s: &TopicStore, order: TreeSort, parent: Option<NodeId>) -> Vec<String> {
         s.children_in(order, parent).map(|id| s.path(id)).collect()
+    }
+
+    /// `row_index` finds each row of each order, and gives `None` for a hidden or a removed node.
+    #[test]
+    fn row_index_finds_the_rows_in_every_order() {
+        for order in ORDERS {
+            let mut s = TopicStore::new(big());
+            s.set_tree_sort(order);
+            for t in ["b/y", "a/z", "a/b", "c", "b/x", "a/y"] {
+                s.insert(msg(t, b"x"));
+            }
+            for p in ["a", "b"] {
+                let id = s.find(p).expect("node");
+                s.set_expanded(id, true);
+            }
+            let rows = s.shown().to_vec();
+            assert_eq!(rows.len(), 8, "{order:?}: rows");
+            for (i, id) in rows.iter().enumerate() {
+                assert_eq!(s.row_index(*id), Some(i), "{order:?}");
+            }
+            let hidden = s.find("a/y").expect("node");
+            let a = s.find("a").expect("node");
+            s.set_expanded(a, false);
+            assert_eq!(s.shown().len(), 5, "{order:?}: collapsed");
+            assert_eq!(s.row_index(hidden), None, "{order:?}: hidden");
+            assert!(s.row_index(a).is_some(), "{order:?}: a");
+        }
     }
 
     /// Rows in each order, written by hand (not computed by the store). The topics, in the order

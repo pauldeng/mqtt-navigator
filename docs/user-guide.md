@@ -218,11 +218,12 @@ The centre pane has two views. Switch with **Messages | Tree**, `Ctrl/Cmd+1` or 
 
 ### Tree
 
-- The tree is sorted a–z. Each row shows the topic name, "N topics" when topics with messages are below it (not on a leaf), a preview of the latest payload and the number of messages of the topic and all its subtopics. The tree has no activity dot and no retained marker. The Messages list shows the retained mark (R).
+- The tree shows new topics at the top. Use the **Sort** button after the filter to change the order (see below). Each row shows the topic name, "N topics" when topics with messages are below it (not on a leaf), a preview of the latest payload and the number of messages of the topic and all its subtopics. The tree has no activity dot and no retained marker. The Messages list shows the retained mark (R).
 - The tree is the first view. It shows the first topic level. All topics below are collapsed.
 - Click a row to select it. A click on a topic without subtopics also opens its details.
 - Double-click a topic that has subtopics to expand or collapse it. To see its details, press Enter or click **Details**.
 - Use Up and Down to move. Use Left and Right to collapse and expand.
+- **Sort topics:** the **Sort** button (the arrows icon) after the filter of the Tree opens a menu: **New topics at the top** (default), **New topics at the bottom**, **Name A to Z** and **Name Z to A**. A check mark shows the current choice. The sort applies at every level. The command palette has the same choices ("Sort topics: …"). The app saves the choice, and **Clear** keeps it. While **Pause** is on, a choice waits for **Resume**: the menu shows it as checked, with "(at Resume)". When a new topic comes in above the rows that you see, the visible rows stay where they are. When the list is at the top, the new topic shows at the top and the rows below move down.
 - **Fresh topics:** a topic that got a message in the last X seconds shows its name, its message count and its chevron in green. A parent level is fresh when a message came to a topic below it. The topic count and the preview keep their muted colour. After X seconds with no message, the row goes back to the normal colour. A selected row and a row under the pointer also show the green. Only the colour changes. Set X in the settings menu (the gear in the title bar), **Fresh topics**, or in the command palette ("Fresh topics: …"). The choices are Off, 1, 2, 5, 10, 20 (default), 30, 60 and 120 s. A check mark shows the current choice. The app saves it. A value that you edited in the settings file shows as one more item. While **Pause** is on, the paused rows keep the colour of the frozen counts and still fade. The Messages view has no fresh colour.
 
 ### Filters

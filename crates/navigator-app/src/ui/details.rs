@@ -537,6 +537,7 @@ impl Navigator {
             preset: crate::themes::preset_by_id(&self.settings.ui.theme_preset).id,
             memory_mib: self.memory_mib(),
             fresh_secs: self.settings.ui.fresh_secs,
+            tree_sort: self.tree_sort_choice(),
             check_updates: self.settings.ui.check_updates,
             sub_qos: self.show_only_sub().map(|s| s.qos),
             composer_open: self.comp.read(cx).vis.open,
