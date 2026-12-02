@@ -223,6 +223,7 @@ The centre pane has two views. Switch with **Messages | Tree**, `Ctrl/Cmd+1` or 
 - Click a row to select it. A click on a topic without subtopics also opens its details.
 - Double-click a topic that has subtopics to expand or collapse it. To see its details, press Enter or click **Details**.
 - Use Up and Down to move. Use Left and Right to collapse and expand.
+- **Fresh topics:** a topic that got a message in the last X seconds shows its name, its message count and its chevron in green. A parent level is fresh when a message came to a topic below it. The topic count and the preview keep their muted colour. After X seconds with no message, the row goes back to the normal colour. A selected row and a row under the pointer also show the green. Only the colour changes. Set X in the settings menu (the gear in the title bar), **Fresh topics**, or in the command palette ("Fresh topics: …"). The choices are Off, 1, 2, 5, 10, 20 (default), 30, 60 and 120 s. A check mark shows the current choice. The app saves it. A value that you edited in the settings file shows as one more item. While **Pause** is on, the paused rows keep the colour of the frozen counts and still fade. The Messages view has no fresh colour.
 
 ### Filters
 
@@ -406,7 +407,7 @@ When the store is full:
 
 - **Appearance:** System (default), Light or Dark. System follows the operating system.
 - **Theme:** Default, Catppuccin, Solarized, Everforest, Flexoki, Mellifluous, macOS Classic, Tokyo Night. Each theme has a light and a dark variant. Tokyo Night uses the Default light variant.
-- Use the settings menu (the gear in the title bar), or the command palette ("Appearance: …", "Theme: …"). Appearance, Theme, **Row height** and **Memory budget** are submenus: point to one to see its choices. The settings menu also has **Commands…** and **Reset the layout**. The last two lines of the menu show the renderer and the app version (for example "Version: 0.2.10"). The renderer line shows "GPU" or "software", and the drawing API (DirectX 11 on Windows, Metal on macOS, Vulkan or OpenGL on Linux). "software" means that the CPU draws the window, for example in a virtual machine or over remote desktop. Then drawing uses CPU time and the window can be slower. On Windows and Linux, "Copy diagnostics" names the graphics adapter. On macOS, the app cannot read the adapter name, so the report shows "Unavailable (Metal)".
+- Use the settings menu (the gear in the title bar), or the command palette ("Appearance: …", "Theme: …"). Appearance, Theme, **Row height**, **Memory budget** and **Fresh topics** are submenus: point to one to see its choices. The settings menu also has **Commands…** and **Reset the layout**. The last two lines of the menu show the renderer and the app version (for example "Version: 0.2.10"). The renderer line shows "GPU" or "software", and the drawing API (DirectX 11 on Windows, Metal on macOS, Vulkan or OpenGL on Linux). "software" means that the CPU draws the window, for example in a virtual machine or over remote desktop. Then drawing uses CPU time and the window can be slower. On Windows and Linux, "Copy diagnostics" names the graphics adapter. On macOS, the app cannot read the adapter name, so the report shows "Unavailable (Metal)".
 - The app saves the choice and applies it before the first window.
 - The layout follows the font size of the theme.
 

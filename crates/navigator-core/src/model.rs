@@ -94,6 +94,8 @@ pub struct Incoming {
     /// Sequence number from the net thread (see `NetStats::seq`). The UI drops a message at or
     /// below the number that it read at "Clear". 0 until the net thread queues the message.
     pub seq: u64,
+    /// Receive tick (see `tick`), set by the net thread when it queues the message. 0: not set.
+    pub fresh_tick: u32,
 }
 
 #[cfg(test)]

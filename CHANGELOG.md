@@ -4,6 +4,10 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- **Fresh topics** in the Tree view. A topic that got a message in the last X seconds shows its name, its message count and its chevron in a green colour. A parent level is fresh when a message came to a topic below it. After X seconds with no message, the row goes back to the normal colour. Set X in the settings menu (**Fresh topics**: Off, 1, 2, 5, 10, 20, 30, 60 or 120 s) or in the command palette. The default is 20 s. The colour changes only: the layout does not move. The app derives the green for each theme and each row state (unselected, selected with the list focus, selected without it). Each green has a contrast of 4.5:1 on its row and differs from the text colour of the row. A paused tree keeps the colours of the paused counts, and they still fade. The app uses one timer for the fade, only while a fresh row is on screen.
+
 ## [0.2.10] - 2026-12-02
 
 ### Added

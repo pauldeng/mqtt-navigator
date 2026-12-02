@@ -58,6 +58,35 @@ pub struct UiState {
     /// Check for a new version once at start (the only network traffic besides the broker). The
     /// palette entry "Check for updates…" works when this is off.
     pub check_updates: bool,
+    /// Seconds that a topic stays "fresh" after a message (the colour in the Tree). 0: off. The
+    /// file value goes through [`decode_fresh_secs`]; a wrong value never fails the file.
+    #[serde(deserialize_with = "fresh_secs_from_file")]
+    pub fresh_secs: u32,
+}
+
+/// Largest value of [`UiState::fresh_secs`].
+pub const FRESH_SECS_MAX: u32 = 120;
+/// Value of [`UiState::fresh_secs`] when the file has none, or a value that is not a number.
+pub const FRESH_SECS_DEFAULT: u32 = 20;
+
+/// A number rounds to the nearest second (a positive value below 0.5 s gives 1 s, not off) and
+/// stays within 0..=120. A negative value or a value that is not a number gives the default.
+pub fn decode_fresh_secs(v: &serde_json::Value) -> u32 {
+    match v.as_f64() {
+        Some(n) if n >= 0.0 => {
+            let r = n.round() as u32; // saturates; a float cast never panics
+            if n > 0.0 && r == 0 {
+                1
+            } else {
+                r.min(FRESH_SECS_MAX)
+            }
+        }
+        _ => FRESH_SECS_DEFAULT,
+    }
+}
+
+fn fresh_secs_from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(decode_fresh_secs(&serde_json::Value::deserialize(d)?))
 }
 
 /// Any number in the file is accepted and clamped. A wrong value must not make the whole file
@@ -86,6 +115,7 @@ impl Default for UiState {
             window_size: None,
             store_budget_mib: STORE_BUDGET_MIB_DEFAULT,
             check_updates: true,
+            fresh_secs: FRESH_SECS_DEFAULT,
         }
     }
 }
@@ -342,6 +372,7 @@ mod tests {
             window_size: Some((1200.0, 800.0)),
             store_budget_mib: 512,
             check_updates: false,
+            fresh_secs: 5,
         };
         save_atomic(&path, &s).expect("save");
         let l = load(&path);
@@ -422,6 +453,41 @@ mod tests {
             assert_eq!(ui.store_budget_bytes(), (want as usize) << 20);
         }
         assert_eq!(UiState::default().store_budget_mib, 128);
+    }
+
+    #[test]
+    fn fresh_secs_is_decoded_and_never_fails_the_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("settings.json");
+        for (value, want) in [
+            ("-3", 20),
+            ("0", 0),
+            ("0.4", 1),
+            ("0.5", 1),
+            ("1.4", 1),
+            ("17", 17),
+            ("17.6", 18),
+            ("500", 120),
+            ("1e30", 120),
+            ("\"x\"", 20),
+            ("{\"a\":1}", 20),
+            ("[5]", 20),
+            ("null", 20),
+            ("true", 20),
+        ] {
+            let text = format!(
+                r#"{{"profiles":[{{"name":"p"}}],"ui":{{"fresh_secs":{value},"check_updates":false}}}}"#
+            );
+            fs::write(&path, text).expect("write");
+            let l = load(&path);
+            assert_eq!(l.notice, None, "{value}");
+            assert_eq!(l.settings.ui.fresh_secs, want, "{value}");
+            assert_eq!(l.settings.profiles[0].name, "p", "{value}");
+            assert!(!l.settings.ui.check_updates, "{value}");
+        }
+        // An older file has no field.
+        fs::write(&path, r#"{"ui":{}}"#).expect("write");
+        assert_eq!(load(&path).settings.ui.fresh_secs, 20);
     }
 
     #[test]

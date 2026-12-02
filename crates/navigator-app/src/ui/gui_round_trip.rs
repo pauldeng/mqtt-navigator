@@ -653,6 +653,7 @@ fn a_busy_topic_keeps_its_finished_text_while_the_next_one_formats(cx: &mut Test
                 received_at: std::time::SystemTime::UNIX_EPOCH,
                 protocol: Protocol::V5,
                 seq: 0,
+                fresh_tick: 0,
             });
             let Insert::Stored(id) = r else {
                 panic!("not stored");
@@ -733,6 +734,7 @@ fn send_payload(cx: &mut VisualTestContext, nav: &Entity<Navigator>, payload: Ve
             received_at: std::time::SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         });
         let Insert::Stored(id) = r else {
             panic!("not stored");
@@ -895,6 +897,7 @@ fn the_show_more_button_stays_inside_the_details_pane(cx: &mut TestAppContext) {
             received_at: std::time::SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         });
         let Insert::Stored(id) = r else {
             panic!("not stored");
@@ -942,6 +945,7 @@ fn a_history_row_shows_its_own_message_when_time_and_size_are_equal(cx: &mut Tes
                 received_at: at,
                 protocol: Protocol::V5,
                 seq: 0,
+                fresh_tick: 0,
             });
             let Insert::Stored(n) = r else {
                 panic!("not stored");
@@ -1006,6 +1010,7 @@ fn a_history_row_shows_its_own_message_when_time_and_size_are_equal(cx: &mut Tes
             received_at: std::time::SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         });
         let Insert::Stored(id) = r else {
             panic!("not stored");
@@ -2077,6 +2082,7 @@ fn insert_msg(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topic: &str, 
             received_at: std::time::SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         });
         let Insert::Stored(id) = r else {
             panic!("not stored");
@@ -2106,6 +2112,7 @@ fn insert_msg_retained(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topi
             received_at: std::time::SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         });
         let Insert::Stored(id) = r else {
             panic!("not stored");
@@ -2406,6 +2413,39 @@ fn clear_drops_what_came_before_it_and_keeps_the_rest(cx: &mut TestAppContext) {
     // The filter "Received" stays: the Sent row of the same publish is hidden.
     assert_eq!(nav.read_with(cx, |v, _| rows(v)).len(), 1);
 
+    // A message above the Clear boundary that waits in the net queue keeps the tick of its
+    // receive time. The test runs no task while it waits, so the merge comes 3 ticks later.
+    let sent = navigator_core::tick::now_tick();
+    nav.update(cx, |v, _| {
+        let late = Outgoing {
+            op_id: u64::MAX - 1,
+            topic: topic.clone(),
+            payload: "late".into(),
+            qos: Qos::AtMostOnce,
+            retain: false,
+            props: MsgProps::default(),
+        };
+        v.net.send(Command::Publish(Box::new(late))).expect("send");
+    });
+    let end = Instant::now() + Duration::from_secs(10);
+    while nav.read_with(cx, |v, _| v.net.queued_msgs()) == 0 {
+        assert!(Instant::now() < end, "the message did not reach the queue");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let queued = navigator_core::tick::now_tick();
+    std::thread::sleep(Duration::from_millis(900));
+    wait(cx, "the late message", |cx| received(cx, &nav).len() == 2);
+    let fresh = nav.read_with(cx, |v, _| {
+        v.store
+            .get(v.store.find(&topic).expect("topic"))
+            .expect("view")
+            .fresh
+    });
+    assert!(
+        (sent..=queued).contains(&fresh) && fresh + 3 <= navigator_core::tick::now_tick(),
+        "the tick {fresh} is not the receive tick ({sent}..={queued})"
+    );
+
     // The button asks first. Cancel keeps the rows, and Enter chooses Clear.
     click(cx, "clear-messages");
     cx.run_until_parked();
@@ -2456,6 +2496,7 @@ fn clear_keeps_the_broker_state_and_ignores_what_came_before_it(cx: &mut TestApp
             received_at: std::time::SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         };
         let Insert::Stored(old) = v.store.insert(msg("a/b")) else {
             panic!("not stored");
@@ -3364,4 +3405,232 @@ fn clear_from_the_palette_gives_the_focus_back_to_the_list(cx: &mut TestAppConte
         cx.update(|w, _| list.is_focused(w)),
         "the list has no focus after the question"
     );
+}
+
+/// One fade timer. A new deadline replaces the task, the same deadline keeps it, and a dropped
+/// task never wakes the view. It needs no broker.
+#[gpui_kit::test]
+fn the_fade_timer_replaces_keeps_and_drops_its_task(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    cx.run_until_parked();
+    let wakes = Rc::new(Cell::new(0u32));
+    let w = wakes.clone();
+    let _sub = cx.update(|_, cx| cx.observe(&nav, move |_, _| w.set(w.get() + 1)));
+    let now = navigator_core::tick::now_tick();
+    let sooner = now + 8; // about 2 s
+    let later = now + 16; // about 4 s
+    let advance = |cx: &mut VisualTestContext, secs: u64| {
+        cx.executor().advance_clock(Duration::from_secs(secs));
+        cx.run_until_parked();
+    };
+    let deadline =
+        |cx: &mut VisualTestContext| nav.read_with(cx, |v, _| v.fade.as_ref().map(|f| f.0));
+
+    // A later deadline replaces the earlier one: nothing wakes the view at the old time.
+    nav.update(cx, |v, cx| v.fade_arm(Some(sooner), cx));
+    nav.update(cx, |v, cx| v.fade_arm(Some(later), cx));
+    assert_eq!(deadline(cx), Some(later));
+    let before = wakes.get();
+    advance(cx, 3);
+    assert_eq!(wakes.get(), before, "the old task still woke the view");
+    assert_eq!(deadline(cx), Some(later));
+    // The same deadline keeps the task. It wakes the view once, and the deadline is cleared, so
+    // the next draw arms the next one.
+    nav.update(cx, |v, cx| v.fade_arm(Some(later), cx));
+    advance(cx, 3);
+    assert_eq!(wakes.get(), before + 1);
+    assert_eq!(deadline(cx), None);
+    // `None` drops the task: no wake at the deadline.
+    nav.update(cx, |v, cx| v.fade_arm(Some(later), cx));
+    nav.update(cx, |v, cx| v.fade_arm(None, cx));
+    let before = wakes.get();
+    advance(cx, 10);
+    assert_eq!((wakes.get(), deadline(cx)), (before, None));
+
+    // Off and the Messages view drop the task at once, before any frame is drawn.
+    nav.update(cx, |v, cx| {
+        v.fade_arm(Some(later), cx);
+        v.set_fresh_secs(0, cx);
+        assert!(v.fade.is_none(), "Off kept the task");
+        v.set_fresh_secs(20, cx);
+        v.fade_arm(Some(later), cx);
+    });
+    cx.update(|w, cx| {
+        nav.update(cx, |v, cx| {
+            v.set_view(super::View::Messages, w, cx);
+            assert!(v.fade.is_none(), "the Messages view kept the task");
+            v.set_view(super::View::Tree, w, cx);
+        })
+    });
+
+    // A fresh row that scrolls out of the laid-out range drops the task before its deadline.
+    let fresh = navigator_core::tick::now_tick();
+    nav.update(cx, |v, cx| {
+        for i in 0..80 {
+            // The last name sorts last: its row is below the window at first.
+            let (topic, fresh_tick) = if i == 79 {
+                ("zzz".to_owned(), fresh)
+            } else {
+                (format!("t{i:02}"), 0)
+            };
+            v.store.insert(navigator_core::Incoming {
+                generation: 0,
+                topic: topic.into(),
+                payload: "x".into(),
+                qos: navigator_core::Qos::AtMostOnce,
+                retain: false,
+                props: navigator_core::MsgProps::default(),
+                received_at: std::time::SystemTime::UNIX_EPOCH,
+                protocol: navigator_core::net::Protocol::V5,
+                seq: 0,
+                fresh_tick,
+            });
+        }
+        cx.notify();
+    });
+    assert_eq!(deadline(cx), None, "the fresh row is not on screen");
+    let scroll = |cx: &mut VisualTestContext, ix: usize| {
+        nav.update(cx, |v, cx| {
+            v.tree_scroll
+                .scroll_to_item_strict(ix, gpui_kit::ScrollStrategy::Bottom);
+            cx.notify();
+        });
+        draw_twice(cx);
+    };
+    scroll(cx, 79);
+    assert_eq!(deadline(cx), Some(fresh + 80), "the fresh row is on screen");
+    scroll(cx, 0);
+    assert_eq!(deadline(cx), None, "the task outlived the row on screen");
+}
+
+/// With a real broker: a topic and its parent levels turn fresh and go back after the time. The
+/// fade timer runs only while a fresh row is on screen: not with Off, not in the Messages view,
+/// and not after Clear. The colour of a selected row has the contrast that the theme rule needs.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn fresh_topics_turn_on_with_a_message_and_fade_with_one_timer(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let root = format!("fresh{}", rid());
+    let leaf = format!("{root}/a/b");
+    subscribe(cx, &nav, &format!("{root}/#"));
+    // 5 s (20 ticks) leave time, also on a loaded machine, for the publish result and for the
+    // reset of the message rate (1.5 s after the last message) while the fade timer is armed.
+    nav.update(cx, |v, cx| v.set_fresh_secs(5, cx));
+    assert_eq!(nav.read_with(cx, |v, _| v.settings.ui.fresh_secs), 5);
+
+    let deadline = |cx: &mut VisualTestContext| {
+        draw_twice(cx);
+        nav.read_with(cx, |v, _| v.fade.as_ref().map(|f| f.0))
+    };
+    let ticks = |cx: &mut VisualTestContext, topic: &str| {
+        nav.read_with(cx, |v, _| {
+            v.store
+                .get(v.store.find(topic).expect("node"))
+                .expect("view")
+                .fresh
+        })
+    };
+
+    publish(cx, &leaf, "one", true);
+    wait(cx, "the first message", |cx| {
+        nav.read_with(cx, |v, _| v.store.find(&leaf).is_some())
+    });
+    // The topic and its parents are fresh with the same tick. The root row is on screen, so the
+    // timer waits for its fade tick (5 s are 20 ticks).
+    let t = ticks(cx, &leaf);
+    assert_ne!(t, 0);
+    assert_eq!((ticks(cx, &root), ticks(cx, &format!("{root}/a"))), (t, t));
+
+    // Other things also notify the view: the publish result and the reset of the message rate.
+    // They must be done while the fade is still armed. Then only the fade task can notify.
+    wait(cx, "the publish result and the rate reset", |cx| {
+        nav.read_with(cx, |v, _| {
+            let sending = (0..v.store.list_len()).any(|i| {
+                matches!(
+                    v.store.list_row(i),
+                    Some(RowView::Message {
+                        status: Some(navigator_core::store::SendStatus::Sending),
+                        ..
+                    })
+                )
+            });
+            !sending && !v.rate.zero_pending
+        })
+    });
+    // The test clock runs faster than real time, so a timer armed before this wait could already
+    // have fired. The draw here arms it (again) for the rest of the real fresh time.
+    assert_eq!(
+        deadline(cx),
+        Some(t + 20),
+        "the fade timer waits for the fade tick"
+    );
+    // The timer itself wakes the view: no frame is forced until it did (a draw alone would also
+    // clear a stale deadline). The test clock runs faster than real time, so the wake can come
+    // early. Then the next draw arms the rest of the wait.
+    let notified = Rc::new(Cell::new(0u32));
+    let n = notified.clone();
+    let _watch = cx.update(|_, cx| cx.observe(&nav, move |_, _| n.set(n.get() + 1)));
+    wait(cx, "the fade timer to notify the view", |_| {
+        notified.get() > 0
+    });
+    // The wake clears the task. The draw after it arms the next deadline, or none.
+    wait(cx, "the fade", |cx| {
+        deadline(cx).is_none() && navigator_core::tick::now_tick() >= t + 20
+    });
+    assert!(super::fresh_until(t, 20).is_some_and(|d| navigator_core::tick::now_tick() >= d));
+    // Idle: no wake-up of the view after the last fade (the view notifies only for work). The
+    // last notify of the fade itself may still be in flight, so the count starts after it.
+    pass_time(cx, Duration::from_millis(500));
+    let wakes = Rc::new(Cell::new(0u32));
+    let w = wakes.clone();
+    let _sub = cx.update(|_, cx| cx.observe(&nav, move |_, _| w.set(w.get() + 1)));
+    pass_time(cx, Duration::from_millis(1500));
+    assert_eq!(wakes.get(), 0, "the view woke with no fresh row");
+    assert_eq!(deadline(cx), None);
+
+    // Off: the row stays in the default colour and no timer runs.
+    nav.update(cx, |v, cx| v.set_fresh_secs(0, cx));
+    publish(cx, &leaf, "two", false);
+    wait(cx, "the second message", |cx| ticks(cx, &leaf) > t);
+    assert_eq!(deadline(cx), None);
+
+    // The Messages view has no fade timer. The Tree view arms it again.
+    nav.update(cx, |v, cx| v.set_fresh_secs(20, cx));
+    assert!(deadline(cx).is_some());
+    nav.update(cx, |v, cx| {
+        v.view = View::Messages;
+        cx.notify();
+    });
+    assert_eq!(deadline(cx), None);
+    nav.update(cx, |v, cx| {
+        v.view = View::Tree;
+        cx.notify();
+    });
+    assert!(deadline(cx).is_some());
+
+    // The colour of a selected fresh row, with and without the list focus, meets the rule.
+    let ok = nav.update(cx, |v, cx| {
+        let theme = gpui_kit::component::Theme::global(cx).clone();
+        let colours = v.fresh_colours(&theme);
+        let [normal, _, focused, unfocused] = crate::themes::row_surfaces(&theme);
+        [
+            (super::fresh_pick(&colours, false, true), normal),
+            (super::fresh_pick(&colours, true, true), focused),
+            (super::fresh_pick(&colours, true, false), unfocused),
+        ]
+        .into_iter()
+        .all(|(fg, s)| super::contrast(fg, s.bg) >= crate::themes::FRESH_MIN_CONTRAST)
+    });
+    assert!(ok, "a fresh colour is below the contrast rule");
+
+    // Clear: the new store has no fresh row, so the timer is gone at once.
+    nav.update(cx, |v, cx| v.clear_messages(true, cx));
+    assert!(nav.read_with(cx, |v, _| v.fade.is_none()));
+    assert_eq!(deadline(cx), None);
 }

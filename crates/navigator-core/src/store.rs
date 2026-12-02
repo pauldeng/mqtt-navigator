@@ -278,6 +278,9 @@ pub struct NodeView<'a> {
     pub has_children: bool,
     /// With a tree filter: the node shows its visible children (the filter opens them).
     pub expanded: bool,
+    /// Tick (see `tick`) of the last message on this topic or below it. 0: none. Paused: the value
+    /// at the time of the snapshot.
+    pub fresh: u32,
     /// Messages received on this exact topic. Paused: the value at the time of the snapshot.
     pub msg_count: u64,
     /// Messages received on this topic and all topics below it. Paused: as `msg_count`.
@@ -352,6 +355,8 @@ struct Node {
     /// Receive sequence of the last message. It is the key in `TopicStore::touch` while the node
     /// is a leaf. 0: no message yet.
     touch: u64,
+    /// Tick of the last message on this topic or below it (see `NodeView::fresh`).
+    fresh: u32,
 }
 
 /// A retained message that the broker is known to keep.
@@ -661,6 +666,7 @@ const T_OPEN: u8 = 4;
 
 /// What the tree shows while paused, for one node.
 struct SnapEntry {
+    fresh: u32,
     msg_count: u64,
     subtree_msgs: u64,
     subtree_topics: u32,
@@ -925,6 +931,7 @@ impl TopicStore {
             props,
             received_at,
             protocol,
+            fresh_tick,
             ..
         } = msg;
 
@@ -1014,6 +1021,7 @@ impl TopicStore {
                 generation: 0,
                 live: true,
                 touch: 0,
+                fresh: 0,
             });
             self.node_bytes += node_cost(name.len(), end);
             match leaf {
@@ -1132,12 +1140,15 @@ impl TopicStore {
             }
         }
 
-        // Counts: this node and all ancestors.
-        self.nodes[id.ix()].subtree_msgs += 1;
-        let mut up = self.nodes[id.ix()].parent;
+        // Counts and the fresh tick: this node and all ancestors.
+        let leaf = &mut self.nodes[id.ix()];
+        leaf.subtree_msgs += 1;
+        leaf.fresh = leaf.fresh.max(fresh_tick);
+        let mut up = leaf.parent;
         while let Some(p) = up {
             let n = &mut self.nodes[p.ix()];
             n.subtree_msgs += 1;
+            n.fresh = n.fresh.max(fresh_tick);
             if first {
                 n.subtree_topics += 1;
             }
@@ -1503,6 +1514,7 @@ impl TopicStore {
             depth: n.depth,
             has_children,
             expanded,
+            fresh: snap.map_or(n.fresh, |s| s.fresh),
             msg_count: snap.map_or(n.msg_count, |s| s.msg_count),
             subtree_msgs: snap.map_or(n.subtree_msgs, |s| s.subtree_msgs),
             subtree_topics: snap.map_or(n.subtree_topics, |s| s.subtree_topics),
@@ -2120,6 +2132,7 @@ impl TopicStore {
                 generation: n.generation.wrapping_add(1),
                 live: false,
                 touch: 0,
+                fresh: 0,
             };
             self.node_bytes -= node_cost(name.len(), topic.len());
             self.free.push(id.idx);
@@ -2468,6 +2481,7 @@ impl TopicStore {
                     crate::decode::preview(&m.payload, SNAPSHOT_PREVIEW_BYTES).into()
                 });
                 let entry = SnapEntry {
+                    fresh: node.fresh,
                     msg_count: node.msg_count,
                     subtree_msgs: node.subtree_msgs,
                     subtree_topics: node.subtree_topics,
@@ -2535,6 +2549,7 @@ mod tests {
             received_at: SystemTime::UNIX_EPOCH,
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         }
     }
 
@@ -4299,6 +4314,41 @@ mod tests {
         assert_eq!(s.node(ab).msg_count, 2);
         assert_eq!(s.snap_bytes, 0);
         audit(&s);
+    }
+
+    #[test]
+    fn fresh_marks_the_topic_and_its_parents_only() {
+        let at = |t: &str, tick: u32| Incoming {
+            fresh_tick: tick,
+            ..msg(t, b"x")
+        };
+        let mut s = TopicStore::new(big());
+        for t in ["a/b/c", "a/b/d", "a/b/c/e"] {
+            s.insert(at(t, 4));
+        }
+        s.insert(at("a/b/c", 10));
+        let f = |s: &TopicStore, t: &str| s.node(s.find(t).expect("topic")).fresh;
+        assert_eq!(
+            ["a", "a/b", "a/b/c"].map(|t| f(&s, t)),
+            [10, 10, 10],
+            "the topic and its parents"
+        );
+        assert_eq!(f(&s, "a/b/d"), 4, "a sibling keeps its tick");
+        assert_eq!(f(&s, "a/b/c/e"), 4, "a child keeps its tick");
+        // An older tick (a message that waited in the queue) never lowers the value.
+        s.insert(at("a/b/d", 6));
+        assert_eq!((f(&s, "a/b"), f(&s, "a/b/d")), (10, 6));
+        // The paused snapshot copies the tick with the counts.
+        let a = s.find("a").expect("a");
+        s.set_expanded(a, true);
+        s.set_expanded(s.find("a/b").expect("a/b"), true);
+        s.set_paused(true);
+        drain(&mut s);
+        s.insert(at("a/b/d", 20));
+        assert_eq!(f(&s, "a/b/d"), 6, "frozen with the counts");
+        assert_eq!(f(&s, "a"), 10);
+        s.set_paused(false);
+        assert_eq!(f(&s, "a/b/d"), 20);
     }
 
     #[test]

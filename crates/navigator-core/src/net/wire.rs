@@ -954,6 +954,7 @@ fn incoming_v3(generation: u64, p: &v3::codec::Publish, payload: &NtexBytes) -> 
         props: MsgProps::default(),
         protocol: Protocol::V311,
         seq: 0,
+        fresh_tick: 0,
         received_at: std::time::SystemTime::now(),
     }
 }
@@ -988,6 +989,7 @@ fn incoming(generation: u64, p: &v5::codec::Publish, payload: &NtexBytes) -> Inc
         },
         protocol: Protocol::V5,
         seq: 0,
+        fresh_tick: 0,
         received_at: std::time::SystemTime::now(),
     }
 }
