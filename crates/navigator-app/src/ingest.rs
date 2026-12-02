@@ -129,6 +129,7 @@ pub fn run(
 ) -> Timing {
     let ingest_end = start + plan.ingest;
     let mut t = Timing::default();
+    store.begin_batch();
     while pull(store) {
         t.messages += 1;
         if Instant::now() >= ingest_end {

@@ -3470,8 +3470,9 @@ fn the_fade_timer_replaces_keeps_and_drops_its_task(cx: &mut TestAppContext) {
     let fresh = navigator_core::tick::now_tick();
     nav.update(cx, |v, cx| {
         for i in 0..80 {
-            // The last name sorts last: its row is below the window at first.
-            let (topic, fresh_tick) = if i == 79 {
+            // The oldest topic is last in the default order (new topics at the top): its row
+            // is below the window at first.
+            let (topic, fresh_tick) = if i == 0 {
                 ("zzz".to_owned(), fresh)
             } else {
                 (format!("t{i:02}"), 0)

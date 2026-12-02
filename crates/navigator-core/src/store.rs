@@ -38,6 +38,7 @@
 //! - [`TopicStore::set_paused`] freezes both views. Ingest continues inside the budget. The
 //!   snapshot of the tree is built in slices by `work`.
 
+use std::cmp::Ordering;
 use std::collections::btree_map::Values;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Bound;
@@ -45,6 +46,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{Incoming, MsgProps, Qos};
 use crate::net::Protocol;
@@ -106,6 +108,72 @@ impl NodeId {
         Self { idx, generation: 0 }
     }
 }
+
+/// The order of the sibling topics in the Tree. It applies at every level.
+///
+/// The keys of these orders never change after a node exists, so a new node has a fixed place.
+/// To add an order, add one arm to `sibling_cmp`, one to `children_in` and one to `next_child`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeSort {
+    /// The newest topic first (the order in which the topics were made, reversed).
+    #[default]
+    NewAtTop,
+    /// The oldest topic first.
+    NewAtBottom,
+    /// Name, A to Z (byte order).
+    NameAsc,
+    /// Name, Z to A.
+    NameDesc,
+}
+
+impl TreeSort {
+    /// Where sibling `a` goes, compared with sibling `b`, in this order.
+    fn sibling_cmp(self, a: &Node, b: &Node) -> Ordering {
+        match self {
+            Self::NameAsc => a.name.cmp(&b.name),
+            Self::NameDesc => b.name.cmp(&a.name),
+            Self::NewAtBottom => a.born.cmp(&b.born),
+            Self::NewAtTop => b.born.cmp(&a.born),
+        }
+    }
+}
+
+/// The siblings of one parent, in one order (see `TopicStore::children_in`).
+enum Children<'a> {
+    Name(Values<'a, Box<str>, NodeId>),
+    NameRev(std::iter::Rev<Values<'a, Box<str>, NodeId>>),
+    /// The arrival list from slot `at`, forward or backward.
+    Arrival {
+        store: &'a TopicStore,
+        at: u32,
+        back: bool,
+    },
+}
+
+impl Iterator for Children<'_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<NodeId> {
+        match self {
+            Self::Name(it) => it.next().copied(),
+            Self::NameRev(it) => it.next().copied(),
+            Self::Arrival { store, at, back } => {
+                let id = store.id_of(*at)?;
+                let n = &store.nodes[id.ix()];
+                *at = if *back { n.prev } else { n.next };
+                Some(id)
+            }
+        }
+    }
+}
+
+/// No node: the end of a sibling list.
+const NIL: u32 = u32::MAX;
+
+/// Bytes that the arrival list and `born` add to a node (`born`, `prev`, `next`, `head`, `tail`).
+/// The store charges them for each arena slot that has no live node.
+const NODE_NEW_BYTES: usize = size_of::<u64>() + 4 * size_of::<u32>();
 
 /// Identity of one row of the message list. Never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -357,6 +425,15 @@ struct Node {
     touch: u64,
     /// Tick of the last message on this topic or below it (see `NodeView::fresh`).
     fresh: u32,
+    /// Receive sequence of the message that made this node. An inner level gets the sequence of
+    /// the message that made it. Siblings never share it.
+    born: u64,
+    /// The arrival list: the siblings in the order of `born`. Slot indexes, `NIL` for none.
+    prev: u32,
+    next: u32,
+    /// The first and the last child in the arrival list.
+    head: u32,
+    tail: u32,
 }
 
 /// A retained message that the broker is known to keep.
@@ -663,6 +740,10 @@ const T_MATCH: u8 = 1;
 const T_VISIBLE: u8 = 2;
 /// The node has a match below it. The filter shows such a node open.
 const T_OPEN: u8 = 4;
+/// Paused: the same as `T_VISIBLE` and `T_OPEN`, but a match made after the pause (a `born`
+/// above `born_cutoff`) does not count. The snapshot reads these two bits.
+const T_SNAP_VISIBLE: u8 = 8;
+const T_SNAP_OPEN: u8 = 16;
 
 /// What the tree shows while paused, for one node.
 struct SnapEntry {
@@ -676,14 +757,12 @@ struct SnapEntry {
 /// Charge of one entry of the frozen tree: the row id, the map entry and the entry itself.
 const SNAP_OVERHEAD: usize = size_of::<SnapEntry>() + 3 * size_of::<NodeId>() + 32;
 
-/// A resumable walk over the tree (depth first, children a-z) that builds the frozen tree view.
+/// A resumable walk over the tree (depth first, siblings in the active order) that builds the frozen tree view.
 struct SnapJob {
     /// One frame for each open level: the parent and the last child that the walk handled.
-    /// A child is found again by its name, so new nodes can arrive between two steps.
+    /// A child is found again by its name or by its arrival link, so new nodes can arrive between
+    /// two steps.
     stack: Vec<SnapFrame>,
-    /// Nodes with an index at or above this one were created after the pause. The snapshot
-    /// does not show them.
-    node_limit: usize,
 }
 
 struct SnapFrame {
@@ -695,7 +774,7 @@ pub struct TopicStore {
     limits: Limits,
     /// Arena of slots. A `NodeId` is a slot and its generation. A free slot has `live == false`.
     nodes: Vec<Node>,
-    /// Free slots (indexes). Not used while paused (see `alloc`).
+    /// Free slots (indexes).
     free: Vec<u32>,
     /// Nodes that are not free.
     live_nodes: usize,
@@ -718,6 +797,17 @@ pub struct TopicStore {
     /// Visible nodes in display order. Valid only when `rows_dirty` is false.
     rows: Vec<NodeId>,
     rows_dirty: bool,
+    /// The order of the siblings in `rows` and in the walks.
+    sort: TreeSort,
+    /// Paused: the order that starts at Resume.
+    pending_sort: Option<TreeSort>,
+    /// The first and the last root in the arrival list.
+    root_head: u32,
+    root_tail: u32,
+    /// Rows that the splices moved since the last batch or rebuild (see `shift_ok`).
+    shifted: usize,
+    /// Full walks of the rows. For tests and measures.
+    walks: u64,
     /// Nodes with a non-empty latest value, oldest first. Key is the receive sequence.
     order: BTreeMap<u64, NodeId>,
     /// History entries of all nodes, oldest first. The oldest entry is the front of a ring.
@@ -771,6 +861,9 @@ pub struct TopicStore {
     paused: bool,
     /// Paused: ids below this one are in the frozen list.
     cutoff: u64,
+    /// Paused: nodes with a `born` above this one were made after the pause. The snapshot does
+    /// not show them.
+    born_cutoff: u64,
     paused_new: u64,
     /// The view watches the new rows (Follow is off). `watched_new` counts them.
     watch_new: bool,
@@ -820,6 +913,12 @@ impl TopicStore {
             roots: BTreeMap::new(),
             rows: Vec::new(),
             rows_dirty: false,
+            sort: TreeSort::default(),
+            pending_sort: None,
+            root_head: NIL,
+            root_tail: NIL,
+            shifted: 0,
+            walks: 0,
             order: BTreeMap::new(),
             hist_order: BTreeMap::new(),
             seq: 0,
@@ -848,6 +947,7 @@ impl TopicStore {
             tree_cursor: 0,
             paused: false,
             cutoff: 0,
+            born_cutoff: 0,
             paused_new: 0,
             watch_new: false,
             watched_new: 0,
@@ -884,6 +984,9 @@ impl TopicStore {
         fresh.subs = std::mem::take(&mut self.subs);
         fresh.sub_rev = self.sub_rev.wrapping_add(1).max(1);
         fresh.epoch = self.epoch + 1;
+        // The pause ends here, so a waiting order applies now.
+        fresh.sort = self.pending_sort.take().unwrap_or(self.sort);
+        fresh.born_cutoff = self.seq;
         std::mem::replace(self, fresh)
     }
 
@@ -900,12 +1003,16 @@ impl TopicStore {
         let pending = std::mem::take(&mut self.pending_retained);
         let sent = std::mem::take(&mut self.sent_retained);
         let paused = self.paused;
+        let (sort, pending_sort) = (self.sort, self.pending_sort);
         let old = self.take();
         self.pending_retained = pending;
         self.sent_retained = sent;
         if paused {
             self.paused = true;
             self.cutoff = self.next_row;
+            // Clear keeps the active order and the waiting order.
+            self.sort = sort;
+            self.pending_sort = pending_sort;
         }
         old
     }
@@ -959,6 +1066,15 @@ impl TopicStore {
             (n + 1, b + node_cost(part.len(), prefix_end(&topic, part)))
         });
 
+        // The arena can grow. Its new slots cost `NODE_NEW_BYTES` each, until a node uses them.
+        // A new node pays these bytes in its cost, and its slot stops being a spare one.
+        let growth = if new_nodes > 0 {
+            (self.arena_cap_after(new_nodes) - self.nodes.capacity()) * NODE_NEW_BYTES
+        } else {
+            0
+        };
+        let used_delta = new_node_bytes + growth - new_nodes * NODE_NEW_BYTES;
+
         // Admission: compute the full cost before any change.
         let original_size = payload.len();
         let stored_len = original_size.min(self.limits.latest_payload_max);
@@ -981,7 +1097,7 @@ impl TopicStore {
         let own = existing.map_or(0, |id| {
             self.nodes[id.ix()].latest.as_ref().map_or(0, msg_cost)
         });
-        if self.used() + new_node_bytes + cost > self.hard_limit() + own {
+        if self.used() + used_delta + cost > self.hard_limit() + own {
             self.drops += 1;
             return Insert::Dropped;
         }
@@ -990,7 +1106,11 @@ impl TopicStore {
         if let Some(id) = existing {
             self.release(id);
         }
-        debug_assert!(self.used() + new_node_bytes + cost <= self.hard_limit());
+        debug_assert!(self.used() + used_delta + cost <= self.hard_limit());
+        if growth > 0 {
+            let cap = self.arena_cap_after(new_nodes);
+            self.nodes.reserve_exact(cap - self.nodes.len());
+        }
 
         // Create the missing nodes.
         let mut leaf = parent;
@@ -1022,6 +1142,11 @@ impl TopicStore {
                 live: true,
                 touch: 0,
                 fresh: 0,
+                born: self.seq + 1,
+                prev: NIL,
+                next: NIL,
+                head: NIL,
+                tail: NIL,
             });
             self.node_bytes += node_cost(name.len(), end);
             match leaf {
@@ -1035,6 +1160,7 @@ impl TopicStore {
                     pn.children.insert(name.into(), id)
                 }
             };
+            self.link_tail(leaf, id);
             // Only the first new node can show up in the rows: the others are below a new
             // (collapsed) node. With a tree filter, `tree_test` decides.
             if i == 0 && !self.tf.active && !self.rows_dirty && self.children_shown(parent) {
@@ -1363,7 +1489,7 @@ impl TopicStore {
     // Tree view
     // ---------------------------------------------------------------------------------------
 
-    /// Visible rows in display order (depth first, children a–z).
+    /// Visible rows in display order (depth first, siblings in the active order).
     ///
     /// - Live, no tree filter: only the rows below expanded nodes.
     /// - Live, with a tree filter: the matches and their ancestors. The filter opens the
@@ -1373,6 +1499,8 @@ impl TopicStore {
     ///
     /// Rebuilds the list only if the structure, the expansion or a filter changed.
     pub fn rows(&mut self) -> &[NodeId] {
+        // Each read is a frame: the shift count of the splices starts again (see `shift_ok`).
+        self.shifted = 0;
         if self.paused && self.snap_job.is_none() {
             return &self.snap_rows;
         }
@@ -1381,10 +1509,13 @@ impl TopicStore {
 
     fn live_rows(&mut self) -> &[NodeId] {
         if self.rows_dirty {
-            // Only a tree filter (or a structure change that the splice cannot handle) gets
-            // here. This is one walk for any number of changes since the last call.
+            // Only a tree filter, a sort change, a long batch of splices (see `shift_ok`) or a
+            // structure change that the splice cannot handle gets here. This is one walk for any
+            // number of changes since the last call.
             self.rows = self.rebuild_rows();
             self.rows_dirty = false;
+            self.shifted = 0;
+            self.walks += 1;
         }
         &self.rows
     }
@@ -1392,18 +1523,18 @@ impl TopicStore {
     /// The visible rows, built from the tree: O(visible rows).
     fn rebuild_rows(&self) -> Vec<NodeId> {
         let mut rows = Vec::with_capacity(self.rows.len());
-        self.walk_rows(self.roots.values(), &mut rows);
+        self.walk_rows(self.children_in(self.sort, None), &mut rows);
         rows
     }
 
     /// Adds the visible rows below one list of siblings, depth first.
-    fn walk_rows(&self, first: Values<'_, Box<str>, NodeId>, rows: &mut Vec<NodeId>) {
+    fn walk_rows(&self, first: Children<'_>, rows: &mut Vec<NodeId>) {
         let filtered = self.tf.active;
         let flag = |id: NodeId| self.tree_flags.get(id.ix()).copied().unwrap_or(0);
         let mut stack = vec![first];
         while let Some(it) = stack.last_mut() {
             match it.next() {
-                Some(&id) => {
+                Some(id) => {
                     if filtered && flag(id) & T_VISIBLE == 0 {
                         continue;
                     }
@@ -1415,7 +1546,7 @@ impl TopicStore {
                         n.expanded
                     };
                     if open {
-                        stack.push(n.children.values());
+                        stack.push(self.children_in(self.sort, Some(id)));
                     }
                 }
                 None => {
@@ -1423,6 +1554,117 @@ impl TopicStore {
                 }
             }
         }
+    }
+
+    /// The children of `parent` (`None`: the root) in the order `order`. Every walk of the
+    /// tree uses this, so an expanded branch has the same order as a rebuild.
+    fn children_in(&self, order: TreeSort, parent: Option<NodeId>) -> Children<'_> {
+        let map = self.children_of(parent);
+        let (head, tail) = match parent {
+            None => (self.root_head, self.root_tail),
+            Some(p) => (self.nodes[p.ix()].head, self.nodes[p.ix()].tail),
+        };
+        match order {
+            TreeSort::NameAsc => Children::Name(map.values()),
+            TreeSort::NameDesc => Children::NameRev(map.values().rev()),
+            TreeSort::NewAtBottom => Children::Arrival {
+                store: self,
+                at: head,
+                back: false,
+            },
+            TreeSort::NewAtTop => Children::Arrival {
+                store: self,
+                at: tail,
+                back: true,
+            },
+        }
+    }
+
+    /// The id of the node in slot `idx`, or `None` for `NIL`.
+    fn id_of(&self, idx: u32) -> Option<NodeId> {
+        (idx != NIL).then(|| NodeId {
+            idx,
+            generation: self.nodes[idx as usize].generation,
+        })
+    }
+
+    fn set_ends(&mut self, parent: Option<NodeId>, head: Option<u32>, tail: Option<u32>) {
+        let (h, t) = match parent {
+            None => (&mut self.root_head, &mut self.root_tail),
+            Some(p) => {
+                let n = &mut self.nodes[p.ix()];
+                (&mut n.head, &mut n.tail)
+            }
+        };
+        if let Some(v) = head {
+            *h = v;
+        }
+        if let Some(v) = tail {
+            *t = v;
+        }
+    }
+
+    /// Appends a new node to the arrival list of its siblings: O(1).
+    fn link_tail(&mut self, parent: Option<NodeId>, id: NodeId) {
+        let tail = match parent {
+            None => self.root_tail,
+            Some(p) => self.nodes[p.ix()].tail,
+        };
+        let n = &mut self.nodes[id.ix()];
+        (n.prev, n.next) = (tail, NIL);
+        if tail == NIL {
+            self.set_ends(parent, Some(id.idx), Some(id.idx));
+        } else {
+            self.nodes[tail as usize].next = id.idx;
+            self.set_ends(parent, None, Some(id.idx));
+        }
+    }
+
+    /// Takes a node out of the arrival list of its siblings: O(1).
+    fn unlink(&mut self, parent: Option<NodeId>, id: NodeId) {
+        let (prev, next) = (self.nodes[id.ix()].prev, self.nodes[id.ix()].next);
+        if prev == NIL {
+            self.set_ends(parent, Some(next), None);
+        } else {
+            self.nodes[prev as usize].next = next;
+        }
+        if next == NIL {
+            self.set_ends(parent, None, Some(prev));
+        } else {
+            self.nodes[next as usize].prev = prev;
+        }
+    }
+
+    /// The arena capacity after `new_nodes` more nodes: free slots first, then pushes. It is the
+    /// capacity that `insert` reserves, so the charge of the growth is known before it happens.
+    fn arena_cap_after(&self, new_nodes: usize) -> usize {
+        let cap = self.nodes.capacity();
+        let need = self.nodes.len() + new_nodes.saturating_sub(self.free.len());
+        if need <= cap { cap } else { need.max(cap * 2) }
+    }
+
+    /// The bytes of `born` and the arrival links in the arena slots that have no live node. A
+    /// live node pays them in `NODE_OVERHEAD`.
+    fn slack_bytes(&self) -> usize {
+        (self.nodes.capacity() - self.live_nodes) * NODE_NEW_BYTES
+    }
+
+    /// Starts a merge batch. The count of rows that the splices moved starts again (see
+    /// `shift_ok`). The app calls it at the start of each ingest allocation.
+    pub fn begin_batch(&mut self) {
+        self.shifted = 0;
+    }
+
+    /// A splice of the rows moves `moved` rows (a memmove of 8 bytes each). Returns false when
+    /// the batch has moved more rows than there are rows: then the rows are dirty, and the next
+    /// `rows` does one rebuild walk instead. So a batch costs at most about 2 x O(visible rows).
+    fn shift_ok(&mut self, moved: usize) -> bool {
+        self.shifted += moved;
+        if self.shifted > self.rows.len() {
+            self.rows_dirty = true;
+            return false;
+        }
+        true
     }
 
     /// True if the children of `parent` (`None`: the root) are on screen when `parent` is
@@ -1439,21 +1681,47 @@ impl TopicStore {
         true
     }
 
+    /// Where row `a` goes, compared with row `b`, in the active order. The first level where
+    /// the two paths differ decides, with the comparison of the siblings. A parent goes before
+    /// its descendants, in every order.
+    fn row_cmp(&self, a: NodeId, b: NodeId) -> Ordering {
+        let (mut x, mut y) = (a, b);
+        let (da, db) = (self.nodes[a.ix()].depth, self.nodes[b.ix()].depth);
+        for _ in db..da {
+            x = self.nodes[x.ix()].parent.unwrap_or(x);
+        }
+        for _ in da..db {
+            y = self.nodes[y.ix()].parent.unwrap_or(y);
+        }
+        if x == y {
+            return da.cmp(&db);
+        }
+        loop {
+            let (px, py) = (self.nodes[x.ix()].parent, self.nodes[y.ix()].parent);
+            match (px, py) {
+                (Some(p), Some(q)) if p != q => (x, y) = (p, q),
+                _ => break,
+            }
+        }
+        self.sort
+            .sibling_cmp(&self.nodes[x.ix()], &self.nodes[y.ix()])
+    }
+
     /// Place of a node in `rows`, or the place where it would go. The rows are sorted by path,
-    /// level by level (depth first, children a-z), so this is a binary search.
+    /// level by level (depth first, siblings in the active order), so this is a binary search.
     fn row_place(&self, id: NodeId) -> Result<usize, usize> {
-        let topic = &*self.nodes[id.ix()].topic;
-        self.rows.binary_search_by(|r| {
-            let t = &*self.nodes[r.ix()].topic;
-            t.split('/').cmp(topic.split('/'))
-        })
+        self.rows.binary_search_by(|r| self.row_cmp(*r, id))
     }
 
     /// Puts a new node into `rows` (no tree filter, `rows` is not dirty, its parent shows its
     /// children). O(log V) to find the place, and one memmove.
     fn splice_new_row(&mut self, id: NodeId) {
         match self.row_place(id) {
-            Err(at) => self.rows.insert(at, id),
+            Err(at) => {
+                if self.shift_ok(self.rows.len() - at) {
+                    self.rows.insert(at, id);
+                }
+            }
             Ok(_) => self.rows_dirty = true, // cannot happen: the node is new
         }
     }
@@ -1462,27 +1730,58 @@ impl TopicStore {
     /// Costs the size of the changed part, and one memmove.
     fn splice_toggle(&mut self, id: NodeId) {
         let n = &self.nodes[id.ix()];
-        if !self.children_shown(n.parent) {
+        let (expanded, depth, parent) = (n.expanded, n.depth, n.parent);
+        if !self.children_shown(parent) {
             return; // the node is not on screen, so its rows do not change
         }
         let Ok(at) = self.row_place(id) else {
             self.rows_dirty = true; // cannot happen: a shown node has a row
             return;
         };
-        if n.expanded {
-            let mut below = Vec::new();
-            self.walk_rows(n.children.values(), &mut below);
-            self.rows.splice(at + 1..at + 1, below);
+        if expanded {
+            if self.shift_ok(self.rows.len() - at - 1) {
+                let mut below = Vec::new();
+                self.walk_rows(self.children_in(self.sort, Some(id)), &mut below);
+                self.rows.splice(at + 1..at + 1, below);
+            }
         } else {
-            let depth = n.depth;
             let end = at
                 + 1
                 + self.rows[at + 1..]
                     .iter()
                     .take_while(|r| self.nodes[r.ix()].depth > depth)
                     .count();
-            self.rows.drain(at + 1..end);
+            if self.shift_ok(self.rows.len() - end) {
+                self.rows.drain(at + 1..end);
+            }
         }
+    }
+
+    /// Sets the order of the siblings in the Tree. The rows rebuild in one walk (at the next
+    /// `rows`), so the rows and the comparison of the splices always agree. Paused: the order
+    /// waits for Resume (see [`TopicStore::pending_tree_sort`]), so the frozen tree does not
+    /// move.
+    pub fn set_tree_sort(&mut self, order: TreeSort) {
+        if self.paused {
+            self.pending_sort = (order != self.sort).then_some(order);
+            return;
+        }
+        self.pending_sort = None;
+        if order != self.sort {
+            self.sort = order;
+            self.rows_dirty = true;
+        }
+    }
+
+    /// The order of the siblings in the Tree now.
+    pub fn tree_sort(&self) -> TreeSort {
+        self.sort
+    }
+
+    /// Paused: the order that starts at Resume, if the user chose another one. The menu shows
+    /// it with "(at Resume)".
+    pub fn pending_tree_sort(&self) -> Option<TreeSort> {
+        self.pending_sort
     }
 
     /// View of one node. `id` must come from this store since the last `clear`, or this panics.
@@ -1496,14 +1795,18 @@ impl TopicStore {
     /// snapshot (if the node is in it).
     pub fn get(&self, id: NodeId) -> Option<NodeView<'_>> {
         let n = self.live(id)?;
-        let snap = if self.paused && self.snap_job.is_none() {
-            self.snap.get(&id)
-        } else {
-            None
-        };
+        let frozen = self.paused && self.snap_job.is_none();
+        let snap = if frozen { self.snap.get(&id) } else { None };
         let (has_children, expanded) = if self.tf.active {
-            let open = self.tree_flags.get(id.ix()).copied().unwrap_or(0) & T_OPEN != 0;
+            // The frozen tree reads the flags of the snapshot (see `T_SNAP_OPEN`).
+            let bit = if frozen { T_SNAP_OPEN } else { T_OPEN };
+            let open = self.tree_flags.get(id.ix()).copied().unwrap_or(0) & bit != 0;
             (open, open)
+        } else if frozen {
+            // The arrival head is the oldest child. A node with only newer children is a leaf
+            // in the frozen tree.
+            let has = n.head != NIL && self.nodes[n.head as usize].born <= self.born_cutoff;
+            (has, has && n.expanded)
         } else {
             (!n.children.is_empty(), n.expanded)
         };
@@ -1557,7 +1860,7 @@ impl TopicStore {
                 self.splice_toggle(id);
             }
             if self.paused {
-                self.start_snapshot();
+                self.reset_snapshot_walk();
             }
         }
     }
@@ -1667,7 +1970,8 @@ impl TopicStore {
 
     /// Sets the list filter. A new filter starts a rebuild (see `work`). Until the rebuild is
     /// complete, the view shows the matches among the newest rows. The filter generation changes.
-    /// While paused, the pause starts again from now (see `set_paused`).
+    /// While paused, the list cutoff moves to now. The frozen tree keeps the topics of the pause
+    /// (see `set_paused`).
     pub fn set_list_filter(&mut self, filter: ListFilter) {
         if filter == self.lf.filter {
             return;
@@ -1687,7 +1991,8 @@ impl TopicStore {
 
     /// Sets the tree filter. A new filter starts a rebuild (see `work`). Until the rebuild is
     /// complete, the tree shows the matches that the rebuild found. The filter generation
-    /// changes. While paused, the pause starts again from now.
+    /// changes. While paused, the list cutoff moves to now. The frozen tree keeps the topics of
+    /// the pause.
     pub fn set_tree_filter(&mut self, filter: TreeFilter) {
         if filter == self.tf.filter {
             return;
@@ -1830,7 +2135,7 @@ impl TopicStore {
         }
         self.paused = paused;
         if paused {
-            self.restart_baseline();
+            self.start_snapshot();
         } else {
             self.removed = Vec::new();
             self.snap_rows = Vec::new();
@@ -1839,6 +2144,9 @@ impl TopicStore {
             self.snap_job = None;
             self.rows_dirty = true;
             self.stuck_mem = false;
+            if let Some(order) = self.pending_sort.take() {
+                self.sort = order;
+            }
         }
     }
 
@@ -1923,13 +2231,11 @@ impl TopicStore {
     }
 
     /// Puts a node into a free slot, or into a new one. The generation of a reused slot was
-    /// raised when it was freed. While paused, free slots stay unused: the frozen tree knows the
-    /// nodes by their slot.
+    /// raised when it was freed. Paused too: the frozen tree knows a node by its slot and its
+    /// generation, and it skips a node with a `born` above the cutoff of the pause.
     fn alloc(&mut self, mut node: Node) -> NodeId {
         self.live_nodes += 1;
-        if !self.paused
-            && let Some(idx) = self.free.pop()
-        {
+        if let Some(idx) = self.free.pop() {
             node.generation = self.nodes[idx as usize].generation;
             let id = NodeId {
                 idx,
@@ -1981,7 +2287,10 @@ impl TopicStore {
 
     /// Charged bytes that the store cannot evict.
     fn fixed(&self) -> usize {
-        self.node_bytes + self.snap_bytes + self.removed.len() * size_of::<RowId>()
+        self.node_bytes
+            + self.slack_bytes()
+            + self.snap_bytes
+            + self.removed.len() * size_of::<RowId>()
     }
 
     /// Sets a new memory budget at once (clamped to [`BUDGET_MIN`]..=[`BUDGET_MAX`]) and returns
@@ -2085,6 +2394,7 @@ impl TopicStore {
     fn remove_leaf(&mut self, mut id: NodeId) {
         loop {
             let parent = self.nodes[id.ix()].parent;
+            self.unlink(parent, id);
             // The rows first: the place of the node is found by its path.
             let mut was_visible = false;
             if self.tf.active {
@@ -2094,7 +2404,9 @@ impl TopicStore {
             } else if !self.rows_dirty && self.children_shown(parent) {
                 match self.row_place(id) {
                     Ok(at) => {
-                        self.rows.remove(at);
+                        if self.shift_ok(self.rows.len() - at - 1) {
+                            self.rows.remove(at);
+                        }
                     }
                     Err(_) => self.rows_dirty = true,
                 }
@@ -2133,6 +2445,11 @@ impl TopicStore {
                 live: false,
                 touch: 0,
                 fresh: 0,
+                born: 0,
+                prev: NIL,
+                next: NIL,
+                head: NIL,
+                tail: NIL,
             };
             self.node_bytes -= node_cost(name.len(), topic.len());
             self.free.push(id.idx);
@@ -2151,18 +2468,24 @@ impl TopicStore {
                 up = n.parent;
             }
             // With a tree filter, an ancestor that was open only for this node closes again. The
-            // walk stops at the first ancestor that stays open.
+            // walk stops at the first ancestor that stays open. The open flag comes from the
+            // visible children only: an ancestor that matches by itself stays visible, with no
+            // chevron.
             // ponytail: the check scans the children of such an ancestor (it stops at the first
             // visible one). A very wide parent with no visible child is one long scan.
             let mut up = parent;
             while was_visible && let Some(a) = up {
                 let flags = self.tree_flags[a.ix()];
                 let n = &self.nodes[a.ix()];
-                let open = flags & T_MATCH != 0
-                    || n.children
-                        .values()
-                        .any(|c| self.tree_flags[c.ix()] & T_VISIBLE != 0);
+                let open = n
+                    .children
+                    .values()
+                    .any(|c| self.tree_flags[c.ix()] & T_VISIBLE != 0);
                 if open {
+                    break;
+                }
+                if flags & T_MATCH != 0 {
+                    self.tree_flags[a.ix()] = flags & !(T_OPEN | T_SNAP_OPEN);
                     break;
                 }
                 self.tree_flags[a.ix()] = 0;
@@ -2331,13 +2654,14 @@ impl TopicStore {
         }
     }
 
-    /// The pause starts again from now. The list and the tree take a new frozen state.
+    /// While paused: the list cutoff moves to now, and the frozen tree starts its walk again. The
+    /// tree keeps the topics of the pause (`born_cutoff` does not move).
     fn restart_baseline(&mut self) {
         if self.paused {
             self.cutoff = self.next_row;
             self.paused_new = 0;
             self.removed = Vec::new();
-            self.start_snapshot();
+            self.reset_snapshot_walk();
         }
     }
 
@@ -2381,7 +2705,7 @@ impl TopicStore {
         self.tree_cursor = end;
         if self.paused && end == self.nodes.len() && end > start {
             // The frozen tree takes the result of the rebuild once, when it is complete.
-            self.start_snapshot();
+            self.reset_snapshot_walk();
         }
         self.tree_tail()
     }
@@ -2410,11 +2734,38 @@ impl TopicStore {
             *f |= T_OPEN | T_VISIBLE;
             up = self.nodes[p.ix()].parent;
         }
+        // Paused: the snapshot counts only a match that is not newer than the pause. A newer
+        // match must not make its ancestors show. This walk has its own stop.
+        if self.paused && n.born <= self.born_cutoff {
+            self.tree_flags[id.ix()] |= T_SNAP_VISIBLE;
+            let mut up = n.parent;
+            while let Some(p) = up {
+                let f = &mut self.tree_flags[p.ix()];
+                if *f & T_SNAP_OPEN != 0 {
+                    break;
+                }
+                *f |= T_SNAP_OPEN | T_SNAP_VISIBLE;
+                up = self.nodes[p.ix()].parent;
+            }
+        }
         self.rows_dirty = true;
     }
 
-    /// Starts a new frozen tree view. The old one is dropped. `snap_step` builds the new one.
+    /// The pause starts: the tree freezes now. The cutoff is set once here, and it stays until
+    /// Resume. A restart of the walk (`reset_snapshot_walk`) keeps it.
     fn start_snapshot(&mut self) {
+        self.born_cutoff = self.seq;
+        // Every match so far is not newer than the cutoff.
+        for f in &mut self.tree_flags {
+            *f = (*f & (T_MATCH | T_VISIBLE | T_OPEN)) | ((*f & (T_VISIBLE | T_OPEN)) << 2);
+        }
+        self.restart_baseline();
+    }
+
+    /// Starts the snapshot walk again (an expansion, the end of a filter scan, a filter change).
+    /// The old frozen tree is dropped. `snap_step` builds the new one. The cutoff and the
+    /// `T_SNAP_*` flags stay, so a node made after the pause never shows.
+    fn reset_snapshot_walk(&mut self) {
         self.snap_rows = Vec::new();
         self.snap = HashMap::new();
         self.snap_bytes = 0;
@@ -2423,21 +2774,40 @@ impl TopicStore {
                 parent: None,
                 last: None,
             }],
-            node_limit: self.nodes.len(),
         });
     }
 
-    /// The child of `parent` after `last` (by name), or the first child if `last` is `None`.
+    /// The child of `parent` after `last` in the active order, or the first child if `last` is
+    /// `None`. In the arrival order that starts at the oldest topic, the walk ends at the first
+    /// topic that is newer than the pause: all the next ones are newer too.
     fn next_child(&self, parent: Option<NodeId>, last: Option<NodeId>) -> Option<NodeId> {
         let children = self.children_of(parent);
-        let id = match last {
-            None => children.values().next(),
-            Some(l) => children
-                .range::<str, _>((Bound::Excluded(&*self.nodes[l.ix()].name), Bound::Unbounded))
-                .next()
-                .map(|(_, id)| id),
+        let name_of = |l: NodeId| &*self.nodes[l.ix()].name;
+        let (head, tail) = match parent {
+            None => (self.root_head, self.root_tail),
+            Some(p) => (self.nodes[p.ix()].head, self.nodes[p.ix()].tail),
         };
-        id.copied()
+        match self.sort {
+            TreeSort::NameAsc => match last {
+                None => children.values().next().copied(),
+                Some(l) => children
+                    .range::<str, _>((Bound::Excluded(name_of(l)), Bound::Unbounded))
+                    .next()
+                    .map(|(_, id)| *id),
+            },
+            TreeSort::NameDesc => match last {
+                None => children.values().next_back().copied(),
+                Some(l) => children
+                    .range::<str, _>((Bound::Unbounded, Bound::Excluded(name_of(l))))
+                    .next_back()
+                    .map(|(_, id)| *id),
+            },
+            TreeSort::NewAtBottom => {
+                let id = self.id_of(last.map_or(head, |l| self.nodes[l.ix()].next));
+                id.filter(|id| self.nodes[id.ix()].born <= self.born_cutoff)
+            }
+            TreeSort::NewAtTop => self.id_of(last.map_or(tail, |l| self.nodes[l.ix()].prev)),
+        }
     }
 
     /// One step of the snapshot: at most `n` units. A unit is one visited node (visible or not),
@@ -2463,7 +2833,8 @@ impl TopicStore {
                 continue;
             };
             let flags = self.tree_flags.get(id.ix()).copied().unwrap_or(0);
-            let skip = id.ix() >= job.node_limit || (filtered && flags & T_VISIBLE == 0);
+            let skip = self.nodes[id.ix()].born > self.born_cutoff
+                || (filtered && flags & T_SNAP_VISIBLE == 0);
             let mut open = false;
             if !skip {
                 if self.snap_rows.len() >= SNAPSHOT_MAX_ROWS {
@@ -2472,7 +2843,7 @@ impl TopicStore {
                 }
                 let node = &self.nodes[id.ix()];
                 open = if filtered {
-                    flags & T_OPEN != 0
+                    flags & T_SNAP_OPEN != 0
                 } else {
                     node.expanded
                 };
@@ -2759,6 +3130,35 @@ mod tests {
                 "spliced rows equal a full rebuild"
             );
         }
+        // The arrival lists: each one has all the live children of its parent, in the order of
+        // `born`, with consistent links in both directions.
+        let parents =
+            std::iter::once(None).chain(s.nodes.iter().enumerate().filter_map(|(i, n)| {
+                n.live.then_some(Some(NodeId {
+                    idx: i as u32,
+                    generation: n.generation,
+                }))
+            }));
+        for parent in parents {
+            let (head, tail) = match parent {
+                None => (s.root_head, s.root_tail),
+                Some(p) => (s.nodes[p.ix()].head, s.nodes[p.ix()].tail),
+            };
+            let mut seen = Vec::new();
+            let (mut at, mut prev) = (head, NIL);
+            while at != NIL {
+                let n = &s.nodes[at as usize];
+                assert!(n.live && n.parent == parent && n.prev == prev, "list link");
+                assert!(seen.last().is_none_or(|b| *b < n.born), "born rises");
+                seen.push(n.born);
+                (prev, at) = (at, n.next);
+            }
+            assert_eq!(prev, tail, "tail");
+            assert_eq!(seen.len(), s.children_of(parent).len(), "all children");
+        }
+        for n in s.nodes.iter().filter(|n| n.live) {
+            assert!(n.born >= 1 && n.born <= s.seq);
+        }
         assert_eq!(s.live_nodes, live_count);
         assert_eq!(
             s.touch.len(),
@@ -2856,8 +3256,9 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(&s.tree_flags[..c], &want[..]);
-            assert!(s.tree_flags[c..].iter().all(|&f| f == 0));
+            let live_bits: Vec<u8> = s.tree_flags.iter().map(|f| f & 7).collect();
+            assert_eq!(&live_bits[..c], &want[..]);
+            assert!(live_bits[c..].iter().all(|&f| f == 0));
         } else {
             assert!(s.tree_flags.is_empty());
         }
@@ -2874,7 +3275,9 @@ mod tests {
         assert!(s.removed.iter().is_sorted());
         assert!(s.removed.iter().all(|id| id.0 < front && id.0 < s.cutoff));
 
-        let total = nodes + latest + hist + list + snap + s.removed.len() * size_of::<RowId>();
+        let slack = (s.nodes.capacity() - live_count) * NODE_NEW_BYTES;
+        let total =
+            nodes + slack + latest + hist + list + snap + s.removed.len() * size_of::<RowId>();
         assert_eq!(s.stats().used_bytes, total);
         assert!(total <= s.hard_limit(), "over the hard ceiling");
         assert!(s.node_bytes <= lim.node_budget);
@@ -2941,6 +3344,7 @@ mod tests {
     #[test]
     fn rows_sorted_and_follow_expansion() {
         let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
         for t in ["b/y", "a/z", "a/b", "c"] {
             s.insert(msg(t, b"x"));
         }
@@ -2974,6 +3378,7 @@ mod tests {
     #[test]
     fn empty_levels_and_dollar_topics() {
         let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
         let ab = stored(s.insert(msg("a//b", b"1")));
         let la = stored(s.insert(msg("/a", b"2")));
         stored(s.insert(msg("$SYS/broker/uptime", b"3")));
@@ -3008,7 +3413,10 @@ mod tests {
         assert!(m.truncated);
         assert_eq!(m.original_size, 10);
         assert_ne!(m.payload.as_ptr(), long.as_ptr(), "must be a copy");
-        assert_eq!(s.stats().used_bytes, root_cost("t") + per_msg(4));
+        assert_eq!(
+            s.stats().used_bytes,
+            root_cost("t") + per_msg(4) + s.slack_bytes()
+        );
 
         // Exactly at the limit: kept as is, same buffer in all three places.
         let exact = Bytes::from_static(b"abcd");
@@ -3951,6 +4359,7 @@ mod tests {
     #[test]
     fn tree_filter_keeps_ancestors_and_opens_them() {
         let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
         for t in [
             "factory/line1/temp",
             "factory/line1/speed",
@@ -4267,6 +4676,7 @@ mod tests {
     #[test]
     fn pause_snapshot_of_the_tree() {
         let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
         for t in ["a/b", "a/c", "z"] {
             s.insert(msg(t, b"first value"));
         }
@@ -4294,18 +4704,18 @@ mod tests {
         );
         assert_eq!(s.node(a).subtree_msgs, 2);
         audit(&s);
-        // The user expands a node: the snapshot is taken again, with new counts.
+        // The user expands a node: the snapshot is taken again, with new counts. The cutoff stays
+        // at the pause, so the topics made after it (a/new, q, z/deep) do not show.
         let z = s.find("z").expect("z");
         s.insert(msg("z/deep", b"x"));
         s.set_expanded(z, true);
         drain(&mut s);
-        assert_eq!(
-            row_paths(&mut s),
-            ["a", "a/b", "a/c", "a/new", "q", "z", "z/deep"]
-        );
+        assert_eq!(row_paths(&mut s), live);
         assert_eq!(s.node(ab).msg_count, 2);
+        assert!(!s.node(z).has_children, "z/deep is newer than the pause");
         audit(&s);
         s.set_paused(false);
+        assert!(s.node(z).has_children, "a chevron after Resume");
         assert_eq!(s.stats().used_bytes, {
             let _ = s.rows();
             s.stats().used_bytes
@@ -4441,85 +4851,522 @@ mod tests {
         assert_eq!(s.sub_rev, rev);
     }
 
-    /// Random inserts, expands and collapses, with and without a tree filter. The spliced rows
-    /// must equal a full rebuild (`audit` checks it too).
+    const ORDERS: [TreeSort; 4] = [
+        TreeSort::NewAtTop,
+        TreeSort::NewAtBottom,
+        TreeSort::NameAsc,
+        TreeSort::NameDesc,
+    ];
+
+    /// The paths of the children of `parent`, in the order `order`.
+    fn child_paths(s: &TopicStore, order: TreeSort, parent: Option<NodeId>) -> Vec<String> {
+        s.children_in(order, parent).map(|id| s.path(id)).collect()
+    }
+
+    /// Rows in each order, written by hand (not computed by the store). The topics, in the order
+    /// of arrival: b/y, a/z, a/b, c, b/x, a/y. So the roots are b, a, c (oldest first), the
+    /// children of a are z, b, y, and the children of b are y, x.
     #[test]
-    fn spliced_rows_equal_a_full_rebuild() {
-        let words = ["a", "b", "c", "", "B", "ab", "z", "$SYS"];
-        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
-        let mut s = TopicStore::new(big());
-        for step in 0..4_000 {
-            match rng.below(10) {
-                0..=4 => {
-                    let depth = 1 + rng.below(5);
-                    let t: Vec<_> = (0..depth).map(|_| words[rng.below(words.len())]).collect();
-                    s.insert(msg(&t.join("/"), b"x"));
-                }
-                5..=8 if s.stats().topics > 0 => {
-                    let id = NodeId::raw(rng.below(s.stats().topics) as u32);
-                    let open = rng.below(3) != 0;
-                    s.set_expanded(id, open);
-                }
-                _ if step % 7 == 0 => {
-                    let text = ["", "a", "b/c", "z"][rng.below(4)];
-                    s.set_tree_filter(TreeFilter {
-                        text: text.into(),
-                        show_only: None,
-                    });
-                    while s.work(Instant::now() + Duration::from_millis(50)) {}
-                }
-                _ => {}
+    fn static_orders_give_the_hand_written_rows() {
+        // Per order: the roots, all open, a closed, after the removal of a/b, after a/n (it takes
+        // the slot of a/b), and with the filter "y".
+        type Case = (TreeSort, [&'static [&'static str]; 6]);
+        let cases: [Case; 4] = [
+            (
+                TreeSort::NameAsc,
+                [
+                    &["a", "b", "c"],
+                    &["a", "a/b", "a/y", "a/z", "b", "b/x", "b/y", "c"],
+                    &["a", "b", "b/x", "b/y", "c"],
+                    &["a", "a/y", "a/z", "b", "b/x", "b/y", "c"],
+                    &["a", "a/n", "a/y", "a/z", "b", "b/x", "b/y", "c"],
+                    &["a", "a/y", "b", "b/y"],
+                ],
+            ),
+            (
+                TreeSort::NameDesc,
+                [
+                    &["c", "b", "a"],
+                    &["c", "b", "b/y", "b/x", "a", "a/z", "a/y", "a/b"],
+                    &["c", "b", "b/y", "b/x", "a"],
+                    &["c", "b", "b/y", "b/x", "a", "a/z", "a/y"],
+                    &["c", "b", "b/y", "b/x", "a", "a/z", "a/y", "a/n"],
+                    &["b", "b/y", "a", "a/y"],
+                ],
+            ),
+            (
+                TreeSort::NewAtBottom,
+                [
+                    &["b", "a", "c"],
+                    &["b", "b/y", "b/x", "a", "a/z", "a/b", "a/y", "c"],
+                    &["b", "b/y", "b/x", "a", "c"],
+                    &["b", "b/y", "b/x", "a", "a/z", "a/y", "c"],
+                    &["b", "b/y", "b/x", "a", "a/z", "a/y", "a/n", "c"],
+                    &["b", "b/y", "a", "a/y"],
+                ],
+            ),
+            (
+                TreeSort::NewAtTop,
+                [
+                    &["c", "a", "b"],
+                    &["c", "a", "a/y", "a/b", "a/z", "b", "b/x", "b/y"],
+                    &["c", "a", "b", "b/x", "b/y"],
+                    &["c", "a", "a/y", "a/z", "b", "b/x", "b/y"],
+                    &["c", "a", "a/n", "a/y", "a/z", "b", "b/x", "b/y"],
+                    &["a", "a/y", "b", "b/y"],
+                ],
+            ),
+        ];
+        for (order, [roots, open, closed, removed, reused, filtered]) in cases {
+            let mut s = TopicStore::new(big());
+            s.set_tree_sort(order);
+            for t in ["b/y", "a/z", "a/b", "c", "b/x", "a/y"] {
+                s.insert(msg(t, b"x"));
             }
-            let expect = s.rebuild_rows();
-            let live = s.live_rows().to_vec();
-            assert_eq!(live, expect, "step {step}");
+            let check = |s: &mut TopicStore, want: &[&str], what: &str| {
+                s.begin_batch();
+                assert_eq!(row_paths(s), want, "{order:?}: {what}");
+                let rebuilt = s.rebuild_rows();
+                assert_eq!(s.rows(), &rebuilt[..], "{order:?}: {what}");
+                audit(s);
+            };
+            // Every step up to the filter changes the rows with splices only.
+            check(&mut s, roots, "roots");
+            let walks = s.walks;
+            let (a, b) = (s.find("a").expect("a"), s.find("b").expect("b"));
+            s.set_expanded(b, true);
+            s.set_expanded(a, true);
+            check(&mut s, open, "expanded");
+            s.set_expanded(a, false);
+            check(&mut s, closed, "a collapsed");
+            s.set_expanded(a, true);
+            check(&mut s, open, "a expanded again");
+            let ab = s.find("a/b").expect("a/b");
+            s.remove_leaf(ab);
+            check(&mut s, removed, "a/b removed");
+            let n = stored(s.insert(msg("a/n", b"x")));
+            assert_eq!(n.idx, ab.idx, "the slot of a/b is reused");
+            check(&mut s, reused, "slot reuse");
+            assert_eq!(
+                s.walks, walks,
+                "{order:?}: no rebuild walk before the filter"
+            );
+            s.set_tree_filter(TreeFilter {
+                text: "y".into(),
+                show_only: None,
+            });
+            drain(&mut s);
+            check(&mut s, filtered, "filter");
         }
+    }
+
+    #[test]
+    fn arrival_lists_survive_removals_and_slot_reuse() {
+        let mut s = TopicStore::new(big());
+        for t in ["x", "y", "z"] {
+            s.insert(msg(t, b"1"));
+        }
+        let forward = |s: &TopicStore| child_paths(s, TreeSort::NewAtBottom, None);
+        let backward = |s: &TopicStore| child_paths(s, TreeSort::NewAtTop, None);
+        assert_eq!(forward(&s), ["x", "y", "z"]);
+        assert_eq!(backward(&s), ["z", "y", "x"]);
+        // The middle one goes, and a new topic takes its slot: it is the newest.
+        let y = s.find("y").expect("y");
+        s.remove_leaf(y);
+        let w = stored(s.insert(msg("w", b"1")));
+        assert_eq!(w.idx, y.idx);
+        assert_eq!(forward(&s), ["x", "z", "w"]);
+        assert_eq!(backward(&s), ["w", "z", "x"]);
+        audit(&s);
+        // The head and the tail go.
+        for t in ["x", "w"] {
+            s.remove_leaf(s.find(t).expect("topic"));
+            audit(&s);
+        }
+        assert_eq!(forward(&s), ["z"]);
+        assert_eq!(backward(&s), ["z"]);
+        s.remove_leaf(s.find("z").expect("z"));
+        assert!(forward(&s).is_empty() && backward(&s).is_empty());
+        assert_eq!((s.root_head, s.root_tail), (NIL, NIL));
+        // The children of a parent have their own list, and `born` of an inner level is the
+        // sequence of the message that made it.
+        s.insert(msg("p/a", b"1"));
+        s.insert(msg("p/b", b"1"));
+        s.insert(msg("q/c", b"1"));
+        let (p, q) = (s.find("p").expect("p"), s.find("q").expect("q"));
+        assert_eq!(
+            child_paths(&s, TreeSort::NewAtBottom, Some(p)),
+            ["p/a", "p/b"]
+        );
+        assert_eq!(child_paths(&s, TreeSort::NewAtTop, Some(p)), ["p/b", "p/a"]);
+        let born = |id: NodeId| s.nodes[id.ix()].born;
+        assert_eq!(born(p), born(s.find("p/a").expect("p/a")));
+        assert!(born(p) < born(q));
+        audit(&s);
+    }
+
+    /// The Tree after Pause, in each order: the snapshot skips the topics that were made after
+    /// the pause, also in a reused slot, and an ancestor does not show for a newer match. The
+    /// new topics are in the store while the snapshot walk runs.
+    #[test]
+    fn paused_snapshot_skips_topics_born_after_the_pause() {
+        let want: [(TreeSort, &[&str]); 4] = [
+            (TreeSort::NameAsc, &["a", "a/1", "a/2", "b", "c"]),
+            (TreeSort::NameDesc, &["c", "b", "a", "a/2", "a/1"]),
+            (TreeSort::NewAtBottom, &["b", "a", "a/2", "a/1", "c"]),
+            (TreeSort::NewAtTop, &["c", "a", "a/1", "a/2", "b"]),
+        ];
+        for (order, rows) in want {
+            let mut s = TopicStore::new(big());
+            s.set_tree_sort(order);
+            for t in ["tmp", "b", "a/2", "a/1", "c"] {
+                s.insert(msg(t, b"1"));
+            }
+            s.remove_leaf(s.find("tmp").expect("tmp"));
+            let a = s.find("a").expect("a");
+            s.set_expanded(a, true);
+            s.set_paused(true);
+            for t in ["tmp2", "a/3", "d"] {
+                s.insert(msg(t, b"2"));
+            }
+            let tmp2 = s.find("tmp2").expect("tmp2");
+            assert_eq!(tmp2.idx, 0, "tmp2 reuses the slot of tmp");
+            drain(&mut s);
+            assert_eq!(row_paths(&mut s), rows, "{order:?}");
+            assert!(s.get(tmp2).is_some(), "the node is live");
+            audit(&s);
+        }
+
+        // With a tree filter: 100 topics make the scan longer than one work step.
+        let filtered: [(TreeSort, &[&str]); 4] = [
+            (TreeSort::NameAsc, &["p", "p/q1", "q"]),
+            (TreeSort::NameDesc, &["q", "p", "p/q1"]),
+            (TreeSort::NewAtBottom, &["q", "p", "p/q1"]),
+            (TreeSort::NewAtTop, &["p", "p/q1", "q"]),
+        ];
+        let filter = || TreeFilter {
+            text: "q".into(),
+            show_only: None,
+        };
+        for (order, rows) in filtered {
+            let base = |s: &mut TopicStore| {
+                s.set_tree_sort(order);
+                for t in ["r/s", "q", "p/q1"] {
+                    s.insert(msg(t, b"1"));
+                }
+                for i in 0..100 {
+                    s.insert(msg(&format!("f{i}"), b"1"));
+                }
+            };
+            // The scan is complete at the pause; newer matches arrive before the walk runs.
+            let mut s = TopicStore::new(big());
+            base(&mut s);
+            s.set_tree_filter(filter());
+            drain(&mut s);
+            s.set_paused(true);
+            for t in ["p/q3", "r/q2", "q/new"] {
+                s.insert(msg(t, b"2"));
+            }
+            drain(&mut s);
+            assert_eq!(row_paths(&mut s), rows, "{order:?}: complete scan");
+            let (p, q) = (s.find("p").expect("p"), s.find("q").expect("q"));
+            assert!(s.get(p).is_some_and(|v| v.has_children && v.expanded));
+            assert!(
+                s.get(q).is_some_and(|v| !v.has_children),
+                "{order:?}: q/new"
+            );
+            audit(&s);
+            // After Resume the live view has them all.
+            s.set_paused(false);
+            let mut live = row_paths(&mut s);
+            live.sort();
+            assert_eq!(live, ["p", "p/q1", "p/q3", "q", "q/new", "r", "r/q2"]);
+            assert!(s.get(q).is_some_and(|v| v.has_children));
+
+            // The pause comes in the middle of the scan.
+            let mut s = TopicStore::new(big());
+            base(&mut s);
+            s.set_tree_filter(filter());
+            assert!(s.work(Instant::now()), "the scan is not complete");
+            s.set_paused(true);
+            for t in ["p/q3", "r/q2", "q/new"] {
+                s.insert(msg(t, b"2"));
+            }
+            drain(&mut s);
+            assert_eq!(row_paths(&mut s), rows, "{order:?}: pause mid-scan");
+            audit(&s);
+
+            // The filter is set while paused; the new matches arrive before the scan runs.
+            let mut s = TopicStore::new(big());
+            base(&mut s);
+            s.set_paused(true);
+            drain(&mut s);
+            for t in ["p/q3", "r/q2", "q/new"] {
+                s.insert(msg(t, b"2"));
+            }
+            s.set_tree_filter(filter());
+            drain(&mut s);
+            assert_eq!(row_paths(&mut s), rows, "{order:?}: filter while paused");
+            audit(&s);
+        }
+    }
+
+    #[test]
+    fn a_self_matching_parent_loses_its_chevron_when_its_last_child_goes() {
+        let mut s = TopicStore::new(big());
+        s.insert(msg("p", b"1"));
+        s.insert(msg("p/c", b"1"));
+        s.insert(msg("o/p", b"1"));
+        s.set_tree_filter(TreeFilter {
+            text: "p".into(),
+            show_only: None,
+        });
+        drain(&mut s);
+        let p = s.find("p").expect("p");
+        assert!(s.get(p).is_some_and(|v| v.has_children && v.expanded));
+        assert_eq!(s.rows().len(), 4, "o, o/p, p, p/c");
+        s.remove_leaf(s.find("p/c").expect("p/c"));
+        let p = s.find("p").expect("p");
+        let v = s.get(p).expect("p stays");
+        assert!(!v.has_children && !v.expanded, "no chevron");
+        assert_eq!(row_paths(&mut s).len(), 3, "o, o/p, p");
+        assert!(row_paths(&mut s).contains(&"p".to_string()));
         audit(&s);
     }
 
     #[test]
-    fn rows_splice_is_fast_with_100k_visible_nodes() {
+    fn a_sort_change_waits_for_resume_and_clear_keeps_it() {
+        let mut s = TopicStore::new(big());
+        for t in ["b", "a", "c"] {
+            s.insert(msg(t, b"1"));
+        }
+        assert_eq!(s.tree_sort(), TreeSort::NewAtTop);
+        assert_eq!(row_paths(&mut s), ["c", "a", "b"]);
+        s.set_tree_sort(TreeSort::NameAsc);
+        assert_eq!(row_paths(&mut s), ["a", "b", "c"], "one rebuild walk");
+        s.set_paused(true);
+        drain(&mut s);
+        s.set_tree_sort(TreeSort::NameDesc);
+        assert_eq!(s.tree_sort(), TreeSort::NameAsc);
+        assert_eq!(s.pending_tree_sort(), Some(TreeSort::NameDesc));
+        assert_eq!(row_paths(&mut s), ["a", "b", "c"], "the frozen tree stays");
+        // Choosing the active order again cancels the wait.
+        s.set_tree_sort(TreeSort::NameAsc);
+        assert_eq!(s.pending_tree_sort(), None);
+        s.set_tree_sort(TreeSort::NewAtBottom);
+        drop(s.take_messages());
+        assert_eq!(s.tree_sort(), TreeSort::NameAsc, "Clear keeps the order");
+        assert_eq!(s.pending_tree_sort(), Some(TreeSort::NewAtBottom));
+        s.set_paused(false);
+        assert_eq!(s.pending_tree_sort(), None);
+        for t in ["b", "a", "c"] {
+            s.insert(msg(t, b"1"));
+        }
+        assert_eq!(row_paths(&mut s), ["b", "a", "c"]);
+        // A profile switch ends the pause: the waiting order applies.
+        s.set_paused(true);
+        s.set_tree_sort(TreeSort::NameDesc);
+        drop(s.take());
+        assert_eq!(s.tree_sort(), TreeSort::NameDesc);
+        assert!(!s.is_paused() && s.pending_tree_sort().is_none());
+    }
+
+    #[test]
+    fn a_batch_of_new_root_topics_at_the_top_rebuilds_once() {
         let mut s = TopicStore::new(many_nodes());
-        for r in 0..10u32 {
-            let id = stored(s.insert(msg(&format!("r{r}/x"), b"1")));
-            s.set_expanded(s.parent(id).expect("root"), true);
+        for i in 0..5_000 {
+            s.insert(msg(&format!("old{i}"), b"1"));
         }
-        let t0 = Instant::now();
-        let mut samples = Vec::new();
-        for i in 0..100_000u32 {
-            // Shuffled order, so the inserts land all over the rows.
-            let k = i.wrapping_mul(2_654_435_761) % 100_000;
-            s.insert(msg(&format!("r{}/{k:06}_{i}", k % 10), b"1"));
-            if i % 16 == 0 {
-                let a = Instant::now();
-                std::hint::black_box(s.rows().len());
-                samples.push(a.elapsed());
+        assert_eq!(s.rows().len(), 5_000);
+        // 1 000 new topics: each one goes to the top and moves all the rows.
+        s.begin_batch();
+        let (walks, t0) = (s.walks, Instant::now());
+        for i in 0..1_000 {
+            s.insert(msg(&format!("new{i}"), b"1"));
+        }
+        let rows = s.rows().len();
+        eprintln!("1000 new root topics at the top: {:?}", t0.elapsed());
+        assert_eq!(rows, 6_000);
+        assert_eq!(s.walks, walks + 1, "one rebuild, not 1000 memmoves");
+        assert_eq!(row_paths(&mut s)[0], "new999");
+        let rebuilt = s.rebuild_rows();
+        assert_eq!(s.rows(), &rebuilt[..]);
+        // A short batch that fits (the shift is below the row count) splices.
+        s.set_tree_sort(TreeSort::NewAtBottom);
+        s.rows();
+        s.begin_batch();
+        let walks = s.walks;
+        for i in 0..100 {
+            s.insert(msg(&format!("late{i}"), b"1"));
+        }
+        s.rows();
+        assert_eq!(s.walks, walks, "splices only");
+        audit(&s);
+    }
+
+    #[test]
+    fn the_new_fields_are_charged_for_free_and_spare_slots() {
+        // The node grew by at most the bytes that the store charges for them.
+        assert!(
+            size_of::<Node>() <= 248 + NODE_NEW_BYTES,
+            "{}",
+            size_of::<Node>()
+        );
+        eprintln!("size_of::<Node>() = {}", size_of::<Node>());
+        let mut s = TopicStore::new(big());
+        for i in 0..100 {
+            s.insert(msg(&format!("t{i}"), b"1"));
+        }
+        let cap = s.nodes.capacity();
+        assert!(cap >= 100);
+        while let Some(&id) = s.touch.values().next() {
+            s.remove_leaf(id);
+        }
+        assert_eq!(s.stats().topics, 0);
+        assert_eq!(s.nodes.capacity(), cap, "the arena keeps its capacity");
+        // Only the list rows and the slots are left in the charge.
+        assert_eq!(s.stats().used_bytes, s.list_bytes + cap * NODE_NEW_BYTES);
+        audit(&s);
+        // Growth is part of the admission: a tight budget never goes above the hard ceiling.
+        let n = root_cost("t0000");
+        let mut t = TopicStore::new(Limits {
+            budget: 300 * (n + per_msg(1)),
+            node_budget: 400 * n,
+            ..big()
+        });
+        for i in 0..1_000 {
+            t.insert(msg(&format!("t{i:04}"), b"1"));
+            audit(&t);
+        }
+        assert!(t.stats().drops > 0, "the ceiling was reached");
+        assert!(t.stats().used_bytes <= t.hard_limit());
+    }
+
+    /// Random inserts, removals, expands, collapses, sort changes and filters, in all four
+    /// orders. The spliced rows must equal a full rebuild (`audit` checks it and the arrival
+    /// lists too).
+    #[test]
+    fn spliced_rows_equal_a_full_rebuild() {
+        let words = ["a", "b", "c", "", "B", "ab", "z", "$SYS"];
+        for (round, order) in ORDERS.into_iter().enumerate() {
+            let mut rng = Rng(0x1234_5678_9ABC_DEF1 + round as u64);
+            let mut s = TopicStore::new(big());
+            s.set_tree_sort(order);
+            for step in 0..4_000 {
+                if rng.below(2) == 0 {
+                    s.begin_batch();
+                }
+                match rng.below(14) {
+                    0..=4 => {
+                        let depth = 1 + rng.below(5);
+                        let t: Vec<_> = (0..depth).map(|_| words[rng.below(words.len())]).collect();
+                        s.insert(msg(&t.join("/"), b"x"));
+                    }
+                    5..=8 if s.stats().topics > 0 => {
+                        // Any slot, with its generation: also a reused one.
+                        let id = s.id_at(rng.below(s.nodes.len()));
+                        let open = rng.below(3) != 0;
+                        if let Some(id) = id {
+                            s.set_expanded(id, open);
+                        }
+                    }
+                    10 | 11 if !s.touch.is_empty() => {
+                        let id = s.touch.values().nth(rng.below(s.touch.len())).copied();
+                        s.remove_leaf(id.expect("a leaf"));
+                    }
+                    12 if step % 5 == 0 => s.set_tree_sort(ORDERS[rng.below(4)]),
+                    _ if step % 7 == 0 => {
+                        let text = ["", "a", "b/c", "z"][rng.below(4)];
+                        s.set_tree_filter(TreeFilter {
+                            text: text.into(),
+                            show_only: None,
+                        });
+                        while s.work(Instant::now() + Duration::from_millis(50)) {}
+                    }
+                    _ => {}
+                }
+                let expect = s.rebuild_rows();
+                let live = s.live_rows().to_vec();
+                assert_eq!(live, expect, "{order:?} step {step}");
+                if step % 500 == 0 {
+                    audit(&s);
+                }
             }
+            audit(&s);
         }
-        let total = t0.elapsed();
-        assert!(s.rows().len() > 90_000, "{}", s.rows().len());
-        let full = s.rebuild_rows();
-        assert_eq!(s.rows(), &full[..]);
-        // An expand or collapse of a big node splices once.
-        let r0 = s.find("r0").expect("root");
-        let a = Instant::now();
-        s.set_expanded(r0, false);
-        s.set_expanded(r0, true);
-        let toggle = a.elapsed();
-        let full = s.rebuild_rows();
-        assert_eq!(s.rows(), &full[..]);
-        // One OS pause on a shared runner can make the worst sample slow, so the test checks the
-        // 99th percentile. The old code rebuilt all rows each time (about 10 ms per call at this
-        // size), so every sample was slow.
-        samples.sort_unstable();
-        let (worst, p99) = (
-            samples[samples.len() - 1],
-            samples[samples.len() * 99 / 100],
-        );
-        eprintln!(
-            "rows splice: 100k inserts {total:?}, worst rows() {worst:?}, p99 {p99:?}, toggle {toggle:?}"
-        );
-        assert!(p99 < Duration::from_millis(5), "p99 rows() {p99:?}");
+    }
+
+    #[test]
+    fn rows_splice_is_fast_with_100k_visible_nodes() {
+        for order in ORDERS {
+            let mut s = TopicStore::new(many_nodes());
+            s.set_tree_sort(order);
+            for r in 0..10u32 {
+                let id = stored(s.insert(msg(&format!("r{r}/x"), b"1")));
+                s.set_expanded(s.parent(id).expect("root"), true);
+            }
+            // Shuffled order, so the inserts land all over the rows.
+            let shuffled = |i: u32| i.wrapping_mul(2_654_435_761) % 100_000;
+            for i in 0..100_000u32 {
+                let k = shuffled(i);
+                s.insert(msg(&format!("r{}/{k:06}_{i}", k % 10), b"1"));
+            }
+            assert!(s.rows().len() > 90_000, "{}", s.rows().len());
+            let full = s.rebuild_rows();
+            assert_eq!(s.rows(), &full[..]);
+            // Each insert and each removal is one batch, as at a low message rate. The
+            // measure is the call itself: the splice happens there, not in `rows()`.
+            let (mut ins, mut del, mut ids) = (Vec::new(), Vec::new(), Vec::new());
+            for i in 0..1_000u32 {
+                let k = shuffled(i + 7);
+                let m = msg(&format!("r{}/{k:06}_n{i}", k % 10), b"1");
+                s.begin_batch();
+                let a = Instant::now();
+                let id = stored(s.insert(m));
+                ins.push(a.elapsed());
+                ids.push(id);
+            }
+            assert!(!s.rows_dirty, "{order:?}: single inserts splice");
+            for id in ids {
+                s.begin_batch();
+                let a = Instant::now();
+                s.remove_leaf(id);
+                del.push(a.elapsed());
+            }
+            assert!(!s.rows_dirty, "{order:?}: single removals splice");
+            let full = s.rebuild_rows();
+            assert_eq!(s.rows(), &full[..]);
+            // An expand or collapse of a big node splices once.
+            let r0 = s.find("r0").expect("root");
+            let mut toggle = Duration::ZERO;
+            for open in [false, true] {
+                s.begin_batch();
+                let a = Instant::now();
+                s.set_expanded(r0, open);
+                toggle += a.elapsed();
+                assert!(!s.rows_dirty, "{order:?}: the toggle splices");
+            }
+            let full = s.rebuild_rows();
+            assert_eq!(s.rows(), &full[..]);
+            // One OS pause on a shared runner can make the worst sample slow, so the test checks
+            // the 99th percentile. A rebuild of all rows takes about 10 ms at this size.
+            let mut report = Vec::new();
+            for (what, mut v) in [("insert", ins), ("removal", del)] {
+                v.sort_unstable();
+                let (avg, p99, worst) = (
+                    v.iter().sum::<Duration>() / v.len() as u32,
+                    v[v.len() * 99 / 100],
+                    v[v.len() - 1],
+                );
+                eprintln!("{order:?} {what}: avg {avg:?}, p99 {p99:?}, worst {worst:?}");
+                report.push(p99);
+            }
+            eprintln!("{order:?} toggle of 10k rows {toggle:?}");
+            assert!(
+                report.iter().all(|p| *p < Duration::from_millis(5)),
+                "{report:?}"
+            );
+        }
     }
 
     #[test]
