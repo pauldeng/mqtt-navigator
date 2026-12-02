@@ -244,11 +244,13 @@ pub fn fresh_menu_values(current: u32) -> Vec<u32> {
 }
 
 /// The items of the "Sort topics" menu, in order.
-pub const SORT_OPTIONS: [TreeSort; 4] = [
+pub const SORT_OPTIONS: [TreeSort; 6] = [
     TreeSort::NewAtTop,
     TreeSort::NewAtBottom,
     TreeSort::NameAsc,
     TreeSort::NameDesc,
+    TreeSort::RecentFirst,
+    TreeSort::RecentLast,
 ];
 
 /// The text of a Tree sort, for the menu and the tooltip.
@@ -258,6 +260,8 @@ pub fn sort_text(sort: TreeSort) -> &'static str {
         TreeSort::NewAtBottom => "New topics at the bottom",
         TreeSort::NameAsc => "Name A to Z",
         TreeSort::NameDesc => "Name Z to A",
+        TreeSort::RecentFirst => "Recently updated first",
+        TreeSort::RecentLast => "Recently updated last",
     }
 }
 
@@ -822,6 +826,18 @@ pub static COMMANDS: &[Entry] = &[
         "sort-name-desc",
         "Sort topics: Name Z to A",
         Cmd::SortTopics(TreeSort::NameDesc),
+        always,
+    ),
+    e(
+        "sort-recent-first",
+        "Sort topics: Recently updated first",
+        Cmd::SortTopics(TreeSort::RecentFirst),
+        always,
+    ),
+    e(
+        "sort-recent-last",
+        "Sort topics: Recently updated last",
+        Cmd::SortTopics(TreeSort::RecentLast),
         always,
     ),
     e("reset-layout", "Reset the layout", Cmd::ResetLayout, always),
