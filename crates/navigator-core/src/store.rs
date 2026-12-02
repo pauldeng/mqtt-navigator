@@ -447,9 +447,9 @@ const NO_COLOUR: u32 = u32::MAX;
 const ARC_OVERHEAD: usize = 16;
 
 /// Estimated bytes of one node besides its name and topic: the struct, one entry in the parent
-/// map, and one byte for the tree filter flags. The name is stored twice (node and parent map
+/// map. The flag buffers are charged by their capacity (`fixed`). The name is stored twice (node and parent map
 /// key). The topic is stored once, with its `Arc` header.
-const NODE_OVERHEAD: usize = size_of::<Node>() + 48 + 1;
+const NODE_OVERHEAD: usize = size_of::<Node>() + 48;
 
 fn node_cost(name_len: usize, topic_len: usize) -> usize {
     NODE_OVERHEAD + 2 * name_len + topic_len + ARC_OVERHEAD
@@ -745,8 +745,40 @@ const T_OPEN: u8 = 4;
 const T_SNAP_VISIBLE: u8 = 8;
 const T_SNAP_OPEN: u8 = 16;
 
+/// The state of a filter scan (see `TopicStore::scan`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scan {
+    /// No scan. `tree_flags` are the flags of the current filter.
+    None,
+    /// The scan runs. It writes into `scan_flags`.
+    Run,
+    /// The scan could not reserve the memory of `scan_flags`. It is not work until a budget
+    /// change, Clear or Resume.
+    Parked,
+    /// `scan_flags` are complete. The next render (or the paused snapshot) publishes them.
+    Done,
+}
+
+/// How a rebuild of the rows that the splice shift count asked for gets its frame (see
+/// `TopicStore::walk_bound`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoWalk {
+    /// No automatic walk waits.
+    None,
+    /// The walk waits for the next merge allocation, which reserves its time.
+    Held,
+    /// The merge reserved the time. The next render walks.
+    Due,
+}
+
+/// Time of one visited node in a rebuild walk, before the first measure.
+const WALK_NS_DEFAULT: u64 = 50;
+
 /// What the tree shows while paused, for one node.
 struct SnapEntry {
+    /// The node has children in the frozen tree, and it is open there.
+    has_children: bool,
+    expanded: bool,
     fresh: u32,
     msg_count: u64,
     subtree_msgs: u64,
@@ -759,6 +791,9 @@ const SNAP_OVERHEAD: usize = size_of::<SnapEntry>() + 3 * size_of::<NodeId>() + 
 
 /// A resumable walk over the tree (depth first, siblings in the active order) that builds the frozen tree view.
 struct SnapJob {
+    /// The job is new: its first step drops the partial result of the job before it. So many
+    /// restarts between two steps cost one drop.
+    fresh: bool,
     /// One frame for each open level: the parent and the last child that the walk handled.
     /// A child is found again by its name or by its arrival link, so new nodes can arrive between
     /// two steps.
@@ -794,9 +829,16 @@ pub struct TopicStore {
     stuck_nodes: bool,
     /// Children of the virtual root. Topics start at depth 0.
     roots: BTreeMap<Box<str>, NodeId>,
-    /// Visible nodes in display order. Valid only when `rows_dirty` is false.
+    /// The published rows: visible nodes in display order. Only `publish` (render) changes them,
+    /// apart from the direct splices of a user action and of an insert. Valid only when
+    /// `rows_dirty` is false.
     rows: Vec<NodeId>,
     rows_dirty: bool,
+    /// A removed node can be in `rows`. `publish` keeps the live and visible rows.
+    rows_stale: bool,
+    auto_walk: AutoWalk,
+    /// Time of one visited node in the last rebuild walk, in ns.
+    walk_ns: u64,
     /// The order of the siblings in `rows` and in the walks.
     sort: TreeSort,
     /// Paused: the order that starts at Resume.
@@ -852,9 +894,21 @@ pub struct TopicStore {
 
     // Tree filter.
     tf: TreeFilterState,
-    /// One flag byte for each node, only while the tree filter is active.
+    /// The published flags: one byte for each node, only while the published filter is active
+    /// (`pub_filtered`). `get` and the walks read them.
     tree_flags: Vec<u8>,
-    /// Nodes with an index below this one have their flags.
+    pub_filtered: bool,
+    /// The filter scan writes the flags of the current filter here (one byte for each arena
+    /// slot, charged to the budget). `publish` swaps them in when the scan is complete.
+    scan_flags: Vec<u8>,
+    scan: Scan,
+    /// `scan_flags` is allocated.
+    scan_alloc: bool,
+    /// The revision of the filter that the scan runs for.
+    scan_rev: u64,
+    /// Counts the tree filter changes. A result publishes only for the current revision.
+    tree_rev: u64,
+    /// Scan: nodes with an index below this one have their flags in `scan_flags`.
     tree_cursor: usize,
 
     // Pause.
@@ -870,10 +924,21 @@ pub struct TopicStore {
     watched_new: u64,
     /// Paused: ids (ascending) of frozen rows that the store removed.
     removed: Vec<RowId>,
+    /// Paused: the published snapshot (see `snap_pub`).
     snap_rows: Vec<NodeId>,
     snap: HashMap<NodeId, SnapEntry>,
-    /// Paused: the snapshot is being built (see `work`). `None` when it is complete.
+    /// Paused: a complete snapshot is published. It stays on screen while a new one builds.
+    snap_pub: bool,
+    /// Paused: the snapshot is being built (see `work`) into `new_rows` and `new_snap`.
     snap_job: Option<SnapJob>,
+    new_rows: Vec<NodeId>,
+    new_snap: HashMap<NodeId, SnapEntry>,
+    new_bytes: usize,
+    /// The new snapshot is complete. The next render publishes it.
+    new_ready: bool,
+    new_rev: u64,
+    /// A restart could not reserve memory. It tries again at a budget change, Clear or Resume.
+    snap_parked: bool,
 
     // Subscription colours.
     subs: SubIndex,
@@ -913,6 +978,9 @@ impl TopicStore {
             roots: BTreeMap::new(),
             rows: Vec::new(),
             rows_dirty: false,
+            rows_stale: false,
+            auto_walk: AutoWalk::None,
+            walk_ns: WALK_NS_DEFAULT,
             sort: TreeSort::default(),
             pending_sort: None,
             root_head: NIL,
@@ -944,6 +1012,12 @@ impl TopicStore {
             filter_gen: 0,
             tf: TreeFilterState::default(),
             tree_flags: Vec::new(),
+            pub_filtered: false,
+            scan_flags: Vec::new(),
+            scan: Scan::None,
+            scan_alloc: false,
+            scan_rev: 0,
+            tree_rev: 0,
             tree_cursor: 0,
             paused: false,
             cutoff: 0,
@@ -954,7 +1028,14 @@ impl TopicStore {
             removed: Vec::new(),
             snap_rows: Vec::new(),
             snap: HashMap::new(),
+            snap_pub: false,
             snap_job: None,
+            new_rows: Vec::new(),
+            new_snap: HashMap::new(),
+            new_bytes: 0,
+            new_ready: false,
+            new_rev: 0,
+            snap_parked: false,
             subs: SubIndex::default(),
             sub_rev: 1,
         }
@@ -981,6 +1062,9 @@ impl TopicStore {
         fresh.filter_gen = self.filter_gen + 1;
         fresh.lf = std::mem::take(&mut self.lf);
         fresh.tf = std::mem::take(&mut self.tf);
+        // The new store is empty, so its flags (none yet) are complete for the filter.
+        fresh.pub_filtered = fresh.tf.active;
+        fresh.tree_rev = self.tree_rev + 1;
         fresh.subs = std::mem::take(&mut self.subs);
         fresh.sub_rev = self.sub_rev.wrapping_add(1).max(1);
         fresh.epoch = self.epoch + 1;
@@ -1013,6 +1097,8 @@ impl TopicStore {
             // Clear keeps the active order and the waiting order.
             self.sort = sort;
             self.pending_sort = pending_sort;
+            // The frozen tree of an empty store is empty: a topic after Clear does not show.
+            self.snap_pub = true;
         }
         old
     }
@@ -1069,7 +1155,15 @@ impl TopicStore {
         // The arena can grow. Its new slots cost `NODE_NEW_BYTES` each, until a node uses them.
         // A new node pays these bytes in its cost, and its slot stops being a spare one.
         let growth = if new_nodes > 0 {
-            (self.arena_cap_after(new_nodes) - self.nodes.capacity()) * NODE_NEW_BYTES
+            // The flag buffers grow with the arena: one byte for each slot in each buffer. The
+            // published buffer of an active filter can be empty or short (an empty tree).
+            let cap_after = self.arena_cap_after(new_nodes);
+            (cap_after - self.nodes.capacity()) * (NODE_NEW_BYTES + usize::from(self.scan_alloc))
+                + if self.pub_filtered {
+                    cap_after.saturating_sub(self.tree_flags.capacity())
+                } else {
+                    0
+                }
         } else {
             0
         };
@@ -1110,6 +1204,12 @@ impl TopicStore {
         if growth > 0 {
             let cap = self.arena_cap_after(new_nodes);
             self.nodes.reserve_exact(cap - self.nodes.len());
+            if self.scan_alloc {
+                self.scan_flags.reserve_exact(cap - self.scan_flags.len());
+            }
+            if self.pub_filtered {
+                self.tree_flags.reserve_exact(cap - self.tree_flags.len());
+            }
         }
 
         // Create the missing nodes.
@@ -1163,14 +1263,16 @@ impl TopicStore {
             self.link_tail(leaf, id);
             // Only the first new node can show up in the rows: the others are below a new
             // (collapsed) node. With a tree filter, `tree_test` decides.
-            if i == 0 && !self.tf.active && !self.rows_dirty && self.children_shown(parent) {
+            if i == 0 && !self.pub_filtered && !self.rows_dirty && self.children_shown(parent) {
                 self.splice_new_row(id);
             }
-            if self.tf.active {
-                match self.tree_flags.get_mut(id.ix()) {
-                    Some(f) => *f = 0, // a reused slot
-                    None => self.tree_flags.push(0),
-                }
+            // The published flags (while a scan runs for another filter): the node is hidden.
+            if self.pub_filtered && self.scan != Scan::None {
+                zero_flag(&mut self.tree_flags, id);
+            }
+            // The flags of the current filter: the published ones, or the ones of the scan.
+            if self.tf.active && (self.scan == Scan::None || self.scan_alloc) {
+                zero_flag(self.target_flags(), id);
                 // A node above the cursor is tested by the rebuild. A node at the cursor or below
                 // it (a reused slot) is tested now.
                 if id.ix() <= self.tree_cursor {
@@ -1489,52 +1591,186 @@ impl TopicStore {
     // Tree view
     // ---------------------------------------------------------------------------------------
 
-    /// Visible rows in display order (depth first, siblings in the active order).
+    /// The published rows, in display order (depth first, siblings in the active order). This
+    /// is a read: it never publishes a pending change, so the keyboard and the other inputs see
+    /// what the last render drew (plus the direct splices of user actions). A row can name a
+    /// node that was removed since: use [`TopicStore::get`], which gives `None` for it.
     ///
-    /// - Live, no tree filter: only the rows below expanded nodes.
-    /// - Live, with a tree filter: the matches and their ancestors. The filter opens the
-    ///   ancestors, so `expanded` of the nodes does not matter.
-    /// - Paused: the frozen rows (at most `SNAPSHOT_MAX_ROWS`). The snapshot is built in slices
-    ///   by `work`. Until it is complete (`has_work`), this shows the live rows, as if not paused.
-    ///
-    /// Rebuilds the list only if the structure, the expansion or a filter changed.
-    pub fn rows(&mut self) -> &[NodeId] {
-        // Each read is a frame: the shift count of the splices starts again (see `shift_ok`).
-        self.shifted = 0;
-        if self.paused && self.snap_job.is_none() {
-            return &self.snap_rows;
+    /// - No tree filter: only the rows below expanded nodes.
+    /// - With a tree filter: the matches and their ancestors. The filter opens the ancestors,
+    ///   so `expanded` of the nodes does not matter.
+    /// - Paused: the frozen rows (at most `SNAPSHOT_MAX_ROWS`). Until the first snapshot is
+    ///   complete (`has_work`), this shows the live rows, as if not paused.
+    pub fn rows(&self) -> &[NodeId] {
+        if self.paused && self.snap_pub {
+            &self.snap_rows
+        } else {
+            &self.rows
         }
-        self.live_rows()
     }
 
-    fn live_rows(&mut self) -> &[NodeId] {
-        if self.rows_dirty {
-            // Only a tree filter, a sort change, a long batch of splices (see `shift_ok`) or a
-            // structure change that the splice cannot handle gets here. This is one walk for any
-            // number of changes since the last call.
-            self.rows = self.rebuild_rows();
+    /// Publishes every pending change of the Tree and returns the rows. Only the render calls
+    /// this, so the rows change only there. One call makes at most one pass over the rows:
+    ///
+    /// 1. A finished filter scan (or a complete new snapshot, while paused) swaps in its flags.
+    /// 2. A rebuild walk, if the structure, the order or the flags changed. It leaves out every
+    ///    removed or hidden node.
+    /// 3. Else a removal pass, if the store removed a published node. It keeps the live and
+    ///    visible rows in their order.
+    ///
+    /// A rebuild that the shift count asked for waits for a merge allocation that reserved its
+    /// time (see [`TopicStore::walk_bound`]).
+    pub fn publish(&mut self) -> &[NodeId] {
+        self.shifted = 0;
+        if self.paused {
+            if self.new_ready {
+                self.new_ready = false;
+                if self.new_rev == self.tree_rev {
+                    self.install_snapshot();
+                }
+            }
+        } else if self.scan == Scan::Done {
+            self.swap_flags();
+        }
+        if self.paused && self.snap_pub {
+            return &self.snap_rows;
+        }
+        if self.rows_dirty && self.auto_walk != AutoWalk::Held {
+            let t = Instant::now();
+            let mut rows = std::mem::take(&mut self.rows);
+            rows.clear();
+            let visited = self.walk_rows(self.children_in(self.sort, None), &mut rows);
+            self.rows = rows;
+            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.walk_ns = (ns / visited.max(1) as u64).max(1);
             self.rows_dirty = false;
-            self.shifted = 0;
+            self.rows_stale = false;
+            self.auto_walk = AutoWalk::None;
             self.walks += 1;
+        } else if self.rows_stale {
+            let filtered = self.pub_filtered;
+            let mut rows = std::mem::take(&mut self.rows);
+            rows.retain(|&id| {
+                self.live(id).is_some()
+                    && (!filtered
+                        || self.tree_flags.get(id.ix()).copied().unwrap_or(0) & T_VISIBLE != 0)
+            });
+            self.rows = rows;
+            self.rows_stale = false;
         }
         &self.rows
     }
 
-    /// The visible rows, built from the tree: O(visible rows).
+    /// The rows need a rebuild or a removal pass, or a result waits: the next render changes
+    /// the Tree.
+    pub fn pending_publish(&self) -> bool {
+        // A published snapshot freezes the Tree: only a finished new snapshot changes it.
+        if self.frozen() {
+            return self.new_ready;
+        }
+        self.rows_dirty
+            || self.rows_stale
+            || (self.paused && self.new_ready)
+            || (!self.paused && self.scan == Scan::Done)
+    }
+
+    /// An upper bound of the time of the rebuild walk that the next render does for the shift
+    /// count of the splices: the measured time of one visited node times the live nodes (a walk
+    /// cannot visit more). `None`: no such walk waits. The merge allocation keeps this time
+    /// free, or the walk gets a frame of its own (see `navigator-app/src/ingest.rs`).
+    pub fn walk_bound(&self) -> Option<Duration> {
+        (self.auto_walk != AutoWalk::None && !self.frozen())
+            .then(|| Duration::from_nanos(self.walk_ns.saturating_mul(self.live_nodes as u64)))
+    }
+
+    /// An upper bound of the removal pass that the next render can do, because the eviction of
+    /// the next merge removes rows (the measured time of one visited node times the published
+    /// rows). `None`: no eviction is due and no pass waits. The merge keeps this time free too.
+    pub fn sweep_bound(&self) -> Option<Duration> {
+        (!self.frozen() && (self.rows_stale || self.mem_pending() || self.nodes_pending()))
+            .then(|| Duration::from_nanos(self.walk_ns.saturating_mul(self.rows.len() as u64)))
+    }
+
+    /// True while a rebuild that the shift count asked for waits for the next merge allocation.
+    /// The caller asks for one (a kick), so the walk does not wait for a message.
+    pub fn walk_held(&self) -> bool {
+        self.auto_walk == AutoWalk::Held && !self.frozen()
+    }
+
+    /// The Tree shows a published snapshot: `publish` never walks the rows (Resume rebuilds
+    /// them), so no walk waits and no time is reserved for one.
+    fn frozen(&self) -> bool {
+        self.paused && self.snap_pub
+    }
+
+    /// A user action or a new filter result changes the rows by a rebuild at the next render.
+    fn dirty_now(&mut self) {
+        self.rows_dirty = true;
+        self.auto_walk = AutoWalk::None;
+    }
+
+    /// The filter scan of the current revision is complete: its flags become the published ones.
+    fn swap_flags(&mut self) {
+        if self.scan_rev == self.tree_rev {
+            self.tree_flags = std::mem::take(&mut self.scan_flags);
+            self.pub_filtered = self.tf.active;
+            self.scan = Scan::None;
+            self.scan_alloc = false;
+            self.dirty_now();
+        }
+    }
+
+    /// The new snapshot (complete, current revision) becomes the published one, with the flags of
+    /// its filter. The old snapshot goes.
+    fn install_snapshot(&mut self) {
+        self.snap_rows = std::mem::take(&mut self.new_rows);
+        self.snap = std::mem::take(&mut self.new_snap);
+        self.snap_bytes = std::mem::take(&mut self.new_bytes);
+        self.snap_pub = true;
+        if self.scan == Scan::Done {
+            self.swap_flags();
+        }
+    }
+
+    /// The visible rows, built from the tree: O(visible rows). For tests.
+    #[cfg(test)]
     fn rebuild_rows(&self) -> Vec<NodeId> {
         let mut rows = Vec::with_capacity(self.rows.len());
         self.walk_rows(self.children_in(self.sort, None), &mut rows);
         rows
     }
 
+    /// A render in the next frame: the merge of that frame reserved the time of a waiting walk
+    /// (`begin_batch`), and the render publishes. For tests.
+    #[cfg(test)]
+    fn shown(&mut self) -> &[NodeId] {
+        self.begin_batch();
+        self.publish()
+    }
+
+    /// The live rows after a rebuild, also while paused. For tests.
+    #[cfg(test)]
+    fn live_rows(&mut self) -> &[NodeId] {
+        if self.rows_dirty {
+            self.rows = self.rebuild_rows();
+            self.rows_dirty = false;
+            self.rows_stale = false;
+            self.auto_walk = AutoWalk::None;
+        }
+        &self.rows
+    }
+
     /// Adds the visible rows below one list of siblings, depth first.
-    fn walk_rows(&self, first: Children<'_>, rows: &mut Vec<NodeId>) {
-        let filtered = self.tf.active;
+    /// Returns the number of visited nodes (also the hidden ones).
+    fn walk_rows(&self, first: Children<'_>, rows: &mut Vec<NodeId>) -> usize {
+        let mut visited = 0;
+        let filtered = self.pub_filtered;
         let flag = |id: NodeId| self.tree_flags.get(id.ix()).copied().unwrap_or(0);
         let mut stack = vec![first];
         while let Some(it) = stack.last_mut() {
             match it.next() {
                 Some(id) => {
+                    visited += 1;
                     if filtered && flag(id) & T_VISIBLE == 0 {
                         continue;
                     }
@@ -1554,6 +1790,7 @@ impl TopicStore {
                 }
             }
         }
+        visited
     }
 
     /// The children of `parent` (`None`: the root) in the order `order`. Every walk of the
@@ -1653,6 +1890,10 @@ impl TopicStore {
     /// `shift_ok`). The app calls it at the start of each ingest allocation.
     pub fn begin_batch(&mut self) {
         self.shifted = 0;
+        // This allocation reserved the time of a waiting walk. The next render does it.
+        if self.auto_walk == AutoWalk::Held {
+            self.auto_walk = AutoWalk::Due;
+        }
     }
 
     /// A splice of the rows moves `moved` rows (a memmove of 8 bytes each). Returns false when
@@ -1661,6 +1902,10 @@ impl TopicStore {
     fn shift_ok(&mut self, moved: usize) -> bool {
         self.shifted += moved;
         if self.shifted > self.rows.len() {
+            if !self.rows_dirty {
+                // An automatic walk: its time is reserved first (see `walk_bound`).
+                self.auto_walk = AutoWalk::Held;
+            }
             self.rows_dirty = true;
             return false;
         }
@@ -1722,7 +1967,7 @@ impl TopicStore {
                     self.rows.insert(at, id);
                 }
             }
-            Ok(_) => self.rows_dirty = true, // cannot happen: the node is new
+            Ok(_) => self.dirty_now(), // cannot happen: the node is new
         }
     }
 
@@ -1735,7 +1980,7 @@ impl TopicStore {
             return; // the node is not on screen, so its rows do not change
         }
         let Ok(at) = self.row_place(id) else {
-            self.rows_dirty = true; // cannot happen: a shown node has a row
+            self.dirty_now(); // cannot happen: a shown node has a row
             return;
         };
         if expanded {
@@ -1743,6 +1988,8 @@ impl TopicStore {
                 let mut below = Vec::new();
                 self.walk_rows(self.children_in(self.sort, Some(id)), &mut below);
                 self.rows.splice(at + 1..at + 1, below);
+            } else {
+                self.dirty_now(); // a user action: no wait for a merge
             }
         } else {
             let end = at
@@ -1753,6 +2000,8 @@ impl TopicStore {
                     .count();
             if self.shift_ok(self.rows.len() - end) {
                 self.rows.drain(at + 1..end);
+            } else {
+                self.dirty_now();
             }
         }
     }
@@ -1769,7 +2018,7 @@ impl TopicStore {
         self.pending_sort = None;
         if order != self.sort {
             self.sort = order;
-            self.rows_dirty = true;
+            self.dirty_now();
         }
     }
 
@@ -1795,13 +2044,16 @@ impl TopicStore {
     /// snapshot (if the node is in it).
     pub fn get(&self, id: NodeId) -> Option<NodeView<'_>> {
         let n = self.live(id)?;
-        let frozen = self.paused && self.snap_job.is_none();
+        let frozen = self.paused && self.snap_pub;
         let snap = if frozen { self.snap.get(&id) } else { None };
-        let (has_children, expanded) = if self.tf.active {
+        let (has_children, expanded) = if self.pub_filtered {
             // The frozen tree reads the flags of the snapshot (see `T_SNAP_OPEN`).
             let bit = if frozen { T_SNAP_OPEN } else { T_OPEN };
             let open = self.tree_flags.get(id.ix()).copied().unwrap_or(0) & bit != 0;
             (open, open)
+        } else if let Some(s) = snap {
+            // The entry has the state of the snapshot: a new expansion shows with its rows.
+            (s.has_children, s.expanded)
         } else if frozen {
             // The arrival head is the oldest child. A node with only newer children is a leaf
             // in the frozen tree.
@@ -1856,7 +2108,7 @@ impl TopicStore {
         {
             n.expanded = expanded;
             // A tree filter shows its own set of rows, so the flag does not change them.
-            if !self.tf.active && !self.rows_dirty {
+            if !self.pub_filtered && !self.rows_dirty {
                 self.splice_toggle(id);
             }
             if self.paused {
@@ -1989,9 +2241,10 @@ impl TopicStore {
         &self.lf.filter
     }
 
-    /// Sets the tree filter. A new filter starts a rebuild (see `work`). Until the rebuild is
-    /// complete, the tree shows the matches that the rebuild found. The filter generation
-    /// changes. While paused, the list cutoff moves to now. The frozen tree keeps the topics of
+    /// Sets the tree filter. A new filter starts a scan (see `work`). Until the scan is complete,
+    /// the Tree keeps its rows and flags: the next render after the scan publishes both. A new
+    /// filter during a scan starts a new scan, and the old one never publishes. The filter
+    /// generation changes. While paused, the list cutoff moves to now. The frozen tree keeps the topics of
     /// the pause.
     pub fn set_tree_filter(&mut self, filter: TreeFilter) {
         if filter == self.tf.filter {
@@ -2004,13 +2257,22 @@ impl TopicStore {
             filter,
         };
         self.filter_gen += 1;
-        self.tree_flags = if self.tf.active {
-            vec![0; self.nodes.len()]
-        } else {
-            Vec::new()
-        };
+        self.tree_rev += 1;
+        // The published flags and rows stay until the scan of this revision is complete. A
+        // result of an older revision (a scan, or a paused snapshot) never publishes.
+        self.scan_flags = Vec::new();
+        self.scan_alloc = false;
+        self.scan_rev = self.tree_rev;
         self.tree_cursor = 0;
-        self.rows_dirty = true;
+        self.scan = if self.tf.active {
+            Scan::Run
+        } else {
+            // No filter: there are no flags to scan. The next render publishes this.
+            Scan::Done
+        };
+        self.snap_job = None;
+        self.drop_new_snapshot();
+        self.snap_parked = false;
         self.restart_baseline();
     }
 
@@ -2039,7 +2301,7 @@ impl TopicStore {
             || self.nodes_pending()
             || self.scanning
             || self.snap_job.is_some()
-            || (self.tf.active && self.tree_cursor < self.nodes.len())
+            || self.scan == Scan::Run
             || self.list.len() > self.list_cap()
     }
 
@@ -2095,11 +2357,45 @@ impl TopicStore {
 
     /// One tree filter rebuild step. Returns false if none is due.
     fn tree_round(&mut self) -> bool {
-        let due = self.tf.active && self.tree_cursor < self.nodes.len();
-        if due {
+        if self.scan != Scan::Run {
+            return false;
+        }
+        if self.scan_alloc || self.reserve_scan() {
             self.tree_step(WORK_CHUNK);
         }
-        due
+        true
+    }
+
+    /// Reserves the bytes of `scan_flags` (one for each arena slot) against the budget, and
+    /// allocates them. Maintenance makes room first, a few items in each call. If nothing is
+    /// left to evict, the scan parks: it is not work until a budget change, Clear or Resume,
+    /// and the published filter stays. Returns true when the buffer is allocated.
+    fn reserve_scan(&mut self) -> bool {
+        let cap = self.nodes.capacity();
+        for _ in 0..WORK_CHUNK {
+            if self.used() + cap <= self.limits.budget {
+                let mut flags = Vec::with_capacity(cap);
+                flags.resize(self.nodes.len(), 0);
+                self.scan_flags = flags;
+                self.scan_alloc = true;
+                self.tree_cursor = 0;
+                return true;
+            }
+            if !self.evict_one() {
+                if self.nodes_pending() {
+                    // The node eviction (in `work`) frees room: try again in the next round.
+                    return false;
+                }
+                self.scan = Scan::Parked;
+                if self.paused {
+                    // An expansion during the scan waited for its end: show it from the
+                    // published view now.
+                    self.reset_snapshot_walk();
+                }
+                return false;
+            }
+        }
+        false
     }
 
     /// One step of the snapshot, the list rebuild or the row trim.
@@ -2141,8 +2437,14 @@ impl TopicStore {
             self.snap_rows = Vec::new();
             self.snap = HashMap::new();
             self.snap_bytes = 0;
+            self.snap_pub = false;
             self.snap_job = None;
-            self.rows_dirty = true;
+            self.snap_parked = false;
+            self.drop_new_snapshot();
+            if self.scan == Scan::Parked {
+                self.scan = Scan::Run;
+            }
+            self.dirty_now();
             self.stuck_mem = false;
             if let Some(order) = self.pending_sort.take() {
                 self.sort = order;
@@ -2290,6 +2592,9 @@ impl TopicStore {
         self.node_bytes
             + self.slack_bytes()
             + self.snap_bytes
+            + self.new_bytes
+            + self.scan_flags.capacity()
+            + self.tree_flags.capacity()
             + self.removed.len() * size_of::<RowId>()
     }
 
@@ -2306,6 +2611,16 @@ impl TopicStore {
         self.limits.node_budget = budget / 4;
         self.stuck_mem = false;
         self.stuck_nodes = false;
+        // A budget change is a retry for a parked scan and a parked snapshot restart.
+        if self.scan == Scan::Parked {
+            self.scan = Scan::Run;
+        }
+        if self.snap_parked {
+            self.snap_parked = false;
+            if self.paused {
+                self.reset_snapshot_walk();
+            }
+        }
         budget
     }
 
@@ -2396,20 +2711,34 @@ impl TopicStore {
             let parent = self.nodes[id.ix()].parent;
             self.unlink(parent, id);
             // The rows first: the place of the node is found by its path.
+            // The published rows and flags first. The next render leaves the node out (a rebuild
+            // or a removal pass), so a removed node never stays published.
             let mut was_visible = false;
-            if self.tf.active {
+            if self.pub_filtered {
                 was_visible = self.tree_flags[id.ix()] & T_VISIBLE != 0;
-                self.rows_dirty |= was_visible;
+                self.rows_stale |= was_visible;
                 self.tree_flags[id.ix()] = 0;
             } else if !self.rows_dirty && self.children_shown(parent) {
                 match self.row_place(id) {
                     Ok(at) => {
                         if self.shift_ok(self.rows.len() - at - 1) {
                             self.rows.remove(at);
+                        } else {
+                            // The rebuild waits: the removal pass drops the node meanwhile.
+                            self.rows_stale = true;
                         }
                     }
-                    Err(_) => self.rows_dirty = true,
+                    Err(_) => self.dirty_now(),
                 }
+            } else if self.rows_dirty {
+                // A rebuild is due but can wait: the removal pass drops the node meanwhile.
+                self.rows_stale = true;
+            }
+            // The flags of a running scan, for the filter that is not published yet.
+            let mut scan_visible = false;
+            if self.scan != Scan::None && self.scan_alloc && self.tf.active {
+                scan_visible = self.scan_flags[id.ix()] & T_VISIBLE != 0;
+                self.scan_flags[id.ix()] = 0;
             }
             let n = &mut self.nodes[id.ix()];
             let name = std::mem::take(&mut n.name);
@@ -2473,23 +2802,11 @@ impl TopicStore {
             // chevron.
             // ponytail: the check scans the children of such an ancestor (it stops at the first
             // visible one). A very wide parent with no visible child is one long scan.
-            let mut up = parent;
-            while was_visible && let Some(a) = up {
-                let flags = self.tree_flags[a.ix()];
-                let n = &self.nodes[a.ix()];
-                let open = n
-                    .children
-                    .values()
-                    .any(|c| self.tree_flags[c.ix()] & T_VISIBLE != 0);
-                if open {
-                    break;
-                }
-                if flags & T_MATCH != 0 {
-                    self.tree_flags[a.ix()] = flags & !(T_OPEN | T_SNAP_OPEN);
-                    break;
-                }
-                self.tree_flags[a.ix()] = 0;
-                up = n.parent;
+            if was_visible {
+                close_ancestors(&self.nodes, &mut self.tree_flags, parent);
+            }
+            if scan_visible {
+                close_ancestors(&self.nodes, &mut self.scan_flags, parent);
             }
             let Some(p) = parent else { return };
             let pn = &self.nodes[p.ix()];
@@ -2690,9 +3007,11 @@ impl TopicStore {
         self.scanning
     }
 
-    /// One step of the tree filter rebuild. Returns true if nodes remain.
+    /// One step of the tree filter scan. Returns true while the scan goes on. At the end the
+    /// result waits for a render (`publish`). Paused, the new snapshot starts now, so the frozen
+    /// tree takes the result once, when its snapshot is complete.
     fn tree_step(&mut self, n: usize) -> bool {
-        if !self.tf.active {
+        if self.scan != Scan::Run {
             return false;
         }
         let start = self.tree_cursor;
@@ -2703,15 +3022,23 @@ impl TopicStore {
             }
         }
         self.tree_cursor = end;
-        if self.paused && end == self.nodes.len() && end > start {
-            // The frozen tree takes the result of the rebuild once, when it is complete.
-            self.reset_snapshot_walk();
+        if end == self.nodes.len() {
+            self.scan = Scan::Done;
+            if self.paused {
+                self.reset_snapshot_walk();
+            }
         }
-        self.tree_tail()
+        self.scan == Scan::Run
     }
 
-    fn tree_tail(&self) -> bool {
-        self.tree_cursor < self.nodes.len()
+    /// The flags of the current filter: the scan buffer while a scan is in flight, else the
+    /// published flags.
+    fn target_flags(&mut self) -> &mut Vec<u8> {
+        if self.scan == Scan::None {
+            &mut self.tree_flags
+        } else {
+            &mut self.scan_flags
+        }
     }
 
     /// Tests one node against the tree filter. A match and its ancestors become visible.
@@ -2723,11 +3050,17 @@ impl TopicStore {
         if !hit {
             return;
         }
-        self.tree_flags[id.ix()] |= T_MATCH | T_VISIBLE;
+        let scanning = self.scan != Scan::None;
+        let flags = if scanning {
+            &mut self.scan_flags
+        } else {
+            &mut self.tree_flags
+        };
+        flags[id.ix()] |= T_MATCH | T_VISIBLE;
         // An ancestor that is open has open ancestors, so the walk stops there.
         let mut up = n.parent;
         while let Some(p) = up {
-            let f = &mut self.tree_flags[p.ix()];
+            let f = &mut flags[p.ix()];
             if *f & T_OPEN != 0 {
                 break;
             }
@@ -2737,10 +3070,10 @@ impl TopicStore {
         // Paused: the snapshot counts only a match that is not newer than the pause. A newer
         // match must not make its ancestors show. This walk has its own stop.
         if self.paused && n.born <= self.born_cutoff {
-            self.tree_flags[id.ix()] |= T_SNAP_VISIBLE;
+            flags[id.ix()] |= T_SNAP_VISIBLE;
             let mut up = n.parent;
             while let Some(p) = up {
-                let f = &mut self.tree_flags[p.ix()];
+                let f = &mut flags[p.ix()];
                 if *f & T_SNAP_OPEN != 0 {
                     break;
                 }
@@ -2748,7 +3081,10 @@ impl TopicStore {
                 up = self.nodes[p.ix()].parent;
             }
         }
-        self.rows_dirty = true;
+        // A match with no scan in flight changes the published flags: the next render rebuilds.
+        if !scanning {
+            self.dirty_now();
+        }
     }
 
     /// The pause starts: the tree freezes now. The cutoff is set once here, and it stays until
@@ -2756,25 +3092,39 @@ impl TopicStore {
     fn start_snapshot(&mut self) {
         self.born_cutoff = self.seq;
         // Every match so far is not newer than the cutoff.
-        for f in &mut self.tree_flags {
+        for f in self.tree_flags.iter_mut().chain(&mut self.scan_flags) {
             *f = (*f & (T_MATCH | T_VISIBLE | T_OPEN)) | ((*f & (T_VISIBLE | T_OPEN)) << 2);
         }
         self.restart_baseline();
     }
 
-    /// Starts the snapshot walk again (an expansion, the end of a filter scan, a filter change).
-    /// The old frozen tree is dropped. `snap_step` builds the new one. The cutoff and the
-    /// `T_SNAP_*` flags stay, so a node made after the pause never shows.
+    /// Asks for a new snapshot (an expansion, the end of a filter scan, a filter change). The
+    /// published snapshot stays on screen until the new one is complete (`publish`). Requests
+    /// between two steps join into one job. While a filter scan runs, a published snapshot stays
+    /// and the end of the scan asks again. Without a published snapshot the job shows the
+    /// published view at once (also for a parked scan). After a failed reserve only a budget
+    /// change, Clear or Resume asks again.
+    /// The cutoff and the `T_SNAP_*` flags stay, so a node made after the pause never shows.
     fn reset_snapshot_walk(&mut self) {
-        self.snap_rows = Vec::new();
-        self.snap = HashMap::new();
-        self.snap_bytes = 0;
+        if self.snap_parked || (self.snap_pub && self.scan == Scan::Run) {
+            return;
+        }
+        self.new_ready = false;
         self.snap_job = Some(SnapJob {
+            fresh: true,
             stack: vec![SnapFrame {
                 parent: None,
                 last: None,
             }],
         });
+    }
+
+    /// Drops the snapshot that is being built (or waits to publish).
+    fn drop_new_snapshot(&mut self) {
+        self.new_rows = Vec::new();
+        self.new_snap = HashMap::new();
+        self.new_bytes = 0;
+        self.new_ready = false;
     }
 
     /// The child of `parent` after `last` in the active order, or the first child if `last` is
@@ -2819,7 +3169,19 @@ impl TopicStore {
         let Some(mut job) = self.snap_job.take() else {
             return false;
         };
-        let filtered = self.tf.active;
+        if job.fresh {
+            // The first step of a restart drops what the job before it had built.
+            job.fresh = false;
+            self.drop_new_snapshot();
+        }
+        // A complete scan that waits for its snapshot gives its flags. Else the snapshot shows
+        // the published view, also while a scan runs or is parked.
+        let use_scan = self.scan == Scan::Done;
+        let filtered = if use_scan {
+            self.tf.active
+        } else {
+            self.pub_filtered
+        };
         let mut left = n;
         let mut done = false;
         'walk: while left > 0 {
@@ -2832,12 +3194,19 @@ impl TopicStore {
                 job.stack.pop();
                 continue;
             };
-            let flags = self.tree_flags.get(id.ix()).copied().unwrap_or(0);
+            // The flags of the current filter: a complete scan that waits for its snapshot, or the
+            // published ones.
+            let src = if use_scan {
+                &self.scan_flags
+            } else {
+                &self.tree_flags
+            };
+            let flags = src.get(id.ix()).copied().unwrap_or(0);
             let skip = self.nodes[id.ix()].born > self.born_cutoff
                 || (filtered && flags & T_SNAP_VISIBLE == 0);
             let mut open = false;
             if !skip {
-                if self.snap_rows.len() >= SNAPSHOT_MAX_ROWS {
+                if self.new_rows.len() >= SNAPSHOT_MAX_ROWS {
                     done = true;
                     break;
                 }
@@ -2851,7 +3220,11 @@ impl TopicStore {
                     // The same text as the live row: no control or direction characters.
                     crate::decode::preview(&m.payload, SNAPSHOT_PREVIEW_BYTES).into()
                 });
+                let has =
+                    node.head != NIL && self.nodes[node.head as usize].born <= self.born_cutoff;
                 let entry = SnapEntry {
+                    has_children: if filtered { open } else { has },
+                    expanded: open && has,
                     fresh: node.fresh,
                     msg_count: node.msg_count,
                     subtree_msgs: node.subtree_msgs,
@@ -2865,13 +3238,20 @@ impl TopicStore {
                     }
                     left -= 1;
                     if !self.evict_one() {
+                        if self.snap_pub {
+                            // The restart cannot make room: it ends, and the old snapshot
+                            // stays. Only a budget change, Clear or Resume tries again.
+                            self.drop_new_snapshot();
+                            self.snap_parked = true;
+                            return false;
+                        }
                         done = true;
                         break 'walk;
                     }
                 }
-                self.snap_bytes += cost;
-                self.snap_rows.push(id);
-                self.snap.insert(id, entry);
+                self.new_bytes += cost;
+                self.new_rows.push(id);
+                self.new_snap.insert(id, entry);
             }
             if let Some(top) = job.stack.last_mut() {
                 top.last = Some(id);
@@ -2884,10 +3264,42 @@ impl TopicStore {
             }
         }
         if done || job.stack.is_empty() {
+            self.new_ready = true;
+            self.new_rev = self.tree_rev;
             return false;
         }
         self.snap_job = Some(job);
         true
+    }
+}
+
+/// Sets the flag of the node in this slot to 0 (a new node, or a reused slot).
+fn zero_flag(flags: &mut Vec<u8>, id: NodeId) {
+    match flags.get_mut(id.ix()) {
+        Some(f) => *f = 0,
+        None => flags.push(0),
+    }
+}
+
+/// A visible node left. Each ancestor that has no visible child closes: a node that matches by
+/// itself stays visible with no chevron, any other one hides. The walk stops at the first
+/// ancestor that stays open. The open flag comes from the visible children only.
+// ponytail: the check scans the children of such an ancestor (it stops at the first visible
+// one). A very wide parent with no visible child is one long scan.
+fn close_ancestors(nodes: &[Node], flags: &mut [u8], parent: Option<NodeId>) {
+    let mut up = parent;
+    while let Some(a) = up {
+        let f = flags[a.ix()];
+        let n = &nodes[a.ix()];
+        if n.children.values().any(|c| flags[c.ix()] & T_VISIBLE != 0) {
+            break;
+        }
+        if f & T_MATCH != 0 {
+            flags[a.ix()] = f & !(T_OPEN | T_SNAP_OPEN);
+            break;
+        }
+        flags[a.ix()] = 0;
+        up = n.parent;
     }
 }
 
@@ -2978,7 +3390,7 @@ mod tests {
     }
 
     fn row_paths(s: &mut TopicStore) -> Vec<String> {
-        let rows = s.rows().to_vec();
+        let rows = s.shown().to_vec();
         rows.into_iter().map(|id| s.path(id)).collect()
     }
 
@@ -3241,8 +3653,19 @@ mod tests {
         }
 
         // The tree filter.
-        if s.tf.active {
+        if s.pub_filtered {
             assert_eq!(s.tree_flags.len(), s.nodes.len());
+        } else {
+            assert!(s.tree_flags.is_empty());
+        }
+        // The flags of the current filter: the published ones, or the ones of the scan.
+        let current = match s.scan {
+            _ if !s.tf.active => None,
+            Scan::None => Some(&s.tree_flags),
+            _ => s.scan_alloc.then_some(&s.scan_flags),
+        };
+        if let Some(flags) = current {
+            assert_eq!(flags.len(), s.nodes.len());
             let c = s.tree_cursor;
             let mut want = vec![0u8; c];
             for i in 0..c {
@@ -3256,11 +3679,12 @@ mod tests {
                     }
                 }
             }
-            let live_bits: Vec<u8> = s.tree_flags.iter().map(|f| f & 7).collect();
+            let live_bits: Vec<u8> = flags.iter().map(|f| f & 7).collect();
             assert_eq!(&live_bits[..c], &want[..]);
             assert!(live_bits[c..].iter().all(|&f| f == 0));
-        } else {
-            assert!(s.tree_flags.is_empty());
+        }
+        if s.scan == Scan::None {
+            assert!(!s.scan_alloc && s.scan_flags.is_empty());
         }
 
         // Pause.
@@ -3270,14 +3694,28 @@ mod tests {
             .map(|e| SNAP_OVERHEAD + e.preview.len())
             .sum();
         assert_eq!(s.snap_bytes, snap);
+        let new: usize = s
+            .new_snap
+            .values()
+            .map(|e| SNAP_OVERHEAD + e.preview.len())
+            .sum();
+        assert_eq!(s.new_bytes, new);
         assert_eq!(s.snap.len(), s.snap_rows.len());
         assert!(s.removed.is_empty() || s.paused);
         assert!(s.removed.iter().is_sorted());
         assert!(s.removed.iter().all(|id| id.0 < front && id.0 < s.cutoff));
 
         let slack = (s.nodes.capacity() - live_count) * NODE_NEW_BYTES;
-        let total =
-            nodes + slack + latest + hist + list + snap + s.removed.len() * size_of::<RowId>();
+        let total = nodes
+            + slack
+            + latest
+            + hist
+            + list
+            + snap
+            + new
+            + s.scan_flags.capacity()
+            + s.tree_flags.capacity()
+            + s.removed.len() * size_of::<RowId>();
         assert_eq!(s.stats().used_bytes, total);
         assert!(total <= s.hard_limit(), "over the hard ceiling");
         assert!(s.node_bytes <= lim.node_budget);
@@ -3758,7 +4196,7 @@ mod tests {
         assert_eq!(s.insert(msg("b", b"1")), Insert::TopicDropped);
         let a = s.find("a").expect("a");
         s.set_expanded(a, true);
-        assert_eq!(s.rows().len(), 1);
+        assert_eq!(s.shown().len(), 1);
         sent(&mut s, 7, "a", b"x");
         s.set_list_filter(ListFilter {
             text: "a".into(),
@@ -3768,7 +4206,7 @@ mod tests {
         let old = RowId(s.next_row - 1);
         s.clear();
         assert_eq!(s.stats(), StoreStats::default());
-        assert!(s.rows().is_empty());
+        assert!(s.shown().is_empty());
         assert_eq!(s.find("a"), None);
         assert!(!s.is_paused());
         assert_eq!(s.list_len(), 0);
@@ -3831,7 +4269,7 @@ mod tests {
         assert_eq!(s.node(site).subtree_msgs, 10_000);
         assert_eq!(s.node(site).subtree_topics, 1000);
         s.set_expanded(site, true);
-        assert_eq!(s.rows().len(), 10 + 10);
+        assert_eq!(s.shown().len(), 10 + 10);
         audit(&s);
     }
 
@@ -4446,13 +4884,13 @@ mod tests {
             ..TreeFilter::default()
         });
         assert!(s.work(Instant::now()), "700 nodes need more than one step");
-        let partial = s.rows().len();
+        let partial = s.shown().len();
         // A node that arrives during the rebuild is covered.
         s.insert(msg("g1/n6-late", b"1"));
         s.insert(msg("g1/other", b"1"));
         audit(&s);
         drain(&mut s);
-        assert!(s.rows().len() > partial);
+        assert!(s.shown().len() > partial);
         let paths = row_paths(&mut s);
         assert!(paths.contains(&"g1/n6-late".to_string()));
         assert!(!paths.contains(&"g1/other".to_string()));
@@ -4717,7 +5155,7 @@ mod tests {
         s.set_paused(false);
         assert!(s.node(z).has_children, "a chevron after Resume");
         assert_eq!(s.stats().used_bytes, {
-            let _ = s.rows();
+            let _ = s.shown();
             s.stats().used_bytes
         });
         assert!(s.node(ab).preview.is_none());
@@ -4754,6 +5192,7 @@ mod tests {
         s.set_expanded(s.find("a/b").expect("a/b"), true);
         s.set_paused(true);
         drain(&mut s);
+        s.shown(); // the render publishes the snapshot
         s.insert(at("a/b/d", 20));
         assert_eq!(f(&s, "a/b/d"), 6, "frozen with the counts");
         assert_eq!(f(&s, "a"), 10);
@@ -4777,7 +5216,7 @@ mod tests {
         s.set_paused(true);
         drain(&mut s);
         audit(&s);
-        assert!(s.rows().len() <= 600);
+        assert!(s.shown().len() <= 600);
         assert!(s.stats().used_bytes <= 400_000);
     }
 
@@ -4927,7 +5366,7 @@ mod tests {
                 s.begin_batch();
                 assert_eq!(row_paths(s), want, "{order:?}: {what}");
                 let rebuilt = s.rebuild_rows();
-                assert_eq!(s.rows(), &rebuilt[..], "{order:?}: {what}");
+                assert_eq!(s.shown(), &rebuilt[..], "{order:?}: {what}");
                 audit(s);
             };
             // Every step up to the filter changes the rows with splices only.
@@ -5122,9 +5561,10 @@ mod tests {
             show_only: None,
         });
         drain(&mut s);
+        s.shown(); // the render publishes the scan
         let p = s.find("p").expect("p");
         assert!(s.get(p).is_some_and(|v| v.has_children && v.expanded));
-        assert_eq!(s.rows().len(), 4, "o, o/p, p, p/c");
+        assert_eq!(s.shown().len(), 4, "o, o/p, p, p/c");
         s.remove_leaf(s.find("p/c").expect("p/c"));
         let p = s.find("p").expect("p");
         let v = s.get(p).expect("p stays");
@@ -5177,29 +5617,29 @@ mod tests {
         for i in 0..5_000 {
             s.insert(msg(&format!("old{i}"), b"1"));
         }
-        assert_eq!(s.rows().len(), 5_000);
+        assert_eq!(s.shown().len(), 5_000);
         // 1 000 new topics: each one goes to the top and moves all the rows.
         s.begin_batch();
         let (walks, t0) = (s.walks, Instant::now());
         for i in 0..1_000 {
             s.insert(msg(&format!("new{i}"), b"1"));
         }
-        let rows = s.rows().len();
+        let rows = s.shown().len();
         eprintln!("1000 new root topics at the top: {:?}", t0.elapsed());
         assert_eq!(rows, 6_000);
         assert_eq!(s.walks, walks + 1, "one rebuild, not 1000 memmoves");
         assert_eq!(row_paths(&mut s)[0], "new999");
         let rebuilt = s.rebuild_rows();
-        assert_eq!(s.rows(), &rebuilt[..]);
+        assert_eq!(s.shown(), &rebuilt[..]);
         // A short batch that fits (the shift is below the row count) splices.
         s.set_tree_sort(TreeSort::NewAtBottom);
-        s.rows();
+        s.shown();
         s.begin_batch();
         let walks = s.walks;
         for i in 0..100 {
             s.insert(msg(&format!("late{i}"), b"1"));
         }
-        s.rows();
+        s.shown();
         assert_eq!(s.walks, walks, "splices only");
         audit(&s);
     }
@@ -5311,9 +5751,9 @@ mod tests {
                 let k = shuffled(i);
                 s.insert(msg(&format!("r{}/{k:06}_{i}", k % 10), b"1"));
             }
-            assert!(s.rows().len() > 90_000, "{}", s.rows().len());
+            assert!(s.shown().len() > 90_000, "{}", s.shown().len());
             let full = s.rebuild_rows();
-            assert_eq!(s.rows(), &full[..]);
+            assert_eq!(s.shown(), &full[..]);
             // Each insert and each removal is one batch, as at a low message rate. The
             // measure is the call itself: the splice happens there, not in `rows()`.
             let (mut ins, mut del, mut ids) = (Vec::new(), Vec::new(), Vec::new());
@@ -5335,7 +5775,7 @@ mod tests {
             }
             assert!(!s.rows_dirty, "{order:?}: single removals splice");
             let full = s.rebuild_rows();
-            assert_eq!(s.rows(), &full[..]);
+            assert_eq!(s.shown(), &full[..]);
             // An expand or collapse of a big node splices once.
             let r0 = s.find("r0").expect("root");
             let mut toggle = Duration::ZERO;
@@ -5347,7 +5787,7 @@ mod tests {
                 assert!(!s.rows_dirty, "{order:?}: the toggle splices");
             }
             let full = s.rebuild_rows();
-            assert_eq!(s.rows(), &full[..]);
+            assert_eq!(s.shown(), &full[..]);
             // One OS pause on a shared runner can make the worst sample slow, so the test checks
             // the 99th percentile. A rebuild of all rows takes about 10 ms at this size.
             let mut report = Vec::new();
@@ -5432,7 +5872,7 @@ mod tests {
                     if let Some(id) = s.find(&format!("site{}", i / 20_000 % 50)) {
                         s.set_expanded(id, true);
                     }
-                    let n = s.rows().len();
+                    let n = s.shown().len();
                     assert!(tree_filter || n > 0);
                 }
             }
@@ -5674,7 +6114,7 @@ mod tests {
                     s.work(Instant::now());
                 }
                 96..=97 => {
-                    let ids = s.rows().to_vec();
+                    let ids = s.shown().to_vec();
                     if let Some(id) = ids.get(rng.below(ids.len().max(1))) {
                         s.set_expanded(*id, rng.below(2) == 0);
                     }
@@ -5704,12 +6144,12 @@ mod tests {
         }
         let r = s.find("r").expect("r");
         s.set_expanded(r, true);
-        assert_eq!(s.rows().len(), 100_001);
+        assert_eq!(s.shown().len(), 100_001);
         s.set_paused(true);
         // The call only records the cutoff and starts the job.
         assert!(s.snap_rows.is_empty() && s.has_work());
         assert_eq!(
-            s.rows().len(),
+            s.shown().len(),
             100_001,
             "live rows until the snapshot is done"
         );
@@ -5725,8 +6165,8 @@ mod tests {
             }
         }
         assert!(calls >= SNAPSHOT_MAX_ROWS / SNAP_CHUNK, "{calls} slices");
-        assert_eq!(s.rows().len(), SNAPSHOT_MAX_ROWS, "the cap stays");
-        let rows = s.rows().to_vec();
+        assert_eq!(s.shown().len(), SNAPSHOT_MAX_ROWS, "the cap stays");
+        let rows = s.shown().to_vec();
         assert!(rows.iter().all(|id| !s.path(*id).starts_with("late")));
         assert_eq!(s.node(rows[5]).preview, Some("x"));
         audit(&s);
@@ -5749,7 +6189,7 @@ mod tests {
         s.set_paused(true);
         s.insert(msg("new", b"x"));
         drain(&mut s);
-        assert_eq!(s.rows().len(), 1000, "no node from after the pause");
+        assert_eq!(s.shown().len(), 1000, "no node from after the pause");
         audit(&s);
     }
 
@@ -5879,7 +6319,7 @@ mod tests {
         });
         let (n3, worst3, total3) = slices(&mut s);
         let t = Instant::now();
-        let rows = s.rows().len();
+        let rows = s.shown().len();
         let rows_time = t.elapsed();
         assert!(rows > 0);
         s.set_tree_filter(TreeFilter {
@@ -5888,7 +6328,7 @@ mod tests {
         });
         slices(&mut s);
         let t = Instant::now();
-        let rows3 = s.rows().len();
+        let rows3 = s.shown().len();
         let rows3_time = t.elapsed();
         assert_eq!(rows3, 1 + 100 + 10_000, "site3, its lines, its devices");
         let t = Instant::now();
@@ -5906,7 +6346,7 @@ mod tests {
         s.set_paused(true);
         let pause_max_time = t.elapsed();
         drain(&mut s);
-        assert_eq!(s.rows().len(), SNAPSHOT_MAX_ROWS);
+        assert_eq!(s.shown().len(), SNAPSHOT_MAX_ROWS);
         audit(&s);
         println!(
             "perf: fill {fill:?}; list text: {n} slices, worst {worst:?}, total {total:?}, {list_text} rows; \
@@ -6262,7 +6702,7 @@ mod tests {
         // The pause stays, and it is empty at once: no snapshot job, and a new topic stays hidden.
         assert!(s.is_paused() && !s.has_work());
         s.insert(msg("c/d", b"1"));
-        assert!(s.rows().is_empty() && s.list_len() == 0);
+        assert!(s.shown().is_empty() && s.list_len() == 0);
         assert!(s.has_retained_topic("done"));
         // The record of the publish that is still open survives, and its result comes later.
         s.set_send_status(2, SendStatus::Acknowledged);
@@ -6362,5 +6802,478 @@ mod tests {
         assert_eq!(s.sent_retained.by_topic.len(), MAX_SENT_RETAINED);
         assert_eq!(s.sent_retained.order.len(), MAX_SENT_RETAINED);
         assert!(!s.has_retained_topic("many/0") && s.has_retained_topic("many/1028"));
+    }
+
+    /// A store with `n` root topics `t00`.. and the topic `a/x` under an open `a`, and the match
+    /// `zz/late` made last, so a scan finds it at the end.
+    fn late_match_store(n: usize) -> TopicStore {
+        let mut s = TopicStore::new(big());
+        s.insert(msg("a/x", b"1"));
+        let a = s.find("a").expect("a");
+        s.set_expanded(a, true);
+        for i in 0..n {
+            s.insert(msg(&format!("t{i:02}"), b"1"));
+        }
+        s.insert(msg("zz/late", b"1"));
+        s.shown();
+        s
+    }
+
+    fn filter(text: &str) -> TreeFilter {
+        TreeFilter {
+            text: text.into(),
+            show_only: None,
+        }
+    }
+
+    #[test]
+    fn a_filter_edit_with_a_late_match_keeps_the_tree_until_it_publishes() {
+        let mut s = late_match_store(100);
+        let before = s.rows().to_vec();
+        let a = s.find("a").expect("a");
+        assert!(s.get(a).is_some_and(|v| v.has_children && v.expanded));
+        s.set_tree_filter(filter("late"));
+        assert!(s.has_work() && !s.pending_publish());
+        // The scan has 3 rounds or more. Nothing changes on screen while it runs.
+        let mut rounds = 0;
+        while s.scan == Scan::Run {
+            assert_eq!(s.shown(), &before[..], "no empty or partial tree");
+            assert!(s.get(a).is_some_and(|v| v.has_children && v.expanded));
+            s.work(Instant::now());
+            rounds += 1;
+        }
+        assert!(rounds >= 3);
+        // The scan is complete, but only the render publishes it: rows(), get() keep the old view.
+        assert!(s.pending_publish() && !s.has_work());
+        assert_eq!(s.rows(), &before[..]);
+        assert!(s.get(a).is_some_and(|v| v.has_children && v.expanded));
+        assert_eq!(row_paths(&mut s), ["zz", "zz/late"]);
+        assert!(s.get(a).is_some_and(|v| !v.has_children), "a is hidden now");
+        // The filter is cleared: the published view returns in one render.
+        s.set_tree_filter(filter(""));
+        assert_eq!(s.rows().len(), 2, "until the render");
+        assert_eq!(s.shown(), &before[..]);
+        audit(&s);
+    }
+
+    #[test]
+    fn a_new_filter_text_during_a_scan_never_publishes_the_old_result() {
+        let mut s = late_match_store(100);
+        // The result of filter A is complete, and no render has published it.
+        s.set_tree_filter(filter("t0"));
+        drain(&mut s);
+        assert_eq!(s.scan, Scan::Done);
+        // Filter B replaces it: the render shows only B, never A.
+        s.set_tree_filter(filter("late"));
+        assert_eq!(s.scan, Scan::Run);
+        assert!(s.scan_rev == s.tree_rev);
+        assert_eq!(
+            s.shown().len(),
+            103,
+            "A is not published, the old view stays"
+        );
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["zz", "zz/late"]);
+        // A new text in the middle of a scan: the half result of A goes.
+        s.set_tree_filter(filter("t1"));
+        s.work(Instant::now());
+        s.set_tree_filter(filter("x"));
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["a", "a/x"]);
+        audit(&s);
+    }
+
+    #[test]
+    fn input_paths_never_publish_a_pending_change() {
+        let mut s = late_match_store(5);
+        let before = s.rows().to_vec();
+        s.set_tree_sort(TreeSort::NameAsc); // a rebuild is pending
+        s.set_tree_filter(filter("t0"));
+        drain(&mut s); // a filter result is pending
+        for _ in 0..3 {
+            assert_eq!(s.rows(), &before[..]);
+        }
+        assert!(s.pending_publish());
+        assert_eq!(s.publish().len(), 5, "t00 to t04 match, sorted by name");
+        assert!(!s.pending_publish());
+    }
+
+    #[test]
+    fn an_eviction_of_the_only_filter_match_removes_its_parent_in_the_same_render() {
+        let mut s = TopicStore::new(big());
+        for t in ["p", "p/q", "o", "o/n"] {
+            s.insert(msg(t, b"1"));
+        }
+        s.set_tree_filter(filter("q"));
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["p", "p/q"]);
+        let old = s.find("p/q").expect("p/q");
+        // `p` has a message of its own, so it survives the removal of its child.
+        s.remove_leaf(old);
+        assert!(s.find("p").is_some());
+        assert!(s.rows().contains(&old), "the render has not run yet");
+        let rows = s.shown().to_vec();
+        assert!(
+            rows.is_empty(),
+            "the parent left in the same render: {rows:?}"
+        );
+        assert!(!s.pending_publish());
+        // A new topic in the reused slot never brings the dead id back.
+        s.insert(msg("p/q2", b"1"));
+        s.insert(msg("q3", b"1"));
+        let rows = s.shown().to_vec();
+        assert!(!rows.contains(&old));
+        assert!(rows.iter().all(|id| s.get(*id).is_some()), "no blank row");
+        assert_eq!(row_paths(&mut s), ["q3", "p", "p/q2"]);
+        audit(&s);
+    }
+
+    #[test]
+    fn an_eviction_leaves_no_blank_row_also_when_a_rebuild_waits() {
+        let mut s = TopicStore::new(big());
+        s.insert(msg("keep", b"1"));
+        s.insert(msg("gone", b"1"));
+        s.shown();
+        // 30 new root topics: the shift count asks for one rebuild, and it waits (no merge yet).
+        for i in 0..30 {
+            s.insert(msg(&format!("n{i:02}"), b"1"));
+        }
+        assert!(s.walk_held());
+        let gone = s.find("gone").expect("gone");
+        s.remove_leaf(gone);
+        // No message follows. The render drops the dead id with one removal pass.
+        let rows = s.publish().to_vec();
+        assert!(!rows.contains(&gone));
+        assert!(rows.iter().all(|id| s.get(*id).is_some()), "no blank row");
+        assert!(s.walk_held(), "the rebuild still waits for its reserve");
+        assert_eq!(s.shown().len(), 31, "keep and the 30 new ones");
+        audit(&s);
+    }
+
+    #[test]
+    fn a_walk_waits_for_a_merge_that_reserved_its_time() {
+        let mut s = TopicStore::new(big());
+        s.shown();
+        assert_eq!(s.walk_bound(), None);
+        for i in 0..20 {
+            s.insert(msg(&format!("n{i:02}"), b"1"));
+        }
+        s.walk_ns = 1_000_000; // 1 ms for each node: a bound of 20 ms
+        assert!(s.walk_held() && s.pending_publish());
+        assert_eq!(s.walk_bound(), Some(Duration::from_millis(20)));
+        assert!(s.publish().len() < 20, "the render does not walk");
+        // The next allocation reserves the time. Then the render walks, and measures.
+        s.begin_batch();
+        assert!(!s.walk_held() && s.walk_bound().is_some());
+        assert_eq!(s.publish().len(), 20);
+        assert_eq!(s.walk_bound(), None);
+        assert!(s.walk_ns < 1_000_000, "measured: {} ns", s.walk_ns);
+        // A user action never waits: an expansion that moves more rows than there are rows.
+        for i in 0..20 {
+            s.insert(msg(&format!("a/{i:02}"), b"1"));
+        }
+        s.begin_batch();
+        s.shown();
+        let a = s.find("a").expect("a");
+        s.set_expanded(a, true);
+        assert!(!s.walk_held());
+        assert_eq!(s.publish().len(), 41);
+    }
+
+    #[test]
+    fn an_expansion_while_paused_keeps_the_old_snapshot_until_the_new_one_is_complete() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
+        for i in 0..40 {
+            s.insert(msg(&format!("t{i:02}/x"), b"1"));
+        }
+        s.set_paused(true);
+        drain(&mut s);
+        let old = s.shown().to_vec();
+        assert_eq!(old.len(), 40);
+        let t00 = s.find("t00").expect("t00");
+        s.insert(msg("live/new", b"1")); // made after the pause
+        s.set_expanded(t00, true); // the live rows change at once, the frozen ones do not
+        assert!(s.has_work());
+        assert_eq!(s.shown(), &old[..], "no live rows");
+        assert!(s.get(t00).is_some_and(|v| v.has_children && !v.expanded));
+        s.work(Instant::now()); // one step: the new snapshot is partial
+        assert!(s.has_work());
+        assert_eq!(s.shown(), &old[..]);
+        assert!(s.get(t00).is_some_and(|v| !v.expanded), "the old chevron");
+        drain(&mut s);
+        assert_eq!(s.rows(), &old[..], "complete, but not published yet");
+        // The render publishes the rows and the chevron together.
+        assert_eq!(s.publish().len(), 41);
+        assert!(s.get(t00).is_some_and(|v| v.has_children && v.expanded));
+        assert!(
+            row_paths(&mut s).iter().all(|p| p != "live"),
+            "newer than the pause"
+        );
+        // Two expansions between two steps are one restart.
+        let t01 = s.find("t01").expect("t01");
+        let t02 = s.find("t02").expect("t02");
+        s.set_expanded(t01, true);
+        s.set_expanded(t02, true);
+        drain(&mut s);
+        assert_eq!(s.shown().len(), 43);
+        audit(&s);
+    }
+
+    #[test]
+    fn a_filter_typed_while_a_paused_snapshot_builds_never_shows_the_old_filter() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
+        for i in 0..40 {
+            s.insert(msg(&format!("a{i:02}"), b"1"));
+            s.insert(msg(&format!("b{i:02}"), b"1"));
+        }
+        s.set_paused(true);
+        drain(&mut s);
+        assert_eq!(s.shown().len(), 80);
+        // Filter A: its scan is complete and its snapshot starts, but is not complete.
+        s.set_tree_filter(filter("a"));
+        while s.scan == Scan::Run {
+            s.work(Instant::now());
+            assert_eq!(s.shown().len(), 80, "the old snapshot stays");
+        }
+        assert!(s.snap_job.is_some());
+        s.work(Instant::now());
+        assert_eq!(s.shown().len(), 80);
+        // Filter B replaces it before the snapshot of A is complete.
+        s.set_tree_filter(filter("b"));
+        assert!(s.snap_job.is_none() && !s.new_ready, "the job of A is gone");
+        while s.has_work() {
+            s.work(Instant::now());
+            let paths = row_paths(&mut s);
+            assert!(
+                paths.len() == 80 || paths.iter().all(|p| p.starts_with('b')),
+                "never the snapshot of A"
+            );
+        }
+        assert_eq!(row_paths(&mut s).len(), 40);
+        assert!(row_paths(&mut s).iter().all(|p| p.starts_with('b')));
+        // The chevrons and flags are the ones of B.
+        assert!(s.pub_filtered && s.tf.filter.text == "b");
+        audit(&s);
+    }
+
+    #[test]
+    fn a_paused_restart_that_cannot_reserve_memory_ends_and_keeps_the_old_snapshot() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
+        for i in 0..20 {
+            s.insert(msg(&format!("t{i:02}/x"), b"1"));
+        }
+        s.set_paused(true);
+        drain(&mut s);
+        let old = s.shown().to_vec();
+        let t00 = s.find("t00").expect("t00");
+        // The nodes cannot go while paused, and the budget cannot take a second snapshot.
+        s.limits.budget = 1;
+        s.set_expanded(t00, true);
+        drain(&mut s);
+        assert!(!s.has_work(), "the restart ended: the work flag is clear");
+        assert!(s.snap_parked && s.snap_job.is_none() && !s.new_ready);
+        assert_eq!((s.new_bytes, s.new_rows.len()), (0, 0));
+        assert_eq!(s.shown(), &old[..], "the old snapshot stays");
+        assert!(s.get(t00).is_some_and(|v| !v.expanded));
+        // A new request does not retry. A budget change does.
+        let t01 = s.find("t01").expect("t01");
+        s.set_expanded(t01, true);
+        assert!(!s.has_work());
+        s.set_budget(BUDGET_DEFAULT);
+        assert!(s.has_work() && !s.snap_parked);
+        drain(&mut s);
+        assert_eq!(s.shown().len(), 22);
+        audit(&s);
+    }
+
+    #[test]
+    fn a_parked_filter_scan_is_not_work_and_retries_on_a_budget_change_and_on_resume() {
+        let mut s = late_match_store(20);
+        let before = s.rows().to_vec();
+        s.limits.budget = 1; // nothing is left to evict, so the second flag buffer cannot fit
+        s.set_tree_filter(filter("late"));
+        drain(&mut s);
+        assert_eq!(s.scan, Scan::Parked);
+        assert!(!s.scan_alloc && s.scan_flags.capacity() == 0);
+        assert!(!s.has_work(), "parked scan outside has_work");
+        assert_eq!(s.shown(), &before[..], "the published filter stays");
+        s.set_budget(BUDGET_DEFAULT);
+        assert_eq!(s.scan, Scan::Run);
+        // A topic before the buffer exists is covered by the scan.
+        s.insert(msg("zz/late2", b"1"));
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["zz", "zz/late2", "zz/late"]);
+        // Resume retries too.
+        s.limits.budget = 1;
+        s.set_tree_filter(filter("x"));
+        drain(&mut s);
+        assert_eq!(s.scan, Scan::Parked);
+        s.set_paused(true);
+        s.set_paused(false);
+        assert_eq!(s.scan, Scan::Run);
+        s.limits.budget = BUDGET_DEFAULT;
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["a", "a/x"]);
+        audit(&s);
+    }
+
+    #[test]
+    fn a_published_snapshot_holds_no_walk_and_no_pending_publish() {
+        let mut s = TopicStore::new(big());
+        s.insert(msg("a", b"1"));
+        s.shown();
+        s.set_paused(true);
+        drain(&mut s);
+        s.publish();
+        assert!(s.snap_pub);
+        // New topics move the shift count, but the frozen Tree never walks the rows.
+        for i in 0..30 {
+            s.insert(msg(&format!("n{i:02}"), b"1"));
+        }
+        assert!(!s.walk_held() && s.walk_bound().is_none());
+        s.begin_batch();
+        assert!(!s.walk_held() && s.walk_bound().is_none());
+        s.publish();
+        assert!(!s.pending_publish(), "a render changes nothing");
+        assert_eq!(s.publish().len(), 1, "the topics of the pause stay hidden");
+        // Resume rebuilds the rows.
+        s.set_paused(false);
+        assert_eq!(s.shown().len(), 31);
+        audit(&s);
+    }
+
+    #[test]
+    fn a_removal_that_trips_the_shift_count_leaves_no_blank_row() {
+        let mut s = TopicStore::new(big());
+        for n in ["a", "b", "c"] {
+            s.insert(msg(n, b"1"));
+        }
+        s.shown();
+        // The newest topics are at the top. The second removal moves too many rows.
+        for n in ["c", "b"] {
+            let id = s.find(n).expect("topic");
+            s.remove_leaf(id);
+        }
+        assert!(s.walk_held());
+        let rows = s.publish().to_vec();
+        assert!(rows.iter().all(|id| s.get(*id).is_some()), "no blank row");
+        assert_eq!(rows.len(), 1);
+        audit(&s);
+    }
+
+    #[test]
+    fn a_pause_with_a_parked_filter_scan_freezes_the_tree() {
+        let mut s = late_match_store(20);
+        let before = s.rows().to_vec();
+        s.limits.budget = 1;
+        s.set_tree_filter(filter("late"));
+        drain(&mut s);
+        assert_eq!(s.scan, Scan::Parked);
+        // The snapshot needs room, the parked scan does not: only the room comes back here.
+        s.limits.budget = BUDGET_DEFAULT;
+        s.set_paused(true);
+        assert!(s.has_work(), "the snapshot of the published view starts");
+        s.insert(msg("after", b"1"));
+        drain(&mut s);
+        assert_eq!(s.scan, Scan::Parked);
+        assert_eq!(s.publish(), &before[..], "the published view, frozen");
+        assert!(s.snap_pub);
+        s.insert(msg("after2", b"1"));
+        assert_eq!(s.publish(), &before[..], "no topic after the pause shows");
+        s.set_paused(false);
+        s.set_budget(BUDGET_DEFAULT);
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["zz", "zz/late"]);
+        audit(&s);
+    }
+
+    #[test]
+    fn a_published_scan_charges_the_capacity_of_its_flags() {
+        let mut s = late_match_store(60);
+        for i in 0..50 {
+            let id = s.find(&format!("t{i:02}")).expect("topic");
+            s.remove_leaf(id);
+        }
+        s.set_tree_filter(filter("late"));
+        drain(&mut s);
+        s.shown();
+        assert!(s.pub_filtered && s.scan_flags.capacity() == 0);
+        assert!(s.tree_flags.capacity() >= s.nodes.capacity());
+        // The audit sums the charges: the buffer counts by capacity, once.
+        audit(&s);
+        // A growth of the arena charges the buffer too (admission and reserve).
+        for i in 0..200 {
+            s.insert(msg(&format!("g{i}"), b"1"));
+        }
+        assert_eq!(s.tree_flags.capacity(), s.nodes.capacity());
+        audit(&s);
+    }
+
+    #[test]
+    fn a_paused_expansion_shows_when_the_filter_scan_parks() {
+        let mut s = late_match_store(20);
+        let a = s.find("a").expect("a");
+        s.set_expanded(a, false);
+        s.shown();
+        s.set_paused(true);
+        drain(&mut s);
+        s.publish();
+        assert!(s.snap_pub);
+        s.set_tree_filter(filter("x"));
+        s.set_expanded(a, true); // the walk waits for the end of the scan
+        s.limits.budget = 1;
+        while s.scan == Scan::Run {
+            s.work(Instant::now()); // the reserve of the scan fails after the evictions
+        }
+        assert_eq!(s.scan, Scan::Parked);
+        s.snap_parked = false; // this test has no room for the snapshot at the park
+        s.limits.budget = BUDGET_DEFAULT;
+        drain(&mut s);
+        s.publish();
+        assert!(s.get(a).is_some_and(|v| v.expanded), "the click shows");
+        let rows = s.publish().to_vec();
+        assert!(rows.iter().any(|id| s.path(*id) == "a/x"));
+        audit(&s);
+    }
+
+    #[test]
+    fn a_due_eviction_asks_for_the_time_of_a_removal_pass() {
+        let mut s = TopicStore::new(big());
+        s.insert(msg("a", b"1"));
+        s.shown();
+        assert!(s.sweep_bound().is_none());
+        s.set_budget(BUDGET_MIN);
+        s.limits.budget = 1; // the memory is above the budget: eviction is due
+        assert!(s.sweep_bound().is_some_and(|d| d > Duration::ZERO));
+        s.set_paused(true);
+        drain(&mut s);
+        s.publish();
+        assert!(s.sweep_bound().is_none(), "a frozen Tree has no pass");
+    }
+
+    #[test]
+    fn the_first_flags_of_an_active_filter_on_an_empty_tree_are_charged() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_filter(filter("x"));
+        drain(&mut s);
+        s.shown();
+        assert!(s.pub_filtered && s.tree_flags.capacity() == 0);
+        s.insert(msg("x", b"1"));
+        assert_eq!(s.tree_flags.capacity(), s.nodes.capacity());
+        audit(&s);
+    }
+
+    #[test]
+    fn a_waiting_removal_pass_keeps_its_bound() {
+        let mut s = TopicStore::new(big());
+        s.insert(msg("a", b"1"));
+        s.insert(msg("b", b"1"));
+        s.shown();
+        assert!(s.sweep_bound().is_none());
+        s.rows_stale = true;
+        assert!(s.sweep_bound().is_some());
     }
 }

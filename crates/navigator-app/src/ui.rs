@@ -1089,6 +1089,10 @@ pub struct Navigator {
     last_alloc: Option<Instant>,
     /// Time of the previous frame callback (see `may_allocate`).
     last_frame: Option<Instant>,
+    /// The walk that waits for a draw got its one skip. The next render clears it.
+    walk_skipped: bool,
+    /// The window is visible (the visibility observer sets it). A hidden window draws no frame.
+    visible: bool,
     /// A frame callback is registered. `arm_frame` keeps it so while backlog mode lasts.
     armed: bool,
     /// Time of the last redraw that `allocate` asked for, and the time of a skipped one that is
@@ -1201,6 +1205,7 @@ impl Navigator {
             window.observe_window_visibility(move |vis, _, cx| {
                 weak.update(cx, |v, cx| {
                     v.fade = None;
+                    v.visible = vis.is_visible();
                     if vis.is_visible() {
                         cx.notify();
                     }
@@ -1352,6 +1357,8 @@ impl Navigator {
             last_alloc: None,
             last_frame: None,
             armed: false,
+            visible: true,
+            walk_skipped: false,
             last_redraw: None,
             redraw_due: None,
             metrics: Metrics::from_env(),
@@ -1661,7 +1668,12 @@ impl Navigator {
         cx.spawn(async move |this, cx| {
             loop {
                 let Ok((held, work, backlog)) = this.update(cx, |v, _| {
-                    (v.held.is_some(), v.store.has_work(), v.backlog.on())
+                    (
+                        v.held.is_some(),
+                        // A held walk needs the next allocation, also if a kick is lost.
+                        v.store.has_work() || v.store.walk_held(),
+                        v.backlog.on(),
+                    )
                 }) else {
                     break;
                 };
@@ -1709,6 +1721,18 @@ impl Navigator {
         .detach();
     }
 
+    /// The bound of the walk that the next draw does, if the Tree draws and a walk waits. It
+    /// stays until the draw has run the walk, so a late draw never meets an unreserved walk.
+    fn walk_bound(&self) -> Option<Duration> {
+        // ponytail: a hidden window or another view reserves nothing, so ingest never waits for a
+        // draw that may not come. The first draw after the reveal walks (one long frame). Spread
+        // the walk over frames if that frame matters.
+        if !ingest::walk_wanted(self.visible, self.view == View::Tree, self.walk_skipped) {
+            return None;
+        }
+        self.store.walk_bound()
+    }
+
     /// The one place that runs a merge allocation: the merge, the redraw and the metrics line.
     /// `may_allocate` keeps one frame budget for the loop and the frame callbacks, so a late
     /// callback or timer does nothing.
@@ -1721,6 +1745,27 @@ impl Navigator {
         if !ok {
             return;
         }
+        // A rebuild walk that cannot share the frame with the merge gets a frame of its own: the
+        // merge waits (its message stays in `held` or in the queue), and the draw walks. Only one
+        // allocation waits for each walk (see `walk_wanted`).
+        // The one plan of this allocation. A display that draws fewer frames than 1/COALESCE gets
+        // the allocation of normal mode from the fallback timer: the backlog split would give
+        // it less than before.
+        let backlog = self
+            .backlog
+            .update(self.net.queued_msgs(), self.net.queued_bytes());
+        let paced = backlog && caller == Caller::Frame;
+        let plan = ingest::plan(self.store.has_work(), paced, self.store.over_budget());
+        if self
+            .walk_bound()
+            .is_some_and(|b| ingest::walk_needs_frame(plan, b))
+        {
+            self.walk_skipped = true;
+            self.last_alloc = Some(now);
+            self.store.begin_batch();
+            self.redraw(cx);
+            return;
+        }
         // The loop holds the queue only while it waits for a message, and then nothing is due.
         let incoming = self.incoming.clone();
         let Ok(mut rx) = incoming.try_lock() else {
@@ -1729,10 +1774,15 @@ impl Navigator {
         self.last_alloc = Some(now);
         let first = self.held.take();
         let dequeued = self.counts.dequeued;
-        if let Some(line) = self.merge(first, &mut rx, caller == Caller::Frame) {
+        if let Some(line) = self.merge(first, &mut rx, plan, paced) {
             cx.background_executor().spawn(write_metrics(line)).detach();
         }
         let msgs = self.counts.dequeued - dequeued;
+        // A walk that this merge made due (the shift count) waits for the next allocation, which
+        // reserves its time. No message may be due, so ask for it.
+        if self.store.walk_held() {
+            self.kick_work();
+        }
         // Backlog mode needs the draw: `render` registers its frame callback.
         if !self.backlog.on() && skip_redraw(caller, msgs, self.last_redraw.map(|t| now - t)) {
             self.redraw_later(cx);
@@ -1891,20 +1941,21 @@ impl Navigator {
         &mut self,
         first: Option<navigator_core::Incoming>,
         rx: &mut tokio::sync::mpsc::Receiver<navigator_core::Incoming>,
+        mut plan: ingest::Plan,
         paced: bool,
     ) -> Option<String> {
         let start = Instant::now();
-        let backlog = self
-            .backlog
-            .update(self.net.queued_msgs(), self.net.queued_bytes());
-        // A display that draws fewer frames than 1/COALESCE gets the allocation of normal mode
-        // from the fallback timer: the backlog split would give it less than before.
-        let plan = ingest::plan(
-            self.store.has_work(),
-            backlog && paced,
-            self.store.over_budget(),
-        );
-        self.counts.paced += u64::from(backlog && paced);
+        // The render after this merge may walk the tree (the shift count of the splices). The
+        // merge leaves the time of that walk free, so the frame stays within its budget.
+        if let Some(bound) = self.walk_bound() {
+            plan = ingest::reserve_walk(plan, bound);
+        } else if ingest::walk_wanted(self.visible, self.view == View::Tree, self.walk_skipped)
+            && let Some(bound) = self.store.sweep_bound()
+        {
+            // The eviction of this merge can make a removal pass due in the next draw.
+            plan = ingest::reserve_sweep(plan, bound);
+        }
+        self.counts.paced += u64::from(paced);
         self.capture_anchor();
         let anchor_in = start.elapsed();
         let mut n = 0u64;
@@ -1950,6 +2001,10 @@ impl Navigator {
         let restore_start = Instant::now();
         self.restore_anchor();
         let anchor_out = restore_start.elapsed();
+        // An allocation with no ingest time leaves the message that it holds.
+        if next.is_some() {
+            self.held = next;
+        }
         self.backlog
             .update(self.net.queued_msgs(), self.net.queued_bytes());
         // `work` can remove the selected topic (an idle leaf, near the caps).
@@ -2435,10 +2490,16 @@ impl Navigator {
                 let cur = self
                     .sel_topic
                     .and_then(|id| rows.iter().position(|r| *r == id));
-                let next = match cur {
-                    Some(c) => c.checked_add_signed(step),
-                    None => Some(0),
+                let (mut next, step) = match cur {
+                    Some(c) => (c.checked_add_signed(step), step),
+                    None => (Some(0), 1),
                 };
+                // A removal pass can be due: skip the rows of an evicted topic.
+                while let Some(n) = next
+                    && rows.get(n).is_some_and(|id| self.store.get(*id).is_none())
+                {
+                    next = n.checked_add_signed(step);
+                }
                 if let Some(id) = next.and_then(|n| rows.get(n).copied()) {
                     self.sel_topic = Some(id);
                     self.sel_msg = None;
@@ -4040,7 +4101,9 @@ impl Navigator {
     }
 
     fn render_tree(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.store.rows().len();
+        // The one place that publishes the Tree: the rows change only here.
+        let count = self.store.publish().len();
+        self.walk_skipped = false;
         if count == 0 {
             self.fade = None;
             return self.render_empty(cx);
@@ -4057,7 +4120,7 @@ impl Navigator {
                 let focused = v.list_focus.contains_focused(window, cx);
                 let generation = v.gate.generation();
                 let epoch = v.store.epoch();
-                let ids: Vec<NodeId> = v.store.rows()[range].to_vec();
+                let ids: Vec<NodeId> = v.store.rows().get(range).unwrap_or_default().to_vec();
                 ids.into_iter()
                     .map(|id| {
                         // A paused snapshot can hold a node that `work` removed since.

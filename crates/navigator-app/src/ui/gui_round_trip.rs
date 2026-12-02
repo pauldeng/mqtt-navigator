@@ -3490,6 +3490,8 @@ fn the_fade_timer_replaces_keeps_and_drops_its_task(cx: &mut TestAppContext) {
                 fresh_tick,
             });
         }
+        // The next merge would reserve the time of the rebuild that 80 inserts ask for.
+        v.store.begin_batch();
         cx.notify();
     });
     assert_eq!(deadline(cx), None, "the fresh row is not on screen");
