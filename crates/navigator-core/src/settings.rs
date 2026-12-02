@@ -62,6 +62,10 @@ pub struct UiState {
     /// file value goes through [`decode_fresh_secs`]; a wrong value never fails the file.
     #[serde(deserialize_with = "fresh_secs_from_file")]
     pub fresh_secs: u32,
+    /// The order of the topics in the Tree. An unknown value or a wrong type gives the default
+    /// for this field only; the rest of the file loads.
+    #[serde(deserialize_with = "tree_sort_from_file")]
+    pub tree_sort: crate::store::TreeSort,
 }
 
 /// Largest value of [`UiState::fresh_secs`].
@@ -87,6 +91,13 @@ pub fn decode_fresh_secs(v: &serde_json::Value) -> u32 {
 
 fn fresh_secs_from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     Ok(decode_fresh_secs(&serde_json::Value::deserialize(d)?))
+}
+
+fn tree_sort_from_file<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::store::TreeSort, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
 /// Any number in the file is accepted and clamped. A wrong value must not make the whole file
@@ -116,6 +127,7 @@ impl Default for UiState {
             store_budget_mib: STORE_BUDGET_MIB_DEFAULT,
             check_updates: true,
             fresh_secs: FRESH_SECS_DEFAULT,
+            tree_sort: crate::store::TreeSort::default(),
         }
     }
 }
@@ -373,6 +385,7 @@ mod tests {
             store_budget_mib: 512,
             check_updates: false,
             fresh_secs: 5,
+            tree_sort: crate::store::TreeSort::NameDesc,
         };
         save_atomic(&path, &s).expect("save");
         let l = load(&path);
@@ -488,6 +501,39 @@ mod tests {
         // An older file has no field.
         fs::write(&path, r#"{"ui":{}}"#).expect("write");
         assert_eq!(load(&path).settings.ui.fresh_secs, 20);
+    }
+
+    #[test]
+    fn tree_sort_is_decoded_and_never_fails_the_file() {
+        use crate::store::TreeSort::{NameAsc, NameDesc, NewAtBottom, NewAtTop};
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("settings.json");
+        for (value, want) in [
+            ("\"new_at_top\"", NewAtTop),
+            ("\"new_at_bottom\"", NewAtBottom),
+            ("\"name_asc\"", NameAsc),
+            ("\"name_desc\"", NameDesc),
+            ("\"recent_first\"", NewAtTop),
+            ("\"\"", NewAtTop),
+            ("3", NewAtTop),
+            ("null", NewAtTop),
+            ("{\"a\":1}", NewAtTop),
+            ("[\"name_asc\"]", NewAtTop),
+        ] {
+            let text = format!(
+                r#"{{"profiles":[{{"name":"p"}}],"ui":{{"tree_sort":{value},"fresh_secs":7,"check_updates":false}}}}"#
+            );
+            fs::write(&path, text).expect("write");
+            let l = load(&path);
+            assert_eq!(l.notice, None, "{value}");
+            assert_eq!(l.settings.ui.tree_sort, want, "{value}");
+            assert_eq!(l.settings.ui.fresh_secs, 7, "{value}");
+            assert_eq!(l.settings.profiles[0].name, "p", "{value}");
+            assert!(!l.settings.ui.check_updates, "{value}");
+        }
+        // An older file has no field.
+        fs::write(&path, r#"{"ui":{}}"#).expect("write");
+        assert_eq!(load(&path).settings.ui.tree_sort, NewAtTop);
     }
 
     #[test]
