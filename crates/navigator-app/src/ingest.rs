@@ -167,6 +167,7 @@ mod tests {
             received_at: SystemTime::now(),
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         }
     }
 

@@ -481,6 +481,8 @@ impl Navigator {
         self.sel_topic = None;
         self.detail_of = DetailOf::Nothing;
         self.anchor = None;
+        // The new store has no fresh row. A fade timer of the old rows must not wake the view.
+        self.fade = None;
         // The new store does not count rows: Follow and its counter start again together.
         self.follow = Follow::default();
         self.list_scroll

@@ -469,7 +469,7 @@ fn luminance(c: Hsla) -> f32 {
 }
 
 /// WCAG contrast ratio of two colours (1 to 21).
-fn contrast(a: Hsla, b: Hsla) -> f32 {
+pub(crate) fn contrast(a: Hsla, b: Hsla) -> f32 {
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
@@ -1006,6 +1006,15 @@ pub struct Navigator {
     dialog_open: bool,
     root_focus_task: Option<Task<()>>,
     list_focus: FocusHandle,
+    /// The fresh colours of the theme, with the inputs that made them (see `fresh_colours`).
+    fresh_cache: Option<(
+        [crate::themes::Surface; 4],
+        Hsla,
+        crate::themes::FreshColours,
+    )>,
+    /// The one fade timer of the Tree: the tick at which the next visible row stops being fresh,
+    /// and the task that waits for it. `None`: nothing on screen changes colour by itself.
+    fade: Option<(u32, Task<()>)>,
     /// Connection generation of the shown data. Newer data from the net thread replaces it.
     gate: GenGate,
     /// The details pane (Value and History tabs, decoder, background render job).
@@ -1185,6 +1194,28 @@ impl Navigator {
             }
         });
         let bounds = cx.observe_window_bounds(window, |v, window, cx| v.on_resize(window, cx));
+        // A hidden window draws no frame: its fade timer would wake the app for nothing. The next
+        // draw arms it again.
+        let visibility = {
+            let weak = cx.weak_entity();
+            window.observe_window_visibility(move |vis, _, cx| {
+                weak.update(cx, |v, cx| {
+                    v.fade = None;
+                    if vis.is_visible() {
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+        };
+        // `Instant` does not count a system suspend. One redraw after the wake shows the colours
+        // that the clock gives now.
+        let wake = {
+            let weak = cx.weak_entity();
+            cx.on_system_wake(move |cx| {
+                weak.update(cx, |_, cx| cx.notify()).ok();
+            })
+        };
         let (kick, kick_rx) = tokio::sync::mpsc::channel(1);
         let incoming = Arc::new(tokio::sync::Mutex::new(incoming));
         Self::spawn_ingest(incoming.clone(), kick_rx, cx);
@@ -1236,6 +1267,8 @@ impl Navigator {
             connect_focus: cx.focus_handle(),
             menu_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
+            fresh_cache: None,
+            fade: None,
             choose_focus: cx.focus_handle(),
             banner_closed: false,
             sheet: None,
@@ -1330,6 +1363,8 @@ impl Navigator {
             _subscriptions: vec![
                 appearance,
                 bounds,
+                visibility,
+                wake,
                 comp_layout,
                 comp_inputs,
                 sub_events,
@@ -2441,6 +2476,10 @@ impl Navigator {
             return;
         }
         self.view = view;
+        // The Messages view has no fade timer: drop it now, not at the next draw.
+        if view == View::Messages {
+            self.fade = None;
+        }
         self.sync_filter_placeholder(window, cx);
         self.settings.ui.view = match view {
             View::Messages => ViewMode::Messages,
@@ -2677,13 +2716,14 @@ impl Navigator {
     }
 
     /// The settings menu of the title bar (the gear): Commands…, the submenus Appearance, Theme,
-    /// Row height and Memory budget, Reset the layout, the renderer and the version. The checked items of a
+    /// Row height, Memory budget and Fresh topics, Reset the layout, the renderer and the version. The checked items of a
     /// submenu show the current choice. The top level has no checked item and is short, so it
     /// fits a small window and does not scroll (a scrollable menu jumps to its checked item).
     fn render_settings_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.settings.ui.theme_mode;
         let current = crate::themes::preset_by_id(&self.settings.ui.theme_preset);
         let (two_lines, memory) = (self.two_lines(), self.memory_mib());
+        let fresh_secs = self.settings.ui.fresh_secs;
         let renderer = self.renderer.clone();
         let weak = cx.entity().downgrade();
         let focus = self.settings_focus.clone();
@@ -2759,6 +2799,25 @@ impl Navigator {
                                     w.update(cx, |v, cx| v.set_memory_limit(mib, cx)).ok();
                                 }),
                         );
+                    }
+                    menu
+                });
+                let w = weak.clone();
+                // The current value has a check icon of our own. The `checked` flag of the item
+                // makes a scrollable menu scroll to that item one frame after it opens, and the
+                // menu then jumps.
+                let menu = menu.submenu("Fresh topics", window, cx, move |menu, _, _| {
+                    let mut menu = menu.scrollable(true);
+                    for secs in crate::palette::fresh_menu_values(fresh_secs) {
+                        let w = w.clone();
+                        let mut item = PopupMenuItem::new(crate::palette::fresh_text(secs))
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |v, cx| v.set_fresh_secs(secs, cx)).ok();
+                            });
+                        if secs == fresh_secs {
+                            item = item.icon(IconName::Check);
+                        }
+                        menu = menu.item(item);
                     }
                     menu
                 });
@@ -3564,7 +3623,10 @@ impl Navigator {
     /// caller.
     fn render_list_area(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.view {
-            View::Messages => self.render_messages(cx),
+            View::Messages => {
+                self.fade = None;
+                self.render_messages(cx)
+            }
             View::Tree => self.render_tree(cx),
         };
         let has_rows = match self.view {
@@ -3916,15 +3978,81 @@ impl Navigator {
         }
     }
 
+    /// The fresh colours of the theme. The derivation runs again only when the theme inputs
+    /// change, so the colours stay the same until the theme changes.
+    fn fresh_colours(&mut self, theme: &Theme) -> crate::themes::FreshColours {
+        let surfaces = crate::themes::row_surfaces(theme);
+        if let Some((s, g, c)) = &self.fresh_cache
+            && *s == surfaces
+            && *g == theme.green
+        {
+            return *c;
+        }
+        let c = crate::themes::fresh_from(surfaces, theme.green);
+        self.fresh_cache = Some((surfaces, theme.green, c));
+        c
+    }
+
+    /// Runs after the tree list is laid out. `range` is the part of the rows on screen. Arms the
+    /// fade timer for the first visible row that stops being fresh (see `fade_arm`).
+    fn fade_probe(
+        &mut self,
+        range: std::ops::Range<usize>,
+        now: u32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let x_ticks = navigator_core::tick::secs_to_ticks(self.settings.ui.fresh_secs);
+        let mut next = None;
+        if x_ticks > 0 && window.is_visible() && self.view == View::Tree {
+            let ids: Vec<NodeId> = self.store.rows().get(range).unwrap_or_default().to_vec();
+            next = ids
+                .into_iter()
+                .filter_map(|id| fresh_until(self.store.get(id)?.fresh, x_ticks))
+                .filter(|&d| now < d)
+                .min();
+        }
+        self.fade_arm(next, cx);
+    }
+
+    /// Keeps one timer that wakes the view at tick `next` (`None`: no timer). A different deadline
+    /// drops the old task and starts a new one. The same deadline keeps the task. A dropped task
+    /// never runs, so a stale timer cannot wake the view.
+    fn fade_arm(&mut self, next: Option<u32>, cx: &mut Context<Self>) {
+        match next {
+            None => self.fade = None,
+            Some(d) if self.fade.as_ref().is_some_and(|(t, _)| *t == d) => {}
+            Some(d) => {
+                let wait =
+                    navigator_core::tick::tick_start(d).saturating_duration_since(Instant::now());
+                let task = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    // The timer is done. The draw after this notify arms the next deadline.
+                    this.update(cx, |v, cx| {
+                        v.fade = None;
+                        cx.notify();
+                    })
+                    .ok();
+                });
+                self.fade = Some((d, task));
+            }
+        }
+    }
+
     fn render_tree(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let count = self.store.rows().len();
         if count == 0 {
+            self.fade = None;
             return self.render_empty(cx);
         }
+        // One time sample for the rows and the fade timer, so they always agree.
+        let now = navigator_core::tick::now_tick();
+        let x_ticks = navigator_core::tick::secs_to_ticks(self.settings.ui.fresh_secs);
+        let fresh = self.fresh_colours(cx.theme());
         let list = uniform_list(
             "topics",
             count,
-            cx.processor(|v, range: std::ops::Range<usize>, window, cx| {
+            cx.processor(move |v, range: std::ops::Range<usize>, window, cx| {
                 let theme = cx.theme().clone();
                 let focused = v.list_focus.contains_focused(window, cx);
                 let generation = v.gate.generation();
@@ -3951,6 +4079,10 @@ impl Navigator {
                         let parent = n.has_children;
                         let look = row_look(&theme, selected, focused);
                         let muted = look.muted.unwrap_or(theme.muted_foreground);
+                        // Colour only: the name, the chevron and the message count inherit it.
+                        // The topic count and the preview set their own muted colour.
+                        let is_fresh = fresh_until(n.fresh, x_ticks).is_some_and(|d| now < d);
+                        let fresh_fg = is_fresh.then(|| fresh_pick(&fresh, selected, focused));
                         h_flex()
                             .id(("row", node_key(id)))
                             .debug_selector(move || format!("tree-{}", node_key(id)))
@@ -3962,6 +4094,10 @@ impl Navigator {
                             .text_sm()
                             .when_some(look.bg, |d, c| d.bg(c))
                             .when_some(look.fg, |d, c| d.text_color(c))
+                            .when_some(fresh_fg, |d, c| d.text_color(c))
+                            // The hover style sets the background only. The fresh colour holds on
+                            // both surfaces, because the text can be laid out with the old hover
+                            // state.
                             .hover(move |d| look.hover_bg.map_or(d.clone(), |c| d.bg(c)))
                             .child(div().w(ui(n.depth as f32 * 14.)))
                             .child(
@@ -4015,6 +4151,10 @@ impl Navigator {
             }),
         )
         .track_scroll(&self.tree_scroll)
+        .with_decoration(FadeProbe {
+            view: cx.weak_entity(),
+            now,
+        })
         .size_full();
         div()
             .relative()
@@ -4774,21 +4914,62 @@ fn caption_control(el: impl IntoElement) -> Div {
 #[cfg_attr(not(feature = "broker-tests"), allow(dead_code))]
 mod gui_round_trip;
 
+/// The tick at which a topic stops being fresh, or `None` when it is not fresh at all (it never
+/// had a message, or the fresh time is off).
+fn fresh_until(fresh: u32, x_ticks: u32) -> Option<u32> {
+    (fresh != 0 && x_ticks != 0).then(|| fresh.saturating_add(x_ticks))
+}
+
+/// The fresh text colour for the state of a row.
+fn fresh_pick(c: &crate::themes::FreshColours, selected: bool, list_focused: bool) -> Hsla {
+    match (selected, list_focused) {
+        (false, _) => c.normal.colour,
+        (true, true) => c.selected.colour,
+        (true, false) => c.selected_unfocused.colour,
+    }
+}
+
+/// Gives the real laid-out range of the tree list to `Navigator::fade_probe`. The row callback
+/// also runs to measure a row, so it cannot give the range.
+struct FadeProbe {
+    view: WeakEntity<Navigator>,
+    now: u32,
+}
+
+impl UniformListDecoration for FadeProbe {
+    fn compute(
+        &self,
+        visible_range: std::ops::Range<usize>,
+        _bounds: Bounds<Pixels>,
+        _scroll_offset: Point<Pixels>,
+        _item_height: Pixels,
+        _item_count: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let now = self.now;
+        self.view
+            .update(cx, |v, cx| v.fade_probe(visible_range, now, window, cx))
+            .ok();
+        div().into_any_element()
+    }
+}
+
 /// Colours of a list row. A selected row has no hover change, as in `ListItem`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct RowLook {
-    bg: Option<Hsla>,
-    fg: Option<Hsla>,
+pub(crate) struct RowLook {
+    pub(crate) bg: Option<Hsla>,
+    pub(crate) fg: Option<Hsla>,
     /// Muted text on the selected row. `None` keeps the muted colour of the theme.
-    muted: Option<Hsla>,
-    hover_bg: Option<gpui_kit::component::ThemeToken>,
+    pub(crate) muted: Option<Hsla>,
+    pub(crate) hover_bg: Option<gpui_kit::component::ThemeToken>,
 }
 
 /// A selected row has two strengths. With the list focus it is strong, without it weaker
 /// (`list_active`). As in `ListItem`, a theme with `active_highlight` keeps the text colour. Other
 /// themes use `accent` and `accent_foreground`. `accent` is the same as `list_hover` in some
 /// themes, so the strong highlight tint is the `list_active_border` colour at 0.3 alpha.
-fn row_look(theme: &Theme, selected: bool, list_focused: bool) -> RowLook {
+pub(crate) fn row_look(theme: &Theme, selected: bool, list_focused: bool) -> RowLook {
     match (selected, list_focused) {
         (false, _) => RowLook {
             bg: None,

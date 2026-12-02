@@ -12,8 +12,8 @@ use crate::palette::{self, Cmd};
 
 /// Id, label, shortcut text and "is the current choice" of one palette row.
 type PaletteRow = (
-    &'static str,
-    &'static str,
+    SharedString,
+    SharedString,
     Option<String>,
     bool,
     Option<&'static str>,
@@ -105,6 +105,7 @@ impl Navigator {
             Cmd::Theme(mode) => self.set_appearance(mode, window, cx),
             Cmd::ThemePreset(id) => self.set_preset(id, window, cx),
             Cmd::MemoryLimit(mib) => self.set_memory_limit(mib, cx),
+            Cmd::FreshSecs(secs) => self.set_fresh_secs(secs, cx),
             Cmd::ResetLayout => {
                 self.expanded = false;
                 self.expand_restore = None;
@@ -157,6 +158,18 @@ impl Navigator {
     pub(super) fn apply_memory_limit(&mut self, mib: u32) {
         let applied = self.store.set_budget(mib as usize * MIB);
         self.settings.ui.store_budget_mib = u32::try_from(applied / MIB).unwrap_or(u32::MAX);
+    }
+
+    /// Sets the fresh time of the Tree. The next frame draws the new colours and arms the fade
+    /// timer again.
+    pub(super) fn set_fresh_secs(&mut self, secs: u32, cx: &mut Context<Self>) {
+        self.settings.ui.fresh_secs = secs.min(navigator_core::settings::FRESH_SECS_MAX);
+        // Off needs no timer, and no frame must wait for one that is stale.
+        if self.settings.ui.fresh_secs == 0 {
+            self.fade = None;
+        }
+        self.persist();
+        cx.notify();
     }
 
     pub(super) fn set_row_height(&mut self, two_lines: bool, cx: &mut Context<Self>) {
@@ -238,7 +251,7 @@ impl Navigator {
             return;
         }
         let facts = self.facts(cx);
-        let entries = palette::available(&facts);
+        let entries = palette::rows(&facts);
         let target = Rc::new(self.palette_target(cx));
         let cmds: Rc<Vec<Cmd>> = Rc::new(entries.iter().map(|e| e.cmd).collect());
         let rows: Rc<Vec<PaletteRow>> = Rc::new(
@@ -246,12 +259,12 @@ impl Navigator {
                 .iter()
                 .map(|e| {
                     (
-                        e.id,
-                        e.label,
+                        e.id.clone().into(),
+                        e.label.clone().into(),
                         bound_action(e.cmd)
                             .and_then(|(a, ctx)| shortcut_text(a.as_ref(), ctx, window)),
-                        palette::is_current(e, &facts),
-                        palette::disabled_reason(e, &facts),
+                        e.current,
+                        e.reason,
                     )
                 })
                 .collect(),
@@ -260,17 +273,22 @@ impl Navigator {
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
             let items = rows.iter().map(|(id, label, shortcut, current, reason)| {
-                let (shortcut, label, id, current, reason) =
-                    (shortcut.clone(), *label, *id, *current, *reason);
+                let (shortcut, label, id, current, reason) = (
+                    shortcut.clone(),
+                    label.clone(),
+                    id.clone(),
+                    *current,
+                    *reason,
+                );
                 CommandItem::new()
-                    .label(label)
+                    .label(label.clone())
                     .keywords([id])
                     .child(move |_, cx| {
                         let muted = cx.theme().muted_foreground;
                         h_flex()
                             .w_full()
                             .gap_2()
-                            .child(div().flex_1().child(label))
+                            .child(div().flex_1().child(label.clone()))
                             .when(current, |d| d.child(Icon::new(IconName::Check).small()))
                             .when_some(reason, |d, r| {
                                 d.child(div().text_xs().text_color(muted).child(r))

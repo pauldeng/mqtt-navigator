@@ -89,7 +89,7 @@ The window has one place for each job. A control shows when it can act. Rare act
     - The order is always chronological, newest first. There is no sorting.
     - A sent message has the arrow-up marker. It shows its result only when the result is not routine: "Sending…", "Rejected: <reason>", "Timed out" or "Connection closed". "Sent" and "Acknowledged" show in the details and in the composer result line.
     - The **direction menu** is a small `All ▾` button after the filter input. It has the checked items All, Received and Sent. A choice other than All also shows as a filter chip with a clear button.
-  - **Tree**: the live topic tree, sorted a–z. A leaf shows its last value inline. A branch shows muted counts. It has no activity marker.
+  - **Tree**: the live topic tree, sorted a–z. A leaf shows its last value inline. A branch shows muted counts. A row is **fresh** for X seconds after a message on its topic or on a topic below it (X: Off, 1, 2, 5, 10, 20, 30, 60 or 120 s; default 20 s; settings menu **Fresh topics** and the palette). The name, the message count and the chevron use the fresh colour. The topic count and the preview stay muted. Fresh changes the colour only, never the weight, the size or the width. A selected row and a hovered row show the fresh colour too. The hover style changes the background only. One fresh colour works on the normal and on the hover surface.
   - **Selection** keeps a message ID, not only a topic:
     - The selected message stays visible in the details even if the store evicts it, until you select another one. Then the details show "Removed from the message list (memory limit)."
     - When you change views, the tree selects that message's topic. The list selects that message if its row still exists. If not, the list selects nothing.
@@ -253,9 +253,11 @@ Not used yet: `Spinner`, `Button::loading`, `Popover` with `TextView` (update no
 - Setting "Appearance": **System** (default), Light, Dark. The settings menu of the title bar has two submenus, "Appearance" and "Theme". The command palette has "Appearance: …" and "Theme: …" entries. The app saves `ui.theme_mode` and `ui.theme_preset`. An unknown preset id means "default".
 - The app applies the saved preset before the first window opens, so the first frame has the right colours. After each change it sets the font size, the font families and the caret blink again, because a theme change resets them.
 - System mode follows the OS. Use `cx.observe_window_appearance` and `Theme::sync_system_appearance`. This is an event; there is no polling.
+- The **fresh topic** colour comes from the theme `green`. The app derives it once for each theme and each of 3 row states: unselected (one colour that works on both the tree background and the hover colour over it), selected with the list focus and selected without it. GPUI can lay out text with the old hover state, so the unselected row has no separate hover colour. It starts from the OKLCH hue of the theme `green`. A hue outside 135 to 150 degrees (an olive green) moves to the nearest end of that range, so the colour is true green. It changes the lightness, and the chroma is the largest that fits in sRGB (at most 0.15 or the chroma of `green`, if that is more). It tries both directions and takes the smaller change. The result has a contrast of at least 4.5:1 on each surface of its state and an OKLab distance of at least 0.15 from the ordinary text colour of that state. A unit test checks all presets, both modes and all 3 states, and a chroma of at least 0.10 (one documented exception).
 - Status colours use the semantic tokens `success`, `warning`, `danger`, `info`. Each status also has an icon or text.
 - Test contrast in both themes on the real surface. Text needs 4.5:1. Icons, borders and focus rings need 3:1.
 - Do not reuse a light-theme value in the dark theme.
+- The check mark of a scrollable menu uses an icon, not the `checked` flag. The `checked` flag makes the menu scroll to the item one frame after it opens, and the menu jumps. The settings submenu **Fresh topics** uses the icon.
 
 ## 6. Typography and size
 
@@ -330,6 +332,7 @@ Other rules:
 ## 9. Motion and live data
 
 - Hover, selection and tab changes are instant.
+- **Fresh colour:** the colour changes with no animation. It changes at 250 ms tick boundaries. One timer drives the fade. It starts from a draw, waits for the first visible row to expire, and stops when no visible row is fresh. It stops also for Off, the Messages view, Clear, a profile switch and a hidden window. After a system wake the app draws once.
 - Planned, not built in v1: an activity marker on a topic row (a dot that fades out over 1 s, without a fade when the OS asks for reduced motion). Today the changing count is the only signal.
 - Follow is on by default in the Messages view and has no toggle. Selecting a row or scrolling away from the top turns it off, and "Jump to newest (N)" shows. N is a new counter of the messages that arrived while Follow was off. All of this reacts to events. Pause stops view updates (WCAG 2.2.2).
 

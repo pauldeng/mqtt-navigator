@@ -58,6 +58,7 @@ fn main() {
             received_at: SystemTime::now(),
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         });
     }
     let st = store.stats();

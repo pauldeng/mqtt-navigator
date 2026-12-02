@@ -1659,6 +1659,7 @@ impl Ingest {
         let seq = s.stats.next_seq();
         let mut message = make(self.generation);
         message.seq = seq;
+        message.fresh_tick = crate::tick::now_tick();
         let cost = queue_cost(&message);
         // Only this thread adds to the counter, so check-then-add is safe.
         let fits =
@@ -2197,6 +2198,7 @@ mod tests {
             received_at: SystemTime::now(),
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         };
         let mut heavy = empty.clone();
         heavy.topic = Arc::from("a/long/topic");
@@ -2499,6 +2501,7 @@ mod tests {
             received_at: SystemTime::now(),
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         };
         let stale = Ingest {
             shared: shared.clone(),
@@ -2510,8 +2513,25 @@ mod tests {
         assert_eq!(shared.queued_bytes.load(Ordering::Acquire), 0);
         assert_eq!(shared.stats.drops.load(Ordering::Relaxed), 0);
         let live = Ingest { token: 2, ..stale };
+        // The net thread puts the receive tick in the message. A merge 30 s later keeps it.
+        crate::tick::set_test_skew(Duration::from_secs(1));
+        let before = crate::tick::now_tick();
         live.queue(publish);
-        assert!(incoming_rx.try_recv().is_ok());
+        let after = crate::tick::now_tick();
+        let queued = incoming_rx.try_recv().expect("queued");
+        // The real clock can pass a tick boundary during the call.
+        assert!((before..=after).contains(&queued.fresh_tick));
+        let queued_at = queued.fresh_tick;
+        crate::tick::set_test_skew(Duration::from_secs(31));
+        let mut store = crate::store::TopicStore::new(crate::store::Limits::default());
+        store.insert(queued);
+        let node = store.find("t").expect("topic");
+        assert_eq!(store.node(node).fresh, queued_at);
+        assert!(
+            queued_at + 100 < crate::tick::now_tick(),
+            "the clock moved on"
+        );
+        crate::tick::set_test_skew(Duration::ZERO);
 
         assert!(shared.set_connected(1, 2).is_some());
         assert_eq!(status_rx.borrow().state, ConnState::Connected);
@@ -2554,6 +2574,7 @@ mod tests {
             received_at: SystemTime::now(),
             protocol: Protocol::V5,
             seq: 0,
+            fresh_tick: 0,
         };
         ingest.queue(publish);
         ingest.queue(publish); // the channel holds one message: this is a drop

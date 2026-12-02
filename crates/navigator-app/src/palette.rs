@@ -77,6 +77,8 @@ pub enum Cmd {
     ThemePreset(&'static str),
     /// The RAM limit of the store, in MiB (one of `MEMORY_OPTIONS_MIB`).
     MemoryLimit(u32),
+    /// Seconds that a topic stays fresh in the Tree (one of `FRESH_OPTIONS_SECS`). 0: off.
+    FreshSecs(u32),
     ResetLayout,
     OpenLogFolder,
     CopyDiagnostics,
@@ -126,6 +128,8 @@ pub struct Facts {
     pub preset: &'static str,
     /// The memory limit of the store now, in MiB.
     pub memory_mib: u32,
+    /// The fresh time of the Tree now, in seconds. 0: off.
+    pub fresh_secs: u32,
     /// The check for a new version at start is on.
     pub check_updates: bool,
     /// The QoS of the subscription in "Show only". `None`: no subscription is in Show only.
@@ -212,9 +216,83 @@ pub fn memory_text(mib: u32) -> String {
     }
 }
 
+/// The fresh times that the menu and the palette offer, in seconds. 0 is off.
+pub const FRESH_OPTIONS_SECS: [u32; 9] = [0, 1, 2, 5, 10, 20, 30, 60, 120];
+
+/// "Off", "20 s".
+pub fn fresh_text(secs: u32) -> String {
+    if secs == 0 {
+        "Off".into()
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// The items of the "Fresh topics" menu: the fixed list. A saved value that is not in the list
+/// (an older or edited file) is one more item, at its sorted place.
+pub fn fresh_menu_values(current: u32) -> Vec<u32> {
+    let mut v = FRESH_OPTIONS_SECS.to_vec();
+    if let Err(at) = v.binary_search(&current) {
+        v.insert(at, current);
+    }
+    v
+}
+
 /// The row of the palette that matches the current state is marked.
 pub fn is_current(e: &Entry, f: &Facts) -> bool {
-    matches!(e.cmd, Cmd::MemoryLimit(m) if m == f.memory_mib)
+    match e.cmd {
+        Cmd::MemoryLimit(m) => m == f.memory_mib,
+        Cmd::FreshSecs(s) => s == f.fresh_secs,
+        _ => false,
+    }
+}
+
+/// One row of the palette, as the window shows it.
+pub struct Row {
+    pub id: String,
+    pub label: String,
+    pub cmd: Cmd,
+    /// The row matches the current state (it gets a check mark).
+    pub current: bool,
+    /// The row is listed but cannot run: this is the reason.
+    pub reason: Option<&'static str>,
+}
+
+/// The rows of the palette now, in table order. The fresh time choices come from the same
+/// function as the settings submenu (`fresh_menu_values`): a saved value that is not in the fixed
+/// list shows once, at its sorted place, as the current choice.
+pub fn rows(f: &Facts) -> Vec<Row> {
+    let extra = fresh_menu_values(f.fresh_secs)
+        .into_iter()
+        .find(|v| !FRESH_OPTIONS_SECS.contains(v));
+    let mut rows: Vec<Row> = available(f)
+        .into_iter()
+        .map(|e| Row {
+            id: e.id.to_owned(),
+            label: e.label.to_owned(),
+            cmd: e.cmd,
+            current: is_current(e, f),
+            reason: disabled_reason(e, f),
+        })
+        .collect();
+    if let Some(v) = extra {
+        // After the last fixed choice that is smaller than the saved value.
+        let at = rows
+            .iter()
+            .rposition(|r| matches!(r.cmd, Cmd::FreshSecs(s) if s < v))
+            .map_or(rows.len(), |i| i + 1);
+        rows.insert(
+            at,
+            Row {
+                id: format!("fresh-{v}"),
+                label: format!("Fresh topics: {}", fresh_text(v)),
+                cmd: Cmd::FreshSecs(v),
+                current: true,
+                reason: None,
+            },
+        );
+    }
+    rows
 }
 
 /// Every action, in the order of the palette.
@@ -679,6 +757,25 @@ pub static COMMANDS: &[Entry] = &[
         Cmd::MemoryLimit(2048),
         always,
     ),
+    e("fresh-0", "Fresh topics: Off", Cmd::FreshSecs(0), always),
+    e("fresh-1", "Fresh topics: 1 s", Cmd::FreshSecs(1), always),
+    e("fresh-2", "Fresh topics: 2 s", Cmd::FreshSecs(2), always),
+    e("fresh-5", "Fresh topics: 5 s", Cmd::FreshSecs(5), always),
+    e("fresh-10", "Fresh topics: 10 s", Cmd::FreshSecs(10), always),
+    e(
+        "fresh-20",
+        "Fresh topics: 20 s (default)",
+        Cmd::FreshSecs(20),
+        always,
+    ),
+    e("fresh-30", "Fresh topics: 30 s", Cmd::FreshSecs(30), always),
+    e("fresh-60", "Fresh topics: 60 s", Cmd::FreshSecs(60), always),
+    e(
+        "fresh-120",
+        "Fresh topics: 120 s",
+        Cmd::FreshSecs(120),
+        always,
+    ),
     e("reset-layout", "Reset the layout", Cmd::ResetLayout, always),
     e(
         "open-log-folder",
@@ -1108,5 +1205,71 @@ mod tests {
         let marked: Vec<_> = rows.iter().filter(|r| is_current(r, &f)).collect();
         assert_eq!(marked.len(), 1);
         assert_eq!(marked[0].cmd, Cmd::MemoryLimit(256));
+    }
+
+    #[test]
+    fn fresh_options_have_labels_an_extra_saved_value_and_one_mark() {
+        use super::{FRESH_OPTIONS_SECS, fresh_menu_values, fresh_text};
+        use navigator_core::settings::{FRESH_SECS_DEFAULT, FRESH_SECS_MAX};
+        let rows: Vec<_> = COMMANDS
+            .iter()
+            .filter(|c| matches!(c.cmd, Cmd::FreshSecs(_)))
+            .collect();
+        assert_eq!(rows.len(), 9);
+        for (row, secs) in rows.iter().zip(FRESH_OPTIONS_SECS) {
+            assert_eq!(row.cmd, Cmd::FreshSecs(secs));
+            assert!(secs <= FRESH_SECS_MAX);
+            let default = if secs == FRESH_SECS_DEFAULT {
+                " (default)"
+            } else {
+                ""
+            };
+            assert_eq!(
+                row.label,
+                format!("Fresh topics: {}{default}", fresh_text(secs))
+            );
+        }
+        assert_eq!(
+            (fresh_text(0), fresh_text(20)),
+            ("Off".into(), "20 s".into())
+        );
+        // The menu has the fixed list, and one more item for a saved value that is not in it.
+        assert_eq!(fresh_menu_values(20), FRESH_OPTIONS_SECS);
+        assert_eq!(fresh_menu_values(17), [0, 1, 2, 5, 10, 17, 20, 30, 60, 120]);
+        assert_eq!(fresh_menu_values(121).last(), Some(&121));
+        let f = Facts {
+            fresh_secs: 5,
+            ..Facts::default()
+        };
+        let marked: Vec<_> = rows.iter().filter(|r| is_current(r, &f)).collect();
+        assert_eq!(marked.len(), 1);
+        assert_eq!(marked[0].cmd, Cmd::FreshSecs(5));
+        // The palette rows: a saved 17 s shows once, at its sorted place, as the current choice.
+        let fresh_rows = |secs| -> Vec<(Cmd, bool)> {
+            super::rows(&Facts {
+                fresh_secs: secs,
+                ..Facts::default()
+            })
+            .iter()
+            .filter(|r| matches!(r.cmd, Cmd::FreshSecs(_)))
+            .map(|r| (r.cmd, r.current))
+            .collect()
+        };
+        let odd = fresh_rows(17);
+        let values: Vec<_> = odd
+            .iter()
+            .map(|(c, _)| match c {
+                Cmd::FreshSecs(s) => *s,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(values, fresh_menu_values(17));
+        assert_eq!(
+            odd.iter().filter(|r| r.1).map(|r| r.0).collect::<Vec<_>>(),
+            [Cmd::FreshSecs(17)]
+        );
+        let big = fresh_rows(121);
+        assert_eq!(big.last(), Some(&(Cmd::FreshSecs(121), true)));
+        assert_eq!(fresh_rows(20).len(), 9, "a listed value adds no row");
     }
 }
