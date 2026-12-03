@@ -82,6 +82,9 @@ pub enum Cmd {
     FreshSecs(u32),
     /// The order of the sibling topics in the Tree.
     SortTopics(TreeSort),
+    /// Milliseconds between two reorders of a recency sort (one of `REORDER_MS_OPTIONS`). 0:
+    /// Instant.
+    ReorderMs(u32),
     ResetLayout,
     OpenLogFolder,
     CopyDiagnostics,
@@ -135,6 +138,8 @@ pub struct Facts {
     pub fresh_secs: u32,
     /// The choice of the Tree sort: the waiting choice while paused, else the active sort.
     pub tree_sort: TreeSort,
+    /// The time between two reorders of a recency sort, in ms. 0: Instant.
+    pub reorder_ms: u32,
     /// The check for a new version at start is on.
     pub check_updates: bool,
     /// The QoS of the subscription in "Show only". `None`: no subscription is in Show only.
@@ -185,6 +190,11 @@ const fn e(
 
 fn always(_: &Facts) -> bool {
     true
+}
+
+/// The Reorder choices apply to the recency sorts only.
+fn recent_sort(f: &Facts) -> bool {
+    f.tree_sort.is_recent()
 }
 
 fn value(f: &Facts) -> bool {
@@ -265,12 +275,22 @@ pub fn sort_text(sort: TreeSort) -> &'static str {
     }
 }
 
+/// "Instant", "2 s".
+pub fn reorder_text(ms: u32) -> String {
+    if ms == 0 {
+        "Instant".into()
+    } else {
+        format!("{} s", ms / 1000)
+    }
+}
+
 /// The row of the palette that matches the current state is marked.
 pub fn is_current(e: &Entry, f: &Facts) -> bool {
     match e.cmd {
         Cmd::MemoryLimit(m) => m == f.memory_mib,
         Cmd::FreshSecs(s) => s == f.fresh_secs,
         Cmd::SortTopics(o) => o == f.tree_sort,
+        Cmd::ReorderMs(ms) => ms == f.reorder_ms,
         _ => false,
     }
 }
@@ -840,6 +860,36 @@ pub static COMMANDS: &[Entry] = &[
         Cmd::SortTopics(TreeSort::RecentLast),
         always,
     ),
+    e(
+        "reorder-0",
+        "Reorder: Instant",
+        Cmd::ReorderMs(0),
+        recent_sort,
+    ),
+    e(
+        "reorder-1",
+        "Reorder: 1 s",
+        Cmd::ReorderMs(1000),
+        recent_sort,
+    ),
+    e(
+        "reorder-2",
+        "Reorder: 2 s (default)",
+        Cmd::ReorderMs(2000),
+        recent_sort,
+    ),
+    e(
+        "reorder-3",
+        "Reorder: 3 s",
+        Cmd::ReorderMs(3000),
+        recent_sort,
+    ),
+    e(
+        "reorder-5",
+        "Reorder: 5 s",
+        Cmd::ReorderMs(5000),
+        recent_sort,
+    ),
     e("reset-layout", "Reset the layout", Cmd::ResetLayout, always),
     e(
         "open-log-folder",
@@ -1356,5 +1406,33 @@ mod tests {
                 assert_eq!(row.current, o == order);
             }
         }
+    }
+
+    #[test]
+    fn reorder_entries_show_only_for_the_recency_sorts_and_mark_the_choice() {
+        use super::{SORT_OPTIONS, reorder_text};
+        use navigator_core::settings::REORDER_MS_OPTIONS;
+        for order in SORT_OPTIONS {
+            let f = Facts {
+                tree_sort: order,
+                reorder_ms: 3000,
+                ..Facts::default()
+            };
+            let listed: Vec<_> = super::rows(&f)
+                .into_iter()
+                .filter(|r| matches!(r.cmd, Cmd::ReorderMs(_)))
+                .collect();
+            if !order.is_recent() {
+                assert!(listed.is_empty(), "{order:?}");
+                continue;
+            }
+            assert_eq!(listed.len(), REORDER_MS_OPTIONS.len());
+            for (row, ms) in listed.iter().zip(REORDER_MS_OPTIONS) {
+                assert_eq!(row.cmd, Cmd::ReorderMs(ms));
+                assert_eq!(row.current, ms == 3000);
+            }
+        }
+        assert_eq!(reorder_text(0), "Instant");
+        assert_eq!(reorder_text(5000), "5 s");
     }
 }

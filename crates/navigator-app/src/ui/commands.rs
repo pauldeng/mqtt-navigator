@@ -107,6 +107,7 @@ impl Navigator {
             Cmd::MemoryLimit(mib) => self.set_memory_limit(mib, cx),
             Cmd::FreshSecs(secs) => self.set_fresh_secs(secs, cx),
             Cmd::SortTopics(order) => self.set_tree_sort(order, cx),
+            Cmd::ReorderMs(ms) => self.set_reorder_ms(ms, cx),
             Cmd::ResetLayout => {
                 self.expanded = false;
                 self.expand_restore = None;
@@ -181,6 +182,19 @@ impl Navigator {
         self.persist();
         // The rebuild is a held walk: the next merge allocation reserves its time.
         self.kick_work();
+        // A static order has no step: this drops the timer.
+        self.step_arm(cx);
+        cx.notify();
+    }
+
+    /// Sets the time between two reorders of a recency sort (0: Instant). The next arm uses it.
+    pub(super) fn set_reorder_ms(&mut self, ms: u32, cx: &mut Context<Self>) {
+        if !navigator_core::settings::REORDER_MS_OPTIONS.contains(&ms) {
+            return;
+        }
+        self.settings.ui.reorder_ms = ms;
+        self.persist();
+        self.step_arm(cx);
         cx.notify();
     }
 

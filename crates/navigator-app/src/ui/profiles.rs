@@ -147,6 +147,7 @@ impl Navigator {
         // The saved sort applies before the connection starts.
         self.store.set_tree_sort(ui.tree_sort);
         self.kick_work();
+        self.step_arm(cx);
         if self.user_resized {
             // The user was faster than the file. The new size wins.
             self.settings.ui.window_size = Some(self.last_size);
@@ -488,6 +489,7 @@ impl Navigator {
         self.tree_reveal = None;
         // The new store has no fresh row. A fade timer of the old rows must not wake the view.
         self.fade = None;
+        self.step.reset();
         // The new store does not count rows: Follow and its counter start again together.
         self.follow = Follow::default();
         self.list_scroll
