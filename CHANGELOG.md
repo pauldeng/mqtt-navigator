@@ -4,6 +4,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.11] - 2026-12-03
+
 ### Added
 
 - **Fresh topics** in the Tree view. A topic that got a message in the last X seconds shows its name, its message count and its chevron in a green colour. A parent level is fresh when a message came to a topic below it. After X seconds with no message, the row goes back to the normal colour. Set X in the settings menu (**Fresh topics**: Off, 1, 2, 5, 10, 20, 30, 60 or 120 s) or in the command palette. The default is 20 s. The colour changes only: the layout does not move. The app derives the green for each theme and each row state (unselected, selected with the list focus, selected without it). Each green has a contrast of 4.5:1 on its row and differs from the text colour of the row. A paused tree keeps the colours of the paused counts, and they still fade. The app uses one timer for the fade, only while a fresh row is on screen.
@@ -324,7 +326,8 @@ First version.
 - The `ms-mqtt-client` library has no limit for the packet size. The app uses a local patch.
 - Software rendering is only partly tested. On Linux the app starts with the Mesa lavapipe driver. Windows WARP, virtual machines and remote desktops are not tested.
 
-[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.10...HEAD
+[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.11...HEAD
+[0.2.11]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.10...v0.2.11
 [0.2.10]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.7...v0.2.8
