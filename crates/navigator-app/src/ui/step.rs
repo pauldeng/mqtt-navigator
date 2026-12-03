@@ -102,22 +102,22 @@ impl StepState {
         self.timer = None;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "broker-tests"))]
     pub fn timer_at(&self) -> Option<Instant> {
         self.timer.as_ref().map(|t| t.0)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "broker-tests"))]
     pub fn last(&self) -> Option<Instant> {
         self.last
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "broker-tests"))]
     pub fn drop_timer(&mut self) {
         self.timer = None;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "broker-tests"))]
     pub fn pressed(&self) -> bool {
         self.press.is_some()
     }
