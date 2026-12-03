@@ -6,6 +6,7 @@ mod compose;
 mod details;
 mod profiles;
 mod schedule;
+mod step;
 use profiles::{choose_text, display_name, host_port};
 mod update;
 
@@ -1049,6 +1050,8 @@ pub struct Navigator {
     /// The one fade timer of the Tree: the tick at which the next visible row stops being fresh,
     /// and the task that waits for it. `None`: nothing on screen changes colour by itself.
     fade: Option<(u32, Task<()>)>,
+    /// The gate and the one timer of the recency step (see `step.rs`).
+    step: step::StepState,
     /// Connection generation of the shown data. Newer data from the net thread replaces it.
     gate: GenGate,
     /// The details pane (Value and History tabs, decoder, background render job).
@@ -1244,6 +1247,8 @@ impl Navigator {
                 weak.update(cx, |v, cx| {
                     v.fade = None;
                     v.visible = vis.is_visible();
+                    // A hidden window has no step timer. A shown one runs an overdue step.
+                    v.step_arm(cx);
                     if vis.is_visible() {
                         cx.notify();
                     }
@@ -1257,6 +1262,25 @@ impl Navigator {
             let weak = cx.weak_entity();
             cx.on_system_wake(move |cx| {
                 weak.update(cx, |_, cx| cx.notify()).ok();
+            })
+        };
+        // A window that loses the focus ends the press hold: the release may never come.
+        let activation = cx.observe_window_activation(window, |v, window, cx| {
+            if !window.is_window_active() {
+                v.hold_release(cx);
+            }
+        });
+        // A key in the list holds the recency step for 1 s. The interceptor runs before the key
+        // bindings, so Up, Down and Enter find the hold already set (Enter can move the focus).
+        let keys = {
+            let weak = cx.weak_entity();
+            cx.intercept_keystrokes(move |_, window, cx| {
+                weak.update(cx, |v, cx| {
+                    if v.list_focus.contains_focused(window, cx) {
+                        v.hold_input(cx);
+                    }
+                })
+                .ok();
             })
         };
         let (kick, kick_rx) = tokio::sync::mpsc::channel(1);
@@ -1312,6 +1336,7 @@ impl Navigator {
             settings_focus: cx.focus_handle(),
             fresh_cache: None,
             fade: None,
+            step: step::StepState::default(),
             choose_focus: cx.focus_handle(),
             banner_closed: false,
             sheet: None,
@@ -1414,6 +1439,8 @@ impl Navigator {
                 appearance,
                 bounds,
                 visibility,
+                activation,
+                keys,
                 wake,
                 comp_layout,
                 comp_inputs,
@@ -1775,7 +1802,7 @@ impl Navigator {
             return None;
         }
         // The same `step_ok` as the render passes to `publish_step`.
-        self.store.walk_bound_with(true)
+        self.store.walk_bound_with(self.step_ok())
     }
 
     /// A recency step waits for an allocation that can reserve its walk: the Tree can draw. A
@@ -1783,6 +1810,7 @@ impl Navigator {
     fn step_waiting(&self) -> bool {
         self.store.step_waiting()
             && ingest::walk_wanted(self.visible, self.view == View::Tree, self.walk_skipped)
+            && self.step_ok()
     }
 
     /// The one place that runs a merge allocation: the merge, the redraw and the metrics line.
@@ -1803,6 +1831,7 @@ impl Navigator {
         // The one plan of this allocation. A display that draws fewer frames than 1/COALESCE gets
         // the allocation of normal mode from the fallback timer: the backlog split would give
         // it less than before.
+        let was_dirty = self.store.order_dirty();
         let backlog = self
             .backlog
             .update(self.net.queued_msgs(), self.net.queued_bytes());
@@ -1832,6 +1861,11 @@ impl Navigator {
             cx.background_executor().spawn(write_metrics(line)).detach();
         }
         let msgs = self.counts.dequeued - dequeued;
+        // The order became dirty in this merge: start the step timer (a maintenance-only merge
+        // does not arm it again).
+        if !was_dirty && self.store.order_dirty() {
+            self.step_arm(cx);
+        }
         // A walk that this merge made due (the shift count) waits for the next allocation, which
         // reserves its time. No message may be due, so ask for it.
         // The same for a recency step that became due during this merge.
@@ -1844,7 +1878,10 @@ impl Navigator {
         } else {
             self.redraw(cx);
         }
-        self.schedule_rate_zero(cx);
+        // A step-only allocation has no new rate: the sampler stays off.
+        if msgs > 0 {
+            self.schedule_rate_zero(cx);
+        }
     }
 
     /// The redraw of a merge: the pane sync and the notify.
@@ -2155,14 +2192,17 @@ impl Navigator {
             self.counts.age_max = Duration::ZERO;
             metrics_line = Some(line);
         }
-        let r = &mut self.rate;
-        let ws = *r.window_start.get_or_insert(now);
-        r.count += n;
-        let elapsed = now.duration_since(ws);
-        if elapsed >= Duration::from_secs(1) {
-            r.per_sec = (r.count as f64 / elapsed.as_secs_f64()) as u64;
-            r.count = 0;
-            r.window_start = Some(now);
+        // A step-only merge (no message) starts and rolls no sample window.
+        if n > 0 {
+            let r = &mut self.rate;
+            let ws = *r.window_start.get_or_insert(now);
+            r.count += n;
+            let elapsed = now.duration_since(ws);
+            if elapsed >= Duration::from_secs(1) {
+                r.per_sec = (r.count as f64 / elapsed.as_secs_f64()) as u64;
+                r.count = 0;
+                r.window_start = Some(now);
+            }
         }
         metrics_line
     }
@@ -2282,6 +2322,7 @@ impl Navigator {
         }
         self.store.set_paused(pause);
         self.kick_work();
+        self.step_arm(cx);
         cx.notify();
     }
 
@@ -2657,6 +2698,7 @@ impl Navigator {
             return;
         }
         self.view = view;
+        self.step_arm(cx);
         // The Messages view has no fade timer: drop it now, not at the next draw.
         if view == View::Messages {
             self.fade = None;
@@ -3562,6 +3604,7 @@ impl Navigator {
             )
             .when(!messages, |d| {
                 let (choice, waiting) = (self.tree_sort_choice(), self.store.pending_tree_sort());
+                let reorder_ms = self.settings.ui.reorder_ms;
                 let weak = weak.clone();
                 let focus = self.sort_focus.clone();
                 d.child(
@@ -3576,12 +3619,12 @@ impl Navigator {
                             "Sort topics: {}",
                             crate::palette::sort_text(choice)
                         ))
-                        .dropdown_menu(move |menu, _, _| {
+                        .dropdown_menu(move |menu, window, cx| {
                             // Escape returns the focus to the button (the action context).
                             let menu = menu.action_context(focus.clone());
-                            crate::palette::SORT_OPTIONS
-                                .into_iter()
-                                .fold(menu, |menu, order| {
+                            let menu = crate::palette::SORT_OPTIONS.into_iter().fold(
+                                menu,
+                                |menu, order| {
                                     let weak = weak.clone();
                                     // A choice that waits for Resume is the checked one.
                                     let label = if waiting == Some(order) {
@@ -3597,6 +3640,32 @@ impl Navigator {
                                                     .ok();
                                             }),
                                     )
+                                },
+                            );
+                            if !choice.is_recent() {
+                                return menu;
+                            }
+                            // The Reorder choices: only for the recency sorts. The check is an
+                            // icon of our own, as in the Fresh topics menu.
+                            let weak = weak.clone();
+                            menu.separator()
+                                .submenu("Reorder", window, cx, move |menu, _, _| {
+                                    navigator_core::settings::REORDER_MS_OPTIONS
+                                        .into_iter()
+                                        .fold(menu, |menu, ms| {
+                                            let weak = weak.clone();
+                                            let mut item = PopupMenuItem::new(
+                                                crate::palette::reorder_text(ms),
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                weak.update(cx, |v, cx| v.set_reorder_ms(ms, cx))
+                                                    .ok();
+                                            });
+                                            if ms == reorder_ms {
+                                                item = item.icon(IconName::Check);
+                                            }
+                                            menu.item(item)
+                                        })
                                 })
                         }),
                 )
@@ -3883,6 +3952,7 @@ impl Navigator {
             // A scroll that leaves the top turns Follow off. The list handles the wheel event
             // first, so the offset is the new one here.
             .on_scroll(cx.listener(|v, _, _, cx| {
+                v.hold_input(cx);
                 if v.list_scrolled() {
                     cx.notify();
                 }
@@ -4289,18 +4359,49 @@ impl Navigator {
         }
     }
 
+    /// An empty element of the root that listens to the mouse of the whole window. A press that
+    /// began in the tree ends at a release anywhere (the hold goes on for 1 s, like a click), or at
+    /// a move with no button down. It stays when the view changes, so a press never outlives
+    /// its view. Other releases and moves do nothing.
+    fn hold_watch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                let up = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        up.update(cx, |v, cx| v.hold_up(ev.button, cx)).ok();
+                    }
+                });
+                let view = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && ev.pressed_button.is_none() {
+                        view.update(cx, |v, cx| v.hold_release(cx)).ok();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
     fn render_tree(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // The one place that publishes the Tree: the rows change only here. P3a: a recency
-        // step always runs. P3b adds the hold and the interval gates.
+        // The one place that publishes the Tree: the rows change only here. A recency step runs
+        // only if the gate is open (the allocation reserved its walk with the same gate).
         let work = self.store.has_work();
-        let count = self.store.publish_step(true).len();
+        let ok = self.step_ok();
+        let walks = self.store.walks();
+        let count = self.store.publish_step(ok).len();
+        self.step_published(walks);
         self.store.set_tree_shown(true);
+        self.walk_skipped = false;
         // A publication can queue work (the next paused snapshot) or leave a step that waits for
-        // a reservation. The loop may sleep, so ask for an allocation.
-        if (!work && self.store.has_work()) || self.store.step_waiting() {
+        // a reservation. The loop may sleep, so ask for an allocation. The app gate decides: a
+        // closed gate leaves the loop asleep (the timer or the end of the hold wakes it).
+        if (!work && self.store.has_work()) || self.step_waiting() {
             self.kick_work();
         }
-        self.walk_skipped = false;
         let epoch = self.store.epoch();
         // The painted viewport is the anchor. It comes first: a reveal that needs no scroll
         // must not undo it.
@@ -4438,10 +4539,16 @@ impl Navigator {
             now,
         })
         .size_full();
+        // A press on the tree or on its scroll bar starts the hold. The capture phase also sees
+        // the scroll bar (the pinned `UniformListScrollHandle` has no drag hooks). The release
+        // and the buttonless move come from `hold_watch` (it stays when the view changes).
         div()
             .relative()
             .flex_1()
             .min_h_0()
+            .capture_any_mouse_down(
+                cx.listener(|v, ev: &MouseDownEvent, _, cx| v.hold_press(ev.button, cx)),
+            )
             .child(list)
             .vertical_scrollbar(&self.tree_scroll)
             .into_any_element()
@@ -4752,6 +4859,8 @@ impl Render for Navigator {
             cx.defer_in(window, |v, window, cx| v.open_details_sheet(window, cx));
         } else if !self.narrow && self.sheet_open {
             self.sheet_open = false;
+            // The hold of the sheet ends: an overdue step runs.
+            self.step_arm(cx);
             cx.defer_in(window, |_, window, cx| {
                 // `close_sheet` moves the focus to the list: not from under an open dialog.
                 let held = window
@@ -4814,6 +4923,7 @@ impl Render for Navigator {
             .on_action(cx.listener(|v, _: &NewMessage, w, cx| v.run_cmd(Cmd::NewMessage, w, cx)))
             .on_action(cx.listener(|_, _: &FocusNextField, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevField, window, cx| window.focus_prev(cx)))
+            .child(self.hold_watch(cx))
             .child(self.render_title(cx))
             .child(
                 div().flex_1().min_h_0().w_full().child(

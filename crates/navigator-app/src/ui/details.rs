@@ -538,6 +538,7 @@ impl Navigator {
             memory_mib: self.memory_mib(),
             fresh_secs: self.settings.ui.fresh_secs,
             tree_sort: self.tree_sort_choice(),
+            reorder_ms: self.settings.ui.reorder_ms,
             check_updates: self.settings.ui.check_updates,
             sub_qos: self.show_only_sub().map(|s| s.qos),
             composer_open: self.comp.read(cx).vis.open,
@@ -1056,6 +1057,8 @@ impl Navigator {
             return;
         }
         self.sheet_open = true;
+        // The sheet holds the recency step.
+        self.step_arm(cx);
         self.sync_details(cx);
         let pane = self.pane.clone();
         let weak = cx.entity().downgrade();
@@ -1068,6 +1071,7 @@ impl Navigator {
                     // The focus returns to the list, so it never stays on a closed sheet.
                     weak.update(cx, |v, cx| {
                         v.sheet_open = false;
+                        v.step_arm(cx);
                         v.list_focus.focus(window, cx);
                     })
                     .ok();
@@ -1080,6 +1084,7 @@ impl Navigator {
     fn close_details_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sheet_open {
             self.sheet_open = false;
+            self.step_arm(cx);
             window.close_sheet(cx);
         }
     }

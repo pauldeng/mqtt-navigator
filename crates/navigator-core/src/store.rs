@@ -1937,6 +1937,11 @@ impl TopicStore {
         self.tree_shown = on;
     }
 
+    /// The count of rebuild walks so far. The view compares it to see that a render walked.
+    pub fn walks(&self) -> u64 {
+        self.walks
+    }
+
     /// The time of the last rebuild walk (a step or another rebuild).
     pub fn last_walk(&self) -> Duration {
         self.last_walk

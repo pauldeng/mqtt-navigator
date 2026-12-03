@@ -4244,3 +4244,579 @@ fn a_zoom_change_keeps_the_top_topic(cx: &mut TestAppContext) {
         "another topic after the zoom"
     );
 }
+
+/// Publishes `topic` through the net thread (no composer), like a second client.
+#[cfg(feature = "broker-tests")]
+fn send_to(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topic: &str) {
+    use navigator_core::net::{Command, Outgoing};
+    use navigator_core::{MsgProps, Qos};
+    nav.update(cx, |v, _| {
+        let out = Outgoing {
+            op_id: u64::MAX,
+            topic: topic.to_owned(),
+            payload: "x".into(),
+            qos: Qos::AtMostOnce,
+            retain: false,
+            props: MsgProps::default(),
+        };
+        v.net.send(Command::Publish(Box::new(out))).expect("send");
+    });
+}
+
+/// A started window in a recency sort (first) with the topics `a`, `b`, `c` under a new root,
+/// newest message last, so the order is c, b, a. `ms` is the reorder time. The root is open.
+#[cfg(feature = "broker-tests")]
+fn recency_tree(
+    app: &mut TestAppContext,
+    ms: u32,
+) -> (VisualTestContext, Entity<Navigator>, String) {
+    use navigator_core::store::TreeSort;
+    let (mut cx, nav) = start(app);
+    let c = &mut cx;
+    let root = format!("rec{}", rid());
+    subscribe(c, &nav, &format!("{root}/#"));
+    nav.update(c, |v, cx| {
+        v.set_reorder_ms(ms, cx);
+        v.set_tree_sort(TreeSort::RecentFirst, cx);
+    });
+    tree_view(c, &nav);
+    for n in ["a", "b", "c"] {
+        let topic = format!("{root}/{n}");
+        send_to(c, &nav, &topic);
+        wait(c, "the message", |c| {
+            nav.read_with(c, |v, _| v.store.find(&topic).is_some())
+        });
+    }
+    nav.update(c, |v, cx| {
+        let id = v.store.find(&root).expect("root");
+        v.store.set_expanded(id, true);
+        cx.notify();
+    });
+    let want = ["c", "b", "a"].map(String::from).to_vec();
+    wait(c, "the first order", |c| leaves(c, &nav, &root) == want);
+    (cx, nav, root)
+}
+
+/// The short names of the children of `root`, in the rows after a draw.
+#[cfg(feature = "broker-tests")]
+fn leaves(cx: &mut VisualTestContext, nav: &Entity<Navigator>, root: &str) -> Vec<String> {
+    let prefix = format!("{root}/");
+    tree_topics(cx, nav)
+        .into_iter()
+        .filter_map(|t| t.strip_prefix(&prefix).map(str::to_owned))
+        .collect()
+}
+
+/// The middle of the row of `topic` in the window.
+#[cfg(feature = "broker-tests")]
+fn row_center(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+    topic: &str,
+) -> gpui_kit::Point<gpui_kit::Pixels> {
+    let id = nav.read_with(cx, |v, _| v.store.find(topic).expect("the topic"));
+    cx.debug_bounds(format!("tree-{}", super::node_key(id)).leak())
+        .expect("the row")
+        .center()
+}
+
+/// `order` with `name` moved to the front.
+#[cfg(feature = "broker-tests")]
+fn front(order: &[String], name: &str) -> Vec<String> {
+    std::iter::once(name.to_owned())
+        .chain(order.iter().filter(|n| *n != name).cloned())
+        .collect()
+}
+
+/// The message count of the topic is `n` in the store (the merge ran), whatever the rows show.
+#[cfg(feature = "broker-tests")]
+fn counted(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topic: &str, n: u64) -> bool {
+    nav.read_with(cx, |v, _| {
+        v.store
+            .find(topic)
+            .and_then(|id| v.store.get(id))
+            .is_some_and(|node| node.subtree_msgs >= n)
+    })
+}
+
+/// Sends one message to `topic` and waits until the store counts it (the rows may not show it).
+#[cfg(feature = "broker-tests")]
+fn send_counted(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topic: &str) {
+    let now = |cx: &mut VisualTestContext| {
+        nav.read_with(cx, |v, _| {
+            v.store
+                .find(topic)
+                .and_then(|id| v.store.get(id))
+                .map_or(0, |n| n.subtree_msgs)
+        })
+    };
+    let before = now(cx);
+    send_to(cx, nav, topic);
+    wait(cx, "the message", |cx| counted(cx, nav, topic, before + 1));
+}
+
+/// Waits for the rows to show `want`. Returns the time of the change.
+#[cfg(feature = "broker-tests")]
+fn reordered(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+    root: &str,
+    want: &[String],
+) -> Instant {
+    wait(cx, "the step", |cx| leaves(cx, nav, root) == want);
+    Instant::now()
+}
+
+/// The recency step (P3b), with a real broker: it runs after the interval, two reorders are at
+/// least the interval apart, and a key, a mouse press and the narrow details sheet hold it. When
+/// the hold ends, the held step runs with no more traffic.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_recency_step_waits_for_its_interval_and_for_every_hold(app: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+    let (mut cx, nav, root) = recency_tree(app, 1000);
+    let cx = &mut cx;
+    let topic = |n: &str| format!("{root}/{n}");
+    let mut order: Vec<String> = ["c", "b", "a"].map(String::from).to_vec();
+    let send = |cx: &mut VisualTestContext, n: &str| send_counted(cx, &nav, &topic(n));
+
+    // The interval. The first step after a quiet time runs at once. The next one waits.
+    pass_time(cx, Duration::from_millis(1200));
+    let t0 = nav.read_with(cx, |v, _| v.step.last());
+    send(cx, "a");
+    order = front(&order, "a");
+    reordered(cx, &nav, &root, &order);
+    let first = nav.read_with(cx, |v, _| v.step.last());
+    assert_ne!(first, t0, "the step did not count as a walk");
+    send(cx, "b");
+    pass_time(cx, Duration::from_millis(400));
+    assert_eq!(
+        leaves(cx, &nav, &root),
+        order,
+        "the order moved inside the interval"
+    );
+    order = front(&order, "b");
+    reordered(cx, &nav, &root, &order);
+    let second = nav.read_with(cx, |v, _| v.step.last());
+    let gap = second.zip(first).map(|(b, a)| b - a).expect("two steps");
+    assert!(
+        gap >= Duration::from_millis(990),
+        "two reorders only {gap:?} apart"
+    );
+
+    // A key holds the step for 1 s. No traffic after the message: the timer runs the step.
+    pass_time(cx, Duration::from_millis(1200));
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.list_focus.focus(w, cx)));
+    cx.simulate_keystrokes("down");
+    let key = Instant::now();
+    send(cx, "c");
+    pass_time(cx, Duration::from_millis(500));
+    assert_eq!(
+        leaves(cx, &nav, &root),
+        order,
+        "a step ran during the key hold"
+    );
+    order = front(&order, "c");
+    let at = reordered(cx, &nav, &root, &order);
+    assert!(
+        at - key >= Duration::from_millis(950),
+        "the step ran {:?} after the key",
+        at - key
+    );
+    assert!(nav.read_with(cx, |v, _| v.step.timer_at().is_none()));
+
+    // A mouse press holds the step to the release, longer than the interval.
+    pass_time(cx, Duration::from_millis(1200));
+    let at = row_center(cx, &nav, &topic("a"));
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 1,
+        ..Default::default()
+    });
+    assert!(nav.read_with(cx, |v, _| v.step.pressed()));
+    send(cx, "a");
+    pass_time(cx, Duration::from_millis(1600));
+    assert_eq!(
+        leaves(cx, &nav, &root),
+        order,
+        "a step ran during the press"
+    );
+    assert!(
+        nav.read_with(cx, |v, _| v.step.timer_at().is_none()),
+        "a timer in a press"
+    );
+    cx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 1,
+        ..Default::default()
+    });
+    assert!(!nav.read_with(cx, |v, _| v.step.pressed()));
+    order = front(&order, "a");
+    reordered(cx, &nav, &root, &order);
+
+    // A mouse move with no button down ends a press that had no release.
+    let at = row_center(cx, &nav, &topic("b"));
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 1,
+        ..Default::default()
+    });
+    assert!(nav.read_with(cx, |v, _| v.step.pressed()));
+    cx.simulate_event(MouseMoveEvent {
+        position: at,
+        pressed_button: None,
+        modifiers: Modifiers::none(),
+    });
+    assert!(
+        !nav.read_with(cx, |v, _| v.step.pressed()),
+        "a move did not end the press"
+    );
+
+    // The narrow details sheet holds the step. Escape ends the hold.
+    cx.simulate_resize(size(px(800.), px(600.)));
+    draw_twice(cx);
+    pass_time(cx, Duration::from_millis(1200));
+    let at = row_center(cx, &nav, &topic("c"));
+    cx.simulate_click(at, Modifiers::none());
+    draw_twice(cx);
+    cx.run_until_parked();
+    assert!(nav.read_with(cx, |v, _| v.sheet_open), "no details sheet");
+    pass_time(cx, Duration::from_millis(1200));
+    send(cx, "b");
+    pass_time(cx, Duration::from_millis(1600));
+    assert_eq!(leaves(cx, &nav, &root), order, "a step ran under the sheet");
+    assert!(
+        nav.read_with(cx, |v, _| v.step.timer_at().is_none()),
+        "a timer under the sheet"
+    );
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+    assert!(!nav.read_with(cx, |v, _| v.sheet_open));
+    order = front(&order, "b");
+    reordered(cx, &nav, &root, &order);
+
+    // A resize to the wide layout closes the sheet and runs the held step too.
+    let at = row_center(cx, &nav, &topic("c"));
+    cx.simulate_click(at, Modifiers::none());
+    draw_twice(cx);
+    cx.run_until_parked();
+    assert!(nav.read_with(cx, |v, _| v.sheet_open), "no details sheet");
+    pass_time(cx, Duration::from_millis(1200));
+    send(cx, "a");
+    pass_time(cx, Duration::from_millis(800));
+    assert_eq!(leaves(cx, &nav, &root), order, "a step ran under the sheet");
+    cx.simulate_resize(size(px(1400.), px(900.)));
+    draw_twice(cx);
+    settle_dialog(cx);
+    order = front(&order, "a");
+    reordered(cx, &nav, &root, &order);
+}
+
+/// With Instant, the order changes at most 4 times in a second, and the visible reorders are at
+/// least 250 ms apart, also with a message in each frame.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn instant_reorders_at_most_four_times_a_second(app: &mut TestAppContext) {
+    let (mut cx, nav, root) = recency_tree(app, 0);
+    let cx = &mut cx;
+    pass_time(cx, Duration::from_millis(400));
+    let mut steps: Vec<Instant> = Vec::new();
+    let end = Instant::now() + Duration::from_millis(2500);
+    let mut k = 0usize;
+    while Instant::now() < end {
+        let topic = format!("{root}/{}", ["a", "b", "c"][k % 3]);
+        k += 1;
+        send_to(cx, &nav, &topic);
+        pass_time(cx, Duration::from_millis(30));
+        draw_twice(cx);
+        if let Some(t) = nav.read_with(cx, |v, _| v.step.last())
+            && steps.last() != Some(&t)
+        {
+            steps.push(t);
+        }
+    }
+    assert!(steps.len() >= 4, "only {} steps", steps.len());
+    assert!(steps.len() <= 11, "{} steps in 2.5 s", steps.len());
+    for w in steps.windows(2) {
+        assert!(
+            w[1] - w[0] >= Duration::from_millis(245),
+            "two reorders {:?} apart",
+            w[1] - w[0]
+        );
+    }
+}
+
+/// The step timer starts from a change and ends with it: no timer and no wake-up with no traffic,
+/// paused, hidden or in the Messages view, and a drop on a static sort and on Clear. A gate that
+/// opens runs the overdue step at once.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn the_step_timer_runs_only_for_a_step_that_waits(app: &mut TestAppContext) {
+    use navigator_core::store::TreeSort;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (mut cx, nav, root) = recency_tree(app, 1000);
+    let cx = &mut cx;
+    let topic = |n: &str| format!("{root}/{n}");
+    let mut order: Vec<String> = ["c", "b", "a"].map(String::from).to_vec();
+    // The fade timer is not under test here (it fires early on the fast test clock).
+    nav.update(cx, |v, cx| v.set_fresh_secs(0, cx));
+    let send = |cx: &mut VisualTestContext, n: &str| send_counted(cx, &nav, &topic(n));
+    let timer = |cx: &mut VisualTestContext| nav.read_with(cx, |v, _| v.step.timer_at());
+
+    // No traffic: no timer and no wake-up of the view.
+    // The reset of the message rate (one notify) comes first.
+    wait(cx, "the rate to reset", |cx| {
+        nav.read_with(cx, |v, _| !v.rate.zero_pending)
+    });
+    pass_time(cx, Duration::from_millis(1500));
+    assert!(timer(cx).is_none());
+    let wakes = Rc::new(Cell::new(0u32));
+    let w = wakes.clone();
+    let _sub = cx.update(|_, cx| cx.observe(&nav, move |_, _| w.set(w.get() + 1)));
+    pass_time(cx, Duration::from_millis(1500));
+    assert_eq!(wakes.get(), 0, "the view woke with no traffic");
+
+    // Paused: no step and no timer. Resume runs the overdue step at once.
+    click(cx, "pause");
+    draw_twice(cx);
+    // Paused, the store shows the counts of the snapshot: wait for the net queue to empty.
+    send_to(cx, &nav, &topic("a"));
+    pass_time(cx, Duration::from_millis(300));
+    pass_time(cx, Duration::from_millis(1500));
+    assert!(timer(cx).is_none(), "a timer while paused");
+    assert_eq!(leaves(cx, &nav, &root), order);
+    click(cx, "pause");
+    order = front(&order, "a");
+    reordered(cx, &nav, &root, &order);
+
+    // Hidden: no timer. A shown window runs the overdue step.
+    nav.update(cx, |v, cx| {
+        v.visible = false;
+        v.step_arm(cx);
+    });
+    send(cx, "b");
+    pass_time(cx, Duration::from_millis(1500));
+    assert!(timer(cx).is_none(), "a timer in a hidden window");
+    nav.update(cx, |v, cx| {
+        v.visible = true;
+        v.step_arm(cx);
+    });
+    order = front(&order, "b");
+    reordered(cx, &nav, &root, &order);
+
+    // The Messages view: no timer. The Tree view runs the step.
+    nav.update(cx, |v, cx| {
+        let w = cx.entity();
+        let _ = w;
+        v.view = View::Messages;
+        v.step_arm(cx);
+    });
+    send(cx, "c");
+    pass_time(cx, Duration::from_millis(1500));
+    assert!(timer(cx).is_none(), "a timer in the Messages view");
+    tree_view(cx, &nav);
+    order = front(&order, "c");
+    reordered(cx, &nav, &root, &order);
+
+    // A timer waits inside a hold (a key). A static sort drops it, and so does Clear.
+    pass_time(cx, Duration::from_millis(1200));
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.list_focus.focus(w, cx)));
+    cx.simulate_keystrokes("down");
+    send(cx, "a");
+    assert!(timer(cx).is_some(), "no timer inside the hold");
+    nav.update(cx, |v, cx| v.set_tree_sort(TreeSort::NameAsc, cx));
+    assert!(timer(cx).is_none(), "the static sort kept the timer");
+    nav.update(cx, |v, cx| v.set_tree_sort(TreeSort::RecentFirst, cx));
+    draw_twice(cx);
+    pass_time(cx, Duration::from_millis(1200));
+    cx.simulate_keystrokes("down");
+    send(cx, "b");
+    assert!(timer(cx).is_some(), "no timer inside the hold");
+    nav.update(cx, |v, cx| v.clear_messages(true, cx));
+    assert!(timer(cx).is_none(), "Clear kept the timer");
+}
+
+/// The Reorder submenu is in the Sort menu of a recency sort only, and the keyboard reaches it in
+/// a 960 x 600 window at 150 % zoom. The choice is saved and the check follows it.
+#[gpui_kit::test]
+fn the_reorder_submenu_shows_for_the_recency_sorts_only(cx: &mut TestAppContext) {
+    use navigator_core::store::TreeSort;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    cx.update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(24.));
+    cx.simulate_resize(size(px(960.), px(600.)));
+    tree_view(cx, &nav);
+    let focus = nav.read_with(cx, |v, _| v.sort_focus.clone());
+    let open_menu = |cx: &mut VisualTestContext| {
+        cx.update(|w, cx| focus.focus(w, cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        draw_twice(cx);
+    };
+    let ms = |cx: &mut VisualTestContext| nav.read_with(cx, |v, _| v.settings.ui.reorder_ms);
+    // A static sort: the item after the last sort is not there. The keys go to the first item.
+    open_menu(cx);
+    cx.simulate_keystrokes("down down down down down down down enter");
+    cx.run_until_parked();
+    assert_ne!(ms(cx), 3000, "the static sort has a Reorder item");
+    assert_ne!(
+        nav.read_with(cx, |v, _| v.store.tree_sort()),
+        TreeSort::RecentLast
+    );
+    nav.update(cx, |v, cx| v.set_tree_sort(TreeSort::RecentFirst, cx));
+    draw_twice(cx);
+    // A recency sort: the 7th item is "Reorder". Its first item has the focus when it opens, so
+    // three more steps reach 3 s (Instant, 1 s, 2 s, 3 s, 5 s). Choose it with the keyboard.
+    open_menu(cx);
+    cx.simulate_keystrokes("down down down down down down down enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("down down down enter");
+    cx.run_until_parked();
+    assert_eq!(ms(cx), 3000);
+    assert_eq!(
+        nav.read_with(cx, |v, _| v.store.tree_sort()),
+        TreeSort::RecentFirst
+    );
+}
+
+/// The short names of the children of `root` in the published rows. It draws nothing: it shows
+/// what the app itself published.
+#[cfg(feature = "broker-tests")]
+fn published(cx: &mut VisualTestContext, nav: &Entity<Navigator>, root: &str) -> Vec<String> {
+    let prefix = format!("{root}/");
+    nav.read_with(cx, |v, _| {
+        v.store
+            .rows()
+            .iter()
+            .filter_map(|id| v.store.get(*id))
+            .filter_map(|n| n.topic.strip_prefix(&prefix).map(str::to_owned))
+            .collect()
+    })
+}
+
+/// A held, dirty tree stays quiet, and the trailing step comes from the frames that the app asks
+/// for. The test draws only when the app has asked (a notify) and never reads through a draw.
+/// A press with a dirty order does not wake the view (the loop sleeps). A real wheel event near the
+/// deadline extends the hold. A step that has no timer when an input comes gets one.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_held_dirty_tree_is_quiet_and_the_trailing_step_comes_from_app_frames(
+    app: &mut TestAppContext,
+) {
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, point};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (mut cx, nav, root) = recency_tree(app, 1000);
+    let cx = &mut cx;
+    let topic = |n: &str| format!("{root}/{n}");
+    // The fade timer is not under test here.
+    nav.update(cx, |v, cx| v.set_fresh_secs(0, cx));
+    let order: Vec<String> = ["c", "b", "a"].map(String::from).to_vec();
+    let wakes = Rc::new(Cell::new(0u32));
+    let w = wakes.clone();
+    let _sub = cx.update(|_, cx| cx.observe(&nav, move |_, _| w.set(w.get() + 1)));
+    // The frames that the app asks for: a draw only after a notify.
+    let frames = |cx: &mut VisualTestContext, last: &mut u32| {
+        if wakes.get() != *last {
+            *last = wakes.get();
+            cx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+            });
+        }
+    };
+
+    // A press with a dirty order: the loop sleeps. Frames come only for the message itself.
+    pass_time(cx, Duration::from_millis(1200));
+    let at = row_center(cx, &nav, &topic("a"));
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 1,
+        ..Default::default()
+    });
+    // `seen` starts before the message, so the draw of its merge frame is a frame of the app.
+    let mut seen = wakes.get();
+    send_counted(cx, &nav, &topic("a"));
+    frames(cx, &mut seen);
+    // The message rate goes back to 0 after 1.5 s (one notify): wait for it to end.
+    wait(cx, "the rate to reset", |cx| {
+        frames(cx, &mut seen);
+        nav.read_with(cx, |v, _| !v.rate.zero_pending)
+    });
+    pass_time(cx, Duration::from_millis(100));
+    frames(cx, &mut seen);
+    let settled = wakes.get();
+    let end = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < end {
+        pass_time(cx, Duration::from_millis(50));
+        frames(cx, &mut seen);
+    }
+    assert_eq!(wakes.get(), settled, "a held dirty tree woke the view");
+    assert_eq!(published(cx, &nav, &root), order);
+    // The release is outside the tree. The window sees it. The hold goes on for 1 s, then the
+    // step runs from the frames of the app.
+    let release = Instant::now();
+    cx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: gpui_kit::point(px(1.), px(1.)),
+        click_count: 1,
+        ..Default::default()
+    });
+    assert!(!nav.read_with(cx, |v, _| v.step.pressed()));
+    let want = front(&order, "a");
+    let end = Instant::now() + Duration::from_secs(5);
+    while published(cx, &nav, &root) != want {
+        assert!(Instant::now() < end, "no trailing step");
+        pass_time(cx, Duration::from_millis(20));
+        frames(cx, &mut seen);
+    }
+    assert!(
+        release.elapsed() >= Duration::from_millis(950),
+        "the step ran {:?} after the release",
+        release.elapsed()
+    );
+
+    // A wheel near the deadline extends the hold.
+    pass_time(cx, Duration::from_millis(1200));
+    frames(cx, &mut seen);
+    let mut order = want;
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.list_focus.focus(w, cx)));
+    cx.simulate_keystrokes("down");
+    let key = Instant::now();
+    send_counted(cx, &nav, &topic("b"));
+    // A step with no timer, then an input: the input arms one.
+    nav.update(cx, |v, _| v.step.drop_timer());
+    nav.update(cx, |v, cx| v.hold_input(cx));
+    assert!(
+        nav.read_with(cx, |v, _| v.step.timer_at().is_some()),
+        "no timer for a dirty step"
+    );
+    while key.elapsed() < Duration::from_millis(850) {
+        pass_time(cx, Duration::from_millis(20));
+        frames(cx, &mut seen);
+    }
+    cx.simulate_event(ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-4.))),
+        ..Default::default()
+    });
+    let wheel = Instant::now();
+    while wheel.elapsed() < Duration::from_millis(900) {
+        pass_time(cx, Duration::from_millis(20));
+        frames(cx, &mut seen);
+        assert_eq!(published(cx, &nav, &root), order, "a step ran in the hold");
+    }
+    order = front(&order, "b");
+    let end = Instant::now() + Duration::from_secs(5);
+    while published(cx, &nav, &root) != order {
+        assert!(Instant::now() < end, "no trailing step after the wheel");
+        pass_time(cx, Duration::from_millis(20));
+        frames(cx, &mut seen);
+    }
+    assert!(wheel.elapsed() >= Duration::from_millis(950));
+}
