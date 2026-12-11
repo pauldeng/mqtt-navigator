@@ -273,7 +273,7 @@ The right pane has two tabs: **Message** and **History**.
   Auto never picks Number, Base64 or Base64URL. For Number, set the type (int8, uint8, int16, uint16, int32, uint32, int64, uint64, float32 or float64) and the byte order (LE or BE).
 - One muted line under the payload shows QoS, retained, size and arrival time.
 - If a decoder cannot show the payload, the pane shows the cause and **Use Hex**.
-- JSON shows pretty-printed. Wrap is on. **Copy payload** copies the whole formatted text.
+- JSON shows pretty-printed, with syntax colours. Wrap is on. **Copy payload** copies the whole formatted text.
 - **Long payloads:** the pane shows the first 256 KiB and a **Show all** button. It formats in the background. For very long text, it shows the first part and **Show more (+N KiB)**. Each press adds more.
 - MQTT 5 properties show in a **Properties** section under the payload (MQTT 3.1.1 messages have none). It is collapsed. It has: content type, response topic, correlation data (hex), message expiry, payload format and user properties.
 - **History:** the last 100 messages of the topic (each stored up to 64 KiB). Select a row to show it in the Message tab. The focus moves to the Message tab. The tab then shows "Earlier message from 12:03:58" and a **Show latest** button. The button returns to the selected message or to the latest value of the topic. You can also use Up and Down to move the cursor, and press Enter to show the row.
