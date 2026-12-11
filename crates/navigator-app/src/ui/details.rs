@@ -1005,14 +1005,21 @@ impl Navigator {
         let current = self.panes.read(cx).sizes().get(2).copied();
         let target = if on {
             self.expand_restore = current;
-            let room = window.viewport_size().width - limits.left.0;
-            (room * 0.75).max(limits.right.0)
+            self.expanded_width(window, &limits)
         } else {
             self.expand_restore.take().unwrap_or(limits.right.0)
         };
         self.panes
             .update(cx, |s, cx| s.resize_panel(2, target, window, cx));
         cx.notify();
+    }
+
+    /// The width of the details pane while it is expanded. `resize_panel` caps a resize at the
+    /// range of the last frame, which is the design maximum, so the target stops there too. Then
+    /// Expand and a reopen give the same width.
+    pub(super) fn expanded_width(&self, window: &Window, limits: &PaneLimits) -> Pixels {
+        let room = window.viewport_size().width - limits.left.0;
+        (room * 0.75).max(limits.right.0).min(limits.right.2)
     }
 
     /// Runs `f` on the pane after the current update. The pane reads `Navigator` then, which is

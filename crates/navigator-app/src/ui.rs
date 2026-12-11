@@ -4987,28 +4987,37 @@ impl Render for Navigator {
                                         .flex_1()
                                         .min_w_0()
                                         .h_full()
+                                        .debug_selector(|| "centre-pane".into())
                                         .child(self.render_header(cx))
                                         .children(chips)
                                         .child(self.render_list_area(cx))
                                         .child(self.render_composer(window, cx)),
                                 ),
                         )
-                        .child(
-                            resizable_panel()
-                                .size(limits.right.0)
-                                // Expanded: the pane may take the room up to the centre
-                                // minimum; a drag ends Expand and is capped again.
-                                .size_range(
-                                    limits.right.1..if self.expanded {
-                                        Pixels::MAX
+                        // Not `.visible(false)`: gpui-kit reveals a panel that it never measured
+                        // at a squeezed size. A new panel takes its own size at its first frame.
+                        .when(show_details, |group| {
+                            group.child(
+                                resizable_panel()
+                                    // Open again while expanded: the expanded width.
+                                    .size(if self.expanded {
+                                        self.expanded_width(window, &limits)
                                     } else {
-                                        limits.right.2
-                                    },
-                                )
-                                .fixed()
-                                .visible(show_details)
-                                .children(details),
-                        ),
+                                        limits.right.0
+                                    })
+                                    // Expanded: the pane may take the room up to the centre
+                                    // minimum; a drag ends Expand and is capped again.
+                                    .size_range(
+                                        limits.right.1..if self.expanded {
+                                            Pixels::MAX
+                                        } else {
+                                            limits.right.2
+                                        },
+                                    )
+                                    .fixed()
+                                    .children(details),
+                            )
+                        }),
                 ),
             )
             .child(
