@@ -352,6 +352,27 @@ mod tests {
         assert!(held.is_none());
     }
 
+    /// An allocation stops at its ingest deadline, also when the queue is not empty. The plan
+    /// started in the past, so the deadline is over before the first message: the first message
+    /// runs, and the allocation takes no second one. No real-clock margin is needed.
+    #[test]
+    fn an_allocation_stops_at_its_ingest_deadline() {
+        let mut s = TopicStore::new(Limits::default());
+        let p = plan(false, false, false);
+        assert!(!p.ingest.is_zero());
+        let start = Instant::now()
+            .checked_sub(p.ingest + Duration::from_secs(1))
+            .expect("clock is past the plan");
+        let mut pulls = 0u32;
+        let t = run(&mut s, start, p, |st| {
+            pulls += 1;
+            st.insert(msg(format!("stop/{pulls}"), Bytes::from_static(b"x")));
+            // A queue of three: a run with no stop ends here and fails, it does not hang.
+            pulls < 3
+        });
+        assert_eq!((pulls, t.messages), (1, 1));
+    }
+
     /// An idle loop parks on the queue: it has no timer, and only a message or a kick wakes it.
     #[test]
     fn an_idle_loop_parks_until_an_event() {
@@ -402,6 +423,7 @@ mod tests {
     /// memory budget: no allocation ends much after its plan. The clock is real, so the margin
     /// is generous (and larger in a debug build).
     #[test]
+    #[ignore = "local tier: performance test on a real clock; a busy CI machine can stop the thread"]
     fn an_allocation_ends_near_its_plan_with_a_large_tree_and_filters() {
         let limits = Limits {
             budget: 24 * 1024 * 1024,
