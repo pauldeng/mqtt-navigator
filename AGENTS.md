@@ -2,7 +2,7 @@
 
 ## Commands
 
-Install the tools (latest stable Rust, latest cargo-deny) with [mise](https://mise.jdx.dev): `mise install`.
+Install the tools (latest stable Rust, latest cargo-deny, cargo-llvm-cov) with [mise](https://mise.jdx.dev): `mise install`.
 
 ```bash
 cargo fmt --all --check
