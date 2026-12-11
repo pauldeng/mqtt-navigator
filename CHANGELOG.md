@@ -4,6 +4,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.12] - 2026-12-12
+
 ### Added
 
 - The Message tab of the details pane colours JSON (syntax highlighting, as in the composer). Only the output of the JSON decoder gets colours. Invalid JSON, a payload over the size limit and the other decoders get no colours.
@@ -12,6 +14,10 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 - The app uses gpui-kit 0.13.0 (gpui-pre 0.3.16). Nothing changes for the user. If the window cannot open, the app prints the error and ends, as before.
 - Tests and CI have two tiers. CI runs the essential, fast tests with Mosquitto only. The local tier (`-- --include-ignored`, all brokers) runs weekly and on request. The load test runs on each push to main and weekly. New window tests click through the connection sheet, the view switch, the filter, the details pane and the composer.
+
+### Fixed
+
+- The updater log shows a failed rename of the new or the previous copy as a failure. Before, the log said that the copy was in place.
 
 ## [0.2.11] - 2026-12-03
 
@@ -335,7 +341,8 @@ First version.
 - The `ms-mqtt-client` library has no limit for the packet size. The app uses a local patch.
 - Software rendering is only partly tested. On Linux the app starts with the Mesa lavapipe driver. Windows WARP, virtual machines and remote desktops are not tested.
 
-[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.11...HEAD
+[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.12...HEAD
+[0.2.12]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.11...v0.2.12
 [0.2.11]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.10...v0.2.11
 [0.2.10]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.8...v0.2.9
