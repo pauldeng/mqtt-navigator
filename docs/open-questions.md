@@ -17,6 +17,8 @@ Add a question when a decision needs the owner. Move it to "Closed" with the ans
 7. Signing-key rotation. `scripts/sign-manifest.sh` verifies with the public key in the repository, so the workflow cannot make the bridge release that an old key must sign (see [Rotate the minisign key](release.md#rotate-the-minisign-key)). Decide how the script gets the old public key for verification before the first key rotation.
 8. The system CA store is tested end to end on Linux only (`SSL_CERT_FILE` against Mosquitto). The Windows store and the macOS keychain are not tested with a real broker. A unit test checks that each OS gives at least one root.
 
+9. Test follow-up: a window test for the update banner and the restart flow (`ui/update.rs`, about 6% line coverage). Use a local HTTP release (the `test-http` feature of `navigator-update`) and click the banner. It is the least covered file of the app.
+
 ## Closed
 
 - 2026-11-20: Size gates for Windows and macOS → none. The owner removed the size limit: CI has no size job now ([ADR 0004](adr/0004-release-profile.md)).

@@ -430,13 +430,15 @@ fn a_connection_is_made_in_the_sheet_edited_saved_and_used_with_the_broker(
     let cx = &mut cx;
     // The empty window offers "New connection…". The sheet has the focus in the name field.
     click(cx, "new-connection");
-    cx.run_until_parked();
+    // The sheet slides in from the right. Its buttons have their place after the slide: a
+    // click on a button that is still partly outside the window misses it.
+    settle_dialog(cx);
     assert_eq!(sheet_probe(cx, &nav).0, Some("name"));
     let name = format!("e2e-{}", rid());
     fill_field(cx, "field:name", &name);
     fill_field(cx, "field:port", "18830");
     // The segments are TLS, WSS, TCP and WS: TCP is the third one.
-    click_at(cx, "transport", 0.625);
+    click(cx, "transport-TCP");
     click(cx, "sheet-save");
     cx.run_until_parked();
     let saved = nav.read_with(cx, |v, _| v.settings.profiles.clone());
@@ -454,7 +456,7 @@ fn a_connection_is_made_in_the_sheet_edited_saved_and_used_with_the_broker(
     click(cx, "connection-menu");
     cx.run_until_parked();
     cx.simulate_keystrokes("up up up enter");
-    cx.run_until_parked();
+    settle_dialog(cx);
     let renamed = format!("{name}-b");
     fill_field(cx, "field:name", &renamed);
     click(cx, "sheet-save");
@@ -467,6 +469,16 @@ fn a_connection_is_made_in_the_sheet_edited_saved_and_used_with_the_broker(
     click(cx, "connect");
     wait(cx, "the connection", |cx| {
         nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+    });
+    // A new profile subscribes to `#`: remove that row (its menu, the last item) first, so the
+    // test sees only its own topic on the shared broker.
+    draw_twice(cx);
+    click(cx, sub_row_menu("#"));
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("up enter");
+    wait(cx, "the removal of #", |cx| {
+        nav.read_with(cx, |v, _| v.subs.rows.iter().all(|s| &*s.filter != "#"))
     });
     let topic = format!("e2e/{}", rid());
     subscribe(cx, &nav, &topic);
@@ -504,7 +516,12 @@ fn the_view_switch_the_filter_the_details_tabs_and_the_decoder_work_with_broker_
         })
     });
 
-    // The filter of the Messages view searches the payload too.
+    // The window starts in the Tree view. The first segment of the switch is Messages. The
+    // filter of the Messages view searches the payload too.
+    assert_eq!(nav.read_with(cx, |v, _| v.view), View::Tree);
+    click_at(cx, "view-switch", 0.25);
+    draw_twice(cx);
+    assert_eq!(nav.read_with(cx, |v, _| v.view), View::Messages);
     click(cx, "filter");
     cx.simulate_input("hello");
     wait(cx, "the filtered list", |cx| {
@@ -563,7 +580,7 @@ fn the_view_switch_the_filter_the_details_tabs_and_the_decoder_work_with_broker_
     }
 
     // The tabs: History lists the message, Message goes back to the text.
-    click_at(cx, "detail-tabs", 0.85);
+    click(cx, "tab-history");
     cx.run_until_parked();
     draw_twice(cx);
     let tab = |cx: &mut VisualTestContext| nav.read_with(cx, |v, c| v.pane.read(c).insp.tab);
@@ -578,7 +595,7 @@ fn the_view_switch_the_filter_the_details_tabs_and_the_decoder_work_with_broker_
         cx.debug_bounds(format!("hist-{seq}").leak()).is_some(),
         "no History row"
     );
-    click_at(cx, "detail-tabs", 0.15);
+    click(cx, "tab-message");
     draw_twice(cx);
     assert!(tab(cx) == DetailTab::Value, "the Message tab is not shown");
 }
@@ -623,7 +640,7 @@ fn sent_rows(
 }
 
 /// The composer with a hex payload, a JSON payload and a QoS 1 retained message, and then the
-/// connection errors that the user sees in the status bar: a wrong password and a TLS server that
+/// connection errors that the user sees in the title bar: a wrong password and a TLS server that
 /// the app does not trust. One window, with a real broker (18830, 18831 and 18836).
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
@@ -688,14 +705,12 @@ fn the_composer_sends_hex_json_and_a_retained_qos_1_message_and_a_failed_connect
     click(cx, "connection-menu");
     cx.run_until_parked();
     cx.simulate_keystrokes("up up up enter");
-    cx.run_until_parked();
+    settle_dialog(cx);
     fill_field(cx, "field:port", "18831");
     fill_field(cx, "field:username", "test");
     cx.simulate_keystrokes("tab");
     cx.simulate_input("wrong-pass");
-    // Enter in a field is "Save and connect". (A click on the button can hit a toast that the
-    // publishes left over it.)
-    cx.simulate_keystrokes("enter");
+    click(cx, "sheet-save-connect");
     wait(cx, "the failed connection", |cx| {
         nav.read_with(cx, |v, _| matches!(v.status.state, ConnState::Failed(_)))
     });
@@ -709,10 +724,10 @@ fn the_composer_sends_hex_json_and_a_retained_qos_1_message_and_a_failed_connect
     click(cx, "connection-menu");
     cx.run_until_parked();
     cx.simulate_keystrokes("up up up enter");
-    cx.run_until_parked();
-    click_at(cx, "transport", 0.125);
+    settle_dialog(cx);
+    click(cx, "transport-TLS");
     fill_field(cx, "field:port", "18836");
-    cx.simulate_keystrokes("enter");
+    click(cx, "sheet-save-connect");
     wait(cx, "the TLS failure", |cx| {
         nav.read_with(cx, |v, _| {
             matches!(v.status.state, ConnState::Failed(_))

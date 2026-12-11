@@ -17,7 +17,7 @@ use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::sheet::Sheet;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::TabBar;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Placement, Selectable, Sizable, WindowExt, h_flex,
     v_flex,
@@ -1242,28 +1242,27 @@ impl Render for ConnectionSheet {
             )
             .child(
                 field().label("Transport").child(
-                    div()
-                        .debug_selector(|| "transport".into())
-                        .w(crate::ui::ui(180.))
-                        .child(
-                            TabBar::new("transport")
-                                .segmented()
-                                .small()
-                                .selected_index(transport_ix)
-                                .on_click(cx.listener(|s, ix: &usize, window, cx| {
-                                    let t = match *ix {
-                                        0 => Transport::Tls,
-                                        1 => Transport::Wss,
-                                        2 => Transport::Tcp,
-                                        _ => Transport::Ws,
-                                    };
-                                    s.set_transport(t, window, cx);
-                                }))
-                                .child("TLS")
-                                .child("WSS")
-                                .child("TCP")
-                                .child("WS"),
-                        ),
+                    TabBar::new("transport")
+                        .segmented()
+                        .small()
+                        .selected_index(transport_ix)
+                        .on_click(cx.listener(|s, ix: &usize, window, cx| {
+                            let t = match *ix {
+                                0 => Transport::Tls,
+                                1 => Transport::Wss,
+                                2 => Transport::Tcp,
+                                _ => Transport::Ws,
+                            };
+                            s.set_transport(t, window, cx);
+                        }))
+                        // Each segment text has a debug selector for the window tests.
+                        .children(["TLS", "WSS", "TCP", "WS"].map(|t| {
+                            Tab::new().child(
+                                div()
+                                    .debug_selector(move || format!("transport-{t}"))
+                                    .child(t),
+                            )
+                        })),
                 ),
             )
             .child(

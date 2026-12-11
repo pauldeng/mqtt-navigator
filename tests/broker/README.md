@@ -5,10 +5,16 @@ These files start real brokers in Docker: Mosquitto 2.x, EMQX and HiveMQ CE. The
 ## Run
 
 ```bash
-tests/broker/up.sh && cargo test --workspace -F navigator-core/broker-tests,navigator-app/broker-tests && tests/broker/down.sh
+tests/broker/up.sh mosquitto && cargo test --workspace -F navigator-core/broker-tests,navigator-app/broker-tests && tests/broker/down.sh
 ```
 
-The GUI tests (`crates/navigator-app/src/ui/gui_round_trip.rs`) need only Mosquitto, on ports 18830 and 18860 (`up.sh mosquitto` starts both). The basic test clicks Connect, subscribes to `hello/world`, publishes a random text with the composer and waits for the Received row:
+This is the CI tier. For the local tier, start all brokers and add the ignored tests (the EMQX and HiveMQ checks of `broker_compat` are among them):
+
+```bash
+tests/broker/up.sh && cargo test --workspace -F navigator-core/broker-tests,navigator-app/broker-tests -- --include-ignored --skip soak_with_broker_restarts --skip ten_thousand_messages_per_second_through_net_and_store --skip long_run_two_million_messages && tests/broker/down.sh
+```
+
+The GUI tests (`crates/navigator-app/src/ui/gui_round_trip.rs`) need only Mosquitto, on ports 18830, 18831 (wrong password), 18836 (expired certificate) and 18860 (`up.sh mosquitto` starts them all). The basic test clicks Connect, subscribes to `hello/world`, publishes a random text with the composer and waits for the Received row:
 
 ```bash
 tests/broker/up.sh mosquitto && cargo test -p navigator-app --features broker-tests gui_round_trip && tests/broker/down.sh

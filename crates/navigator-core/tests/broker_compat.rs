@@ -4,8 +4,9 @@
 //! a persistent session, and a broker restart. A probe test prints the CONNACK limits.
 //! CI runs the Mosquitto tests. The EMQX and HiveMQ tests are `#[ignore]` (local tier).
 //!
-//! Run: `tests/broker/up.sh && cargo test -p navigator-core --features broker-tests --test
-//! broker_compat -- --nocapture && tests/broker/down.sh`.
+//! Run the Mosquitto tests: `tests/broker/up.sh mosquitto && cargo test -p navigator-core
+//! --features broker-tests --test broker_compat -- --nocapture && tests/broker/down.sh`.
+//! Run all three brokers: `tests/broker/up.sh` and add `-- --include-ignored` to the command.
 #![cfg(feature = "broker-tests")]
 
 use std::path::PathBuf;
