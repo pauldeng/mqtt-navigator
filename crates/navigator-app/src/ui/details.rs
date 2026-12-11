@@ -8,7 +8,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::sheet::Sheet;
 use gpui_kit::component::{IndexPath, Placement};
-use navigator_core::decode::{self, DEFAULT_LIMIT, Endian, NumberKind, Rendered};
+use navigator_core::decode::{self, DEFAULT_LIMIT, Decoder, Endian, NumberKind, Rendered};
 
 use super::*;
 use crate::composer::{self, Draft};
@@ -76,6 +76,12 @@ fn text_hash(r: &Rendered) -> u64 {
     h.finish()
 }
 
+/// The editor shows JSON colours only for the successful output of the JSON decoder. A payload
+/// over the limit and invalid JSON have an error note. They get no colours.
+fn highlights_json(decoder: Decoder, out: &Rendered) -> bool {
+    decoder == Decoder::Json && out.error.is_none()
+}
+
 /// Same subject: a new latest value of the same topic is not a new subject.
 fn same_subject(a: DetailKey, b: DetailKey) -> bool {
     match (a, b) {
@@ -102,6 +108,8 @@ pub(super) struct Inspector {
     pub(super) wrap: bool,
     /// The wrap that the editor has. A pane that is closed applies the last choice when it opens.
     applied_wrap: bool,
+    /// The editor has the JSON highlighter (else "text").
+    json_lang: bool,
     /// Hash of the text in the payload editor.
     text_hash: Option<u64>,
     show_all: bool,
@@ -202,6 +210,7 @@ impl Inspector {
             full: String::new(),
             shown_len: 0,
             more_target: 0,
+            json_lang: false,
             more_floor: 0,
             step: FIRST_BYTES,
             more_task: None,
@@ -771,11 +780,11 @@ impl DetailsPane {
                     let decoder = choice.resolve(&payload, &props);
                     let out = decode::render_stored(decoder, &payload, limit, stored_cut, &cancel);
                     let hash = text_hash(&out);
-                    (out, hash)
+                    (decoder, out, hash)
                 })
                 .await;
             this.update_in(cx, |v, window, cx| {
-                v.render_done(generation, out.0, out.1, window, cx)
+                v.render_done(generation, out.0, out.1, out.2, window, cx)
             })
             .ok();
         }));
@@ -784,6 +793,7 @@ impl DetailsPane {
     fn render_done(
         &mut self,
         generation: u64,
+        decoder: Decoder,
         out: Rendered,
         hash: u64,
         window: &mut Window,
@@ -794,6 +804,7 @@ impl DetailsPane {
         }
         self.insp.running = false;
         self.insp.done = self.insp.want;
+        let json = highlights_json(decoder, &out);
         let Rendered {
             text,
             truncated_at,
@@ -805,6 +816,15 @@ impl DetailsPane {
             self.insp.view,
             PayloadView::Idle | PayloadView::Running { blank: true }
         ) && self.insp.text_hash == Some(hash);
+        // Set the language only when it changes, before the new text, so both come in one frame.
+        // Another decoder can give the same text, so this is outside `same`.
+        if self.insp.json_lang != json {
+            self.insp.json_lang = json;
+            let lang = if json { "json" } else { "text" };
+            self.insp
+                .editor
+                .update(cx, |e, cx| e.set_highlighter(lang, cx));
+        }
         if !same {
             self.insp.text_hash = Some(hash);
             // The editor takes a small first window. The text then grows in timed steps.
@@ -1956,5 +1976,28 @@ impl Render for DetailsPane {
             self.drawn_topics.push(self.insp.topic_text.clone());
         }
         self.render_pane(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decoder, decode, highlights_json};
+    use std::sync::atomic::AtomicBool;
+
+    /// Only the successful output of the JSON decoder gets the JSON highlighter.
+    #[test]
+    fn json_colours_only_for_the_json_output() {
+        let cancel = AtomicBool::new(false);
+        let r = |d, p: &[u8], limit| decode::render(d, p, limit, &cancel);
+        let ok = br#"{"a":[1,2]}"#;
+        assert!(highlights_json(Decoder::Json, &r(Decoder::Json, ok, 1024)));
+        // The same JSON text from the Text decoder stays plain.
+        assert!(!highlights_json(Decoder::Text, &r(Decoder::Text, ok, 1024)));
+        // Not valid JSON: an error, no colours.
+        let bad = r(Decoder::Json, b"{oops", 1024);
+        assert!(bad.error.is_some() && !highlights_json(Decoder::Json, &bad));
+        // Over the limit: the start as plain text with a note, no colours.
+        let cut = r(Decoder::Json, ok, 4);
+        assert!(cut.error.is_some() && !highlights_json(Decoder::Json, &cut));
     }
 }

@@ -4,6 +4,10 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- The Message tab of the details pane colours JSON (syntax highlighting, as in the composer). Only the output of the JSON decoder gets colours. Invalid JSON, a payload over the size limit and the other decoders get no colours.
+
 ### Changed
 
 - The app uses gpui-kit 0.13.0 (gpui-pre 0.3.16). Nothing changes for the user. If the window cannot open, the app prints the error and ends, as before.

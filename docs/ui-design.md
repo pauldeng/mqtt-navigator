@@ -181,7 +181,7 @@ Payloads are often long (400 characters or more, often JSON). Some are a single 
   - The app builds the preview only for visible rows, from the first 512 bytes. There is no work for each arriving message.
 - **Tree view:** one line for each row. A leaf shows a short preview of the last value. A branch shows muted counts.
 - **Details pane, Message tab:**
-  - The full payload. JSON is pretty-printed. Lines wrap by default, and the **Wrap** toggle turns wrapping off. Long topics and tokens wrap and do not overflow.
+  - The full payload. JSON is pretty-printed and has JSON highlighting (tree-sitter, [ADR 0007](adr/0007-json-highlighting.md)): only the successful output of the JSON decoder gets colours. Other decoders, a JSON error and the plain-text start of a payload over the limit get no colours. The language changes together with the new text. Lines wrap by default, and the **Wrap** toggle turns wrapping off. Long topics and tokens wrap and do not overflow.
   - **Expand** widens the details pane over the message list. **Restore** returns it to its size.
   - A payload larger than 256 KiB shows its first 256 KiB and **Show all (1.2 MiB)**. Formatting runs in the background (see ARCHITECTURE.md, "Responsive UI").
   - The editor takes a bounded chunk of the formatted text in one step, because setting and laying out text runs on the UI thread. Longer text shows its first chunk and **Show more (+N KiB)**. Each click adds the next chunk. **Copy** copies all of the formatted text, but only when the finished render belongs to the selection. While the render runs, Copy is off.
