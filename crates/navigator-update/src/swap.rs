@@ -346,13 +346,17 @@ pub fn prepare(
             if !exists(&inst.path) {
                 let new = suffixed(&inst.path, ".new");
                 if exists(&new) && !exists(&staged_dir(dir).join("payload")) {
-                    let _ = fs::rename(new, &inst.path);
-                    log.push(format!("update {v}: interrupted swap, new copy placed"));
-                } else if exists(&inst.prev()) {
-                    let _ = fs::rename(inst.prev(), &inst.path);
-                    log.push(format!(
-                        "update {v}: interrupted swap, previous copy restored"
-                    ));
+                    match fs::rename(new, &inst.path) {
+                        Ok(()) => {
+                            log.push(format!("update {v}: interrupted swap, new copy placed"))
+                        }
+                        // No fallback to the previous copy here: `finish` below would mark
+                        // it as the trial of `v`. A missing install fails to start, and
+                        // `start_failed` then restores the previous copy.
+                        Err(e) => log.push(format!("update {v}: new copy not placed: {e}")),
+                    }
+                } else {
+                    restore_prev_copy(inst, &v, &mut log);
                 }
             }
             if read_staged(dir).is_some() {
@@ -506,6 +510,19 @@ fn place(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Moves the previous copy back to the install path, if there is one. Logs the result.
+fn restore_prev_copy(inst: &Install, v: &str, log: &mut Vec<String>) {
+    if !exists(&inst.prev()) {
+        return;
+    }
+    match fs::rename(inst.prev(), &inst.path) {
+        Ok(()) => log.push(format!(
+            "update {v}: interrupted swap, previous copy restored"
+        )),
+        Err(e) => log.push(format!("update {v}: previous copy not restored: {e}")),
+    }
+}
+
 /// Makes the previous copy the install. The bad copy is renamed aside first and deleted last,
 /// so a kill (or a failed delete) at any point leaves one whole copy at the install path or
 /// both copies on disk: a repeat of this function finishes the job.
@@ -525,6 +542,7 @@ fn restore_prev(
         step(hook, Step::BadMoved)?;
     }
     if let Err(e) = rename_retry(&inst.prev(), &inst.path) {
+        // The first error is the one to report. This function has no log.
         let _ = fs::rename(&bad, &inst.path);
         return Ok(Err(e));
     }

@@ -1,5 +1,5 @@
 //! A test publisher that uses `Net`, the same code path as the app. It has no subscription.
-#![allow(dead_code)] // Each test crate uses a part of it.
+#![allow(dead_code, reason = "Each test crate uses a part of it.")]
 
 use std::collections::HashMap;
 use std::time::Duration;

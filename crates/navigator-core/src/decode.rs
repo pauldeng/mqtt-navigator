@@ -624,7 +624,10 @@ mod tests {
             b"[[[[",
             "h\u{e9}llo \u{1f44d}\u{1f3fd}".as_bytes(),
         ];
-        #[allow(clippy::needless_range_loop)]
+        #[allow(
+            clippy::needless_range_loop,
+            reason = "The loop runs 300 rounds. Only the first 3 index `samples`."
+        )]
         for round in 0..300 {
             let p = if round < 3 {
                 samples[round].to_vec()
