@@ -65,9 +65,12 @@ fn eprintln_cli(text: &str) {
     {
         static ATTACH: std::sync::Once = std::sync::Once::new();
         ATTACH.call_once(|| {
+            #[allow(
+                unsafe_code,
+                reason = "The Win32 call has no safe wrapper. See the SAFETY comment."
+            )]
             // SAFETY: `AttachConsole` takes a process id constant and no pointer. It has no
             // preconditions. A failure only means that there is no console to attach to.
-            #[allow(unsafe_code)]
             unsafe {
                 windows_sys::Win32::System::Console::AttachConsole(
                     windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
@@ -155,7 +158,7 @@ fn open(cli: Option<ConnectConfig>, prepared: Prepared, cx: &mut App) {
     } = prepared;
     let ui = &load.settings.ui;
     themes::init(&ui.theme_preset, ui.theme_mode, cx);
-    #[allow(unused_mut)]
+    #[allow(unused_mut, reason = "Only Linux changes `options` (the icon).")]
     let mut options = WindowOptions {
         window_min_size: Some(size(px(960.), px(600.))),
         // Linux: the desktop entry has this name and this StartupWMClass.

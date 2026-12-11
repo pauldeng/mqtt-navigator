@@ -4159,17 +4159,20 @@ impl Navigator {
                         }
                     })
                     .child(safe(&topic));
-                let result = sent.as_ref().and_then(row_result).map(|text| {
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(if status_failed(sent.as_ref().expect("sent")) {
-                            theme.danger
-                        } else {
-                            muted
-                        })
-                        .child(text)
-                });
+                let result = sent
+                    .as_ref()
+                    .and_then(|s| row_result(s).map(|t| (s, t)))
+                    .map(|(s, text)| {
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(if status_failed(s) {
+                                theme.danger
+                            } else {
+                                muted
+                            })
+                            .child(text)
+                    });
                 let preview_el = || {
                     div()
                         .min_w_0()

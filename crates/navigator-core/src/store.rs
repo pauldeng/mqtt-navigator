@@ -576,7 +576,10 @@ struct Row {
 
 // ponytail: a marker row wastes about 250 bytes (it is charged the same). Box `MsgRow` if markers
 // ever become frequent.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "A marker row is rare. A box would cost more than the wasted bytes."
+)]
 enum RowKind {
     Message(MsgRow),
     Reconnected(SystemTime),
@@ -1516,7 +1519,10 @@ impl TopicStore {
     /// The row shows `SendStatus::Sending` until `set_send_status` changes it. The store keeps
     /// the `op_id` for as long as the row is in the list. Returns `Insert::Recorded` or
     /// `Insert::Dropped` (the row does not fit in the budget).
-    #[allow(clippy::too_many_arguments)] // one call for one fact, a struct would only wrap them
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "One call for one fact. A struct would only wrap the arguments."
+    )]
     pub fn record_sent(
         &mut self,
         op_id: u64,

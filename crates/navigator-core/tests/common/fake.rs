@@ -1,7 +1,7 @@
 //! A fake broker for the tests that need no real broker: TCP, TLS, WS and WSS on the loopback.
 //! The handler gets a [`Conn`] and does what the test needs (stop reading, send half a packet,
 //! never answer). The server works with blocking `std` sockets on its own threads.
-#![allow(dead_code)] // Each test crate uses a part of it.
+#![allow(dead_code, reason = "Each test crate uses a part of it.")]
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};

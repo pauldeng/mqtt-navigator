@@ -1678,7 +1678,10 @@ impl DetailsPane {
     }
 
     /// One History row. Its height is `HIST_ROW_H`, so that the list can be virtual.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "One call renders one row. A struct would only wrap the arguments."
+    )]
     fn history_row(
         &self,
         seq: u64,

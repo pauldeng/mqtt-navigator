@@ -4,7 +4,11 @@
 //! tag v0.1.0) against the new code.
 
 #[path = "fixtures/swap_v0_1_0.rs"]
-#[allow(dead_code, clippy::all)]
+#[allow(
+    dead_code,
+    clippy::all,
+    reason = "The fixture is the shipped 0.1.0 code. Do not edit it. This test uses only a part of it."
+)]
 mod old_swap;
 
 use std::fs;
