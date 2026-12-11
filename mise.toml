@@ -1,4 +1,6 @@
 [tools]
 cargo-deny = "latest"
+# Test coverage: `cargo llvm-cov`. It needs the llvm-tools-preview component below.
+"cargo:cargo-llvm-cov" = "latest"
 # Mise installs rust-analyzer to prevent repeated calls between the rustup proxy and the mise shim.
-rust = { version = "latest", components = "rust-analyzer,clippy,rustfmt" }
+rust = { version = "latest", components = "rust-analyzer,clippy,rustfmt,llvm-tools-preview" }
