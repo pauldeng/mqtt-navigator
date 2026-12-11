@@ -16,7 +16,7 @@ anyhow = "1.0.104"
 bytes = "1.12.2"
 croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
 dirs = "7.0.0"
-gpui-kit = { version = "0.12.0", features = ["tree-sitter"] }
+gpui-kit = { version = "0.13.0", features = ["tree-sitter"] }
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }  # local UTC offset, read once in the background
 keyring-core = "1.0.1"
 navigator-core = { path = "../navigator-core" }
@@ -123,7 +123,7 @@ broker-tests = []
 # The engine crates that gpui-kit uses, with their test support. Use the exact version that gpui-kit
 # uses (one gpui-pre in Cargo.lock), and change both with each gpui-kit update. Do not use
 # gpui-kit/test-support: it also names the optional gpui-fast crates.
-gpui-pre = { version = "=0.3.15", features = ["test-support"] }
-gpui-pre-platform = { version = "=0.3.15", features = ["test-support"] }
+gpui-pre = { version = "=0.3.16", features = ["test-support"] }
+gpui-pre-platform = { version = "=0.3.16", features = ["test-support"] }
 tempfile = "3.27.0"
 uuid = { version = "1.29.3", features = ["v4"] }

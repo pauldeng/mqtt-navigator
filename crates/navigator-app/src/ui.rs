@@ -4777,16 +4777,38 @@ impl Navigator {
     /// work. The root does not take the focus behind a sheet: `Esc` would no longer close it.
     fn focus_live_owner(&self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_sheet(cx) {
-            if self.sheet_open {
-                let pane = self.pane.read(cx).insp.pane_focus.clone();
-                pane.focus(window, cx);
-            } else if let Some(sheet) = self.sheet.as_ref().and_then(WeakEntity::upgrade) {
-                let target = sheet.read(cx).focus_target(cx);
+            if let Some(target) = self.sheet_target(cx) {
                 target.focus(window, cx);
             }
             return;
         }
         self.root_focus.focus(window, cx);
+    }
+
+    /// The control that owns the focus in the open sheet: the pane of the details sheet, or the
+    /// name field of the connection sheet.
+    fn sheet_target(&self, cx: &Context<Self>) -> Option<FocusHandle> {
+        if self.sheet_open {
+            Some(self.pane.read(cx).insp.pane_focus.clone())
+        } else {
+            let sheet = self.sheet.as_ref().and_then(WeakEntity::upgrade)?;
+            Some(sheet.read(cx).focus_target(cx))
+        }
+    }
+
+    /// The focus is on the frame of the open sheet, not on a control in it. gpui-kit puts it there
+    /// when the focused control leaves the sheet. `Esc` still works, but the live owner must take
+    /// the focus (the frame holds the target).
+    fn focus_on_sheet_frame(
+        &self,
+        held: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        window.has_active_sheet(cx)
+            && self
+                .sheet_target(cx)
+                .is_some_and(|t| held != &t && held.contains(&t, window))
     }
 
     /// A sheet is open, and a control of the window behind it has the focus (a Tab after a
@@ -4879,18 +4901,21 @@ impl Render for Navigator {
         let chips = self.render_chips(cx);
         let show_details = self.details_open && !self.narrow;
         // One rule for a focus that is lost: the control that holds the focus is not in the frame
-        // (a resize hid the pane, the last job went, a section collapsed), or it is behind an
-        // open sheet. Then the nearest live owner takes it (`focus_live_owner`). After the draw,
-        // `is_rendered` tells if the handle is in the frame. No dialog is open. A focus behind a
-        // sheet is never right: it moves at once. The other case waits for the restore of a closed
-        // dialog (`root_focus_task`).
+        // (a resize hid the pane, the last job went, a section collapsed), it is behind an open
+        // sheet, or gpui-kit put it on the frame of the sheet. Then the nearest live owner takes it
+        // (`focus_live_owner`). After the draw, `is_rendered` tells if the handle is in the frame.
+        // No dialog is open. A focus behind a sheet or on its frame is never right: it moves at
+        // once. The other case waits for the restore of a closed dialog (`root_focus_task`).
         if let (Some(held), false) = (window.focused(cx), dialog) {
             let wait = self.root_focus_task.is_some();
             cx.defer_in(window, move |v, window, cx| {
                 if window.has_active_dialog(cx) || window.focused(cx).as_ref() != Some(&held) {
                     return;
                 }
-                if v.focus_behind_sheet(window, cx) || (!wait && !held.is_rendered(window)) {
+                if v.focus_behind_sheet(window, cx)
+                    || v.focus_on_sheet_frame(&held, window, cx)
+                    || (!wait && !held.is_rendered(window))
+                {
                     v.focus_live_owner(window, cx);
                 }
             });

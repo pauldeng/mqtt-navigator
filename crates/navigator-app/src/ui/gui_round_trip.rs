@@ -203,8 +203,8 @@ fn open_on(cx: &mut TestAppContext, port: u16, v5: bool) -> (VisualTestContext, 
 
 /// Opens the window with these settings. It does not connect.
 fn open_load(cx: &mut TestAppContext, load: Load) -> (VisualTestContext, Entity<Navigator>) {
-    let (win, nav) = cx.update(|cx| {
-        let (win, nav) = gpui_kit::open_window(
+    let opened = cx.update(|cx| {
+        gpui_kit::open_window(
             gpui_kit::WindowOptions {
                 window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
                     origin: Default::default(),
@@ -213,11 +213,13 @@ fn open_load(cx: &mut TestAppContext, load: Load) -> (VisualTestContext, Entity<
                 ..Default::default()
             },
             cx,
-            |window, cx| cx.new(|cx| Navigator::new(None, load, window, cx)),
+            move |window, cx| cx.new(|cx| Navigator::new(None, load, window, cx)),
         )
-        .expect("open the window");
-        (win, nav)
     });
+    let (win, nav) = cx
+        .foreground_executor()
+        .block_test(opened)
+        .expect("open the window");
     let cx = VisualTestContext::from_window(win, cx);
     cx.run_until_parked();
     (cx, nav)
