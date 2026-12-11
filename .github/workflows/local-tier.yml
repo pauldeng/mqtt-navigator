@@ -1,0 +1,39 @@
+name: Local tier
+
+# The comprehensive tests, once a week and on request: every broker (Mosquitto, EMQX, HiveMQ), the
+# tests with `#[ignore = "local tier: ..."]`, and the load test. The soak and fuzz tests stay local.
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  local-tier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (toolchain input = stable)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux packages
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1
+      - run: tests/broker/up.sh
+      - name: Every test, with the ignored ones
+        run: cargo test --workspace -F navigator-core/broker-tests,navigator-app/broker-tests -- --include-ignored --skip soak_with_broker_restarts --skip ten_thousand_messages_per_second_through_net_and_store --skip long_run_two_million_messages
+      - name: Load test (10 000 msg/s)
+        env:
+          LOAD_WARMUP_SECS: 15
+          LOAD_SECS: 60
+        run: cargo test --release -p navigator-core --features broker-tests --test load_ci -- --ignored --nocapture
+      - name: Stop the broker
+        if: always()
+        run: tests/broker/down.sh

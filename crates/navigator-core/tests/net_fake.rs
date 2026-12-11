@@ -116,12 +116,14 @@ async fn drain_until_quiet(
 
 /// Makes the tests of one case, each for one transport and one version. The cases are the
 /// diagonal: every transport and every version is used, and the code that differs between the
-/// two versions or the four transports is reached at least once.
+/// two versions or the four transports is reached at least once. A twin can carry an `#[ignore]`
+/// attribute: the CI tier runs one or two twins of a case, the local tier runs all of them.
 macro_rules! wires {
-    ($case:ident: $($name:ident $t:ident $v:ident),+ $(,)?) => {
+    ($case:ident: $($(#[$m:meta])* $name:ident $t:ident $v:ident),+ $(,)?) => {
         mod $case {
             use super::*;
             $(
+                $(#[$m])*
                 #[tokio::test(flavor = "current_thread")]
                 async fn $name() {
                     super::$case(Transport::$t, Protocol::$v).await
@@ -247,10 +249,35 @@ async fn stalled_write(t: Transport, v: Protocol, keep_alive: u16, timers: Timer
 /// timer can end the attempt: the final end text, `TimedOut` in at most 11 s, the end in at most
 /// 12.5 s.
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: shipped value of the operation timeout (10 s)"]
 async fn v5_tcp_stalled_write_with_the_real_operation_timeout() {
     let timers = Timers {
         write: Duration::from_secs(60),
         ..Timers::default()
+    };
+    stalled_write(Transport::Tcp, Protocol::V5, 0, timers).await;
+}
+
+/// The write timeout alone, short: the operation timeout is 10 s, so only the write timeout (1 s)
+/// can end the attempt. This is the CI counterpart of the case with the real value.
+#[tokio::test(flavor = "current_thread")]
+async fn v5_tcp_stalled_write_ends_with_the_short_write_timeout() {
+    let timers = Timers {
+        write: Duration::from_secs(1),
+        op: Duration::from_secs(10),
+        ..short()
+    };
+    stalled_write(Transport::Tcp, Protocol::V5, 0, timers).await;
+}
+
+/// The operation timeout alone, short: the write timeout is 10 s, so only the operation timeout
+/// (1 s) can end the attempt. This is the CI counterpart of the case with the real value.
+#[tokio::test(flavor = "current_thread")]
+async fn v5_tcp_stalled_write_ends_with_the_short_operation_timeout() {
+    let timers = Timers {
+        write: Duration::from_secs(10),
+        op: Duration::from_secs(1),
+        ..short()
     };
     stalled_write(Transport::Tcp, Protocol::V5, 0, timers).await;
 }
@@ -264,11 +291,13 @@ async fn v3_tls_stalled_write() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: the WS twin of the TLS case"]
 async fn v5_ws_stalled_write() {
     stalled_write(Transport::Ws, Protocol::V5, 0, short()).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: the WSS twin of the TLS case"]
 async fn v3_wss_stalled_write() {
     stalled_write(Transport::Wss, Protocol::V311, 0, short()).await;
 }
@@ -290,6 +319,7 @@ async fn v5_stalled_write_with_keep_alive_2_s() {
 /// a blocked send is `LostOnDisconnect`, not `TimedOut`. Without the write timeout, nothing
 /// ends the attempt in that time and the test fails (mutation check in the S3 report).
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: shipped value of the write timeout (10 s)"]
 async fn v5_write_timeout_alone_is_a_temporary_failure() {
     let timers = Timers {
         op: Duration::from_secs(60),
@@ -475,7 +505,7 @@ async fn missing_pingresp_full(t: Transport, v: Protocol, keep_alive: u16, publi
 
 // The close of WS and WSS waits up to 1 s for the peer (`wire.rs`, WebSocket sink), so each
 // transport needs its own run; the versions differ in the keep-alive path of the two codecs.
-wires!(missing_pingresp: v5_tcp Tcp V5, v3_tls Tls V311, v5_ws Ws V5, v3_wss Wss V311);
+wires!(missing_pingresp: v5_tcp Tcp V5, v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
 
 /// REAL VALUES of the keep alive: 60 s (v5) and 70 s (v3; 70 s is in the 8 s timer step range and
 /// checks the rounding). The plan bound 2 x keep alive x 1.125 + 1 s is 136 s and 158.5 s. These
@@ -551,6 +581,7 @@ fn half_payload_bytes(v: Protocol) -> Vec<u8> {
 
 /// REAL VALUE of the frame read-rate check (10 s): the half payload ends in at most 13 s.
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: shipped value of the frame read-rate check (10 s)"]
 async fn v5_tcp_half_payload_with_the_real_frame_check() {
     half_frame(
         Transport::Tcp,
@@ -604,7 +635,7 @@ async fn half_binary_frame(t: Transport, v: Protocol) {
     net.disconnect();
     net.shutdown().await;
 }
-wires!(half_binary_frame: v5_ws Ws V5, v3_wss Wss V311);
+wires!(half_binary_frame: #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, v3_wss Wss V311);
 
 /// A payload that arrives at more than 256 bytes in each check and never completes ends at the
 /// cap of the frame read rate (plan, same table row: at most (cap / check) x (check + 1) + 2 s).
@@ -719,14 +750,30 @@ async fn ack_wait_cancelled_by_close(t: Transport, v: Protocol) {
     }
     net.shutdown().await;
 }
-wires!(ack_wait_cancelled_by_close: v5_tcp Tcp V5, v3_tls Tls V311, v5_ws Ws V5, v3_wss Wss V311);
+wires!(ack_wait_cancelled_by_close: v5_tcp Tcp V5, v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
 
 /// REAL VALUE of the WebSocket upgrade timeout (5 s). A server that finishes the TLS handshake and
 /// never answers the WebSocket upgrade: ntex ends the upgrade after 5 s, a temporary timeout (plan,
 /// row "One deadline"; S1 finding 9). The upgrade timer is the same for WS and WSS and for both
 /// versions: it runs before any MQTT byte.
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: shipped value of the WebSocket upgrade timeout (5 s)"]
 async fn v5_wss_stalled_upgrade_is_a_temporary_timeout_with_the_real_timer() {
+    stalled_upgrade(Timers::default(), 4, 7).await;
+}
+
+/// The CI counterpart: the upgrade timeout is 1 s and the connect deadline is 4 s, so only the
+/// upgrade timer can end the attempt in at most 3 s.
+#[tokio::test(flavor = "current_thread")]
+async fn v5_wss_stalled_upgrade_is_a_temporary_timeout_with_the_short_timer() {
+    let timers = Timers {
+        connect: Duration::from_secs(4),
+        ..short()
+    };
+    stalled_upgrade(timers, 0, 3).await;
+}
+
+async fn stalled_upgrade(timers: Timers, at_least: u64, at_most: u64) {
     let f = Fake::start(
         Transport::Wss,
         Protocol::V5,
@@ -735,7 +782,7 @@ async fn v5_wss_stalled_upgrade_is_a_temporary_timeout_with_the_real_timer() {
             conn.hold(Duration::from_secs(12));
         },
     );
-    let mut net = Net::start(NetLimits::default());
+    let mut net = start(timers);
     net.send(Command::Connect(Box::new(config(
         &f,
         Transport::Wss,
@@ -755,9 +802,9 @@ async fn v5_wss_stalled_upgrade_is_a_temporary_timeout_with_the_real_timer() {
         matches!(&lost.state, ConnState::Reconnecting { attempt: 1, reason } if reason == "The connection timed out."),
         "{lost:?}"
     );
-    // Between the upgrade timer (5 s) and the connect deadline (10 s), with rounding.
+    // Between the upgrade timer and the connect deadline, with rounding.
     assert!(
-        (Duration::from_secs(4)..=Duration::from_secs(7)).contains(&started.elapsed()),
+        (Duration::from_secs(at_least)..=Duration::from_secs(at_most)).contains(&started.elapsed()),
         "{:?}",
         started.elapsed()
     );
@@ -901,7 +948,7 @@ async fn disconnect_while_a_half_frame_waits(t: Transport, v: Protocol) {
     assert!(!failed, "the attempt failed before it was disconnected");
     net.shutdown().await;
 }
-wires!(disconnect_while_a_half_frame_waits: v5_tcp Tcp V5, v3_tls Tls V311, v5_ws Ws V5, v3_wss Wss V311);
+wires!(disconnect_while_a_half_frame_waits: v5_tcp Tcp V5, v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
 
 /// A PUBLISH whose Remaining Length is 2 MiB, with a 1 MiB limit: the connection ends at the fixed
 /// header, at once, before the payload arrives (plan, "Bounded memory"). The text is the size
@@ -1117,6 +1164,7 @@ async fn stalled_tls(t: Transport, v: Protocol, timers: Timers) {
 
 /// REAL VALUE of the TLS handshake timeout (5 s).
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: shipped value of the TLS handshake timeout (5 s)"]
 async fn v5_tls_stalled_handshake_with_the_real_timer() {
     stalled_tls(Transport::Tls, Protocol::V5, Timers::default()).await;
 }
@@ -1180,15 +1228,30 @@ mod black_hole {
     /// REAL VALUE of the outer connect deadline (10 s): a dial to a black hole ends with it, in
     /// at most 11 s. No other timer can end the dial, so the end shows the outer deadline.
     #[tokio::test(flavor = "current_thread")]
+    #[ignore = "local tier: shipped value of the connect deadline (10 s)"]
     async fn a_black_hole_dial_ends_with_the_real_connect_deadline() {
+        black_hole_dial(NetLimits::default(), 9, 11).await;
+    }
+
+    /// The CI counterpart: the connect deadline is 2 s.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_black_hole_dial_ends_with_the_short_connect_deadline() {
+        let limits = NetLimits {
+            timers: short(),
+            ..NetLimits::default()
+        };
+        black_hole_dial(limits, 1, 3).await;
+    }
+
+    async fn black_hole_dial(limits: NetLimits, at_least: u64, at_most: u64) {
         let hole = make().await;
         let f = Fake::start(Transport::Tcp, Protocol::V5, Options::default(), |_, _| {});
         let mut c = config(&f, Transport::Tcp, Protocol::V5, 0);
         c.profile.port = hole.port;
-        let mut net = Net::start(NetLimits::default());
+        let mut net = Net::start(limits);
         let started = Instant::now();
         net.send(Command::Connect(Box::new(c))).expect("send");
-        let s = status_where(&mut net, Duration::from_secs(12), |s| {
+        let s = status_where(&mut net, Duration::from_secs(at_most + 1), |s| {
             matches!(
                 s.state,
                 ConnState::Reconnecting { .. } | ConnState::Failed(_)
@@ -1197,7 +1260,7 @@ mod black_hole {
         .await;
         let took = started.elapsed();
         assert!(
-            took >= Duration::from_secs(9) && took <= Duration::from_secs(11),
+            took >= Duration::from_secs(at_least) && took <= Duration::from_secs(at_most),
             "{took:?}"
         );
         assert!(
@@ -1387,7 +1450,7 @@ async fn disconnect_during_a_blocked_write(t: Transport, v: Protocol) {
     );
     net.shutdown().await;
 }
-wires!(disconnect_during_a_blocked_write: v5_tcp Tcp V5, v3_tls Tls V311, v5_ws Ws V5, v3_wss Wss V311);
+wires!(disconnect_during_a_blocked_write: v5_tcp Tcp V5, v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
 
 /// MQTT 5, Receive Maximum 2 in the CONNACK: 1000 QoS 1 publishes go out with at most 2 unanswered
 /// at any time, and the results come in the order of the sends (plan, row "Bounded outgoing").

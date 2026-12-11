@@ -33,7 +33,9 @@ fn prefix() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    format!("test/nav/{}-{nanos}", std::process::id())
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("test/nav/{}-{nanos}-{n}", std::process::id())
 }
 
 fn profile(subs: &[&str]) -> Profile {
@@ -1383,9 +1385,7 @@ async fn nothing_arrives(net: &mut Net) {
 
 /// No Local: the broker does not send our own publish back. A second subscription without it
 /// gets the same publish (the control), and a publish of another client reaches both.
-#[tokio::test(flavor = "current_thread")]
 async fn no_local_hides_our_own_publish() {
-    require_broker();
     let p = prefix();
     let (hidden, shown) = (format!("{p}/nl"), format!("{p}/plain"));
     let no_local = SubOptions {
@@ -1429,9 +1429,7 @@ async fn no_local_hides_our_own_publish() {
 
 /// Retain Handling 2: no retained message at subscribe. Handling 0 gets it (the control), and
 /// handling 1 gets it for a new subscription.
-#[tokio::test(flavor = "current_thread")]
 async fn retain_handling_decides_whether_a_retained_message_comes_at_subscribe() {
-    require_broker();
     let p = prefix();
     let topic = format!("{p}/ret");
     let mut publisher = Net::start(NetLimits::default());
@@ -1507,9 +1505,7 @@ async fn retain_handling_decides_whether_a_retained_message_comes_at_subscribe()
 
 /// Retain As Published: a live message keeps its retain flag. Without the option the broker
 /// clears the flag on a live message.
-#[tokio::test(flavor = "current_thread")]
 async fn retain_as_published_keeps_the_retain_flag_of_a_live_message() {
-    require_broker();
     let p = prefix();
     let (kept, cleared) = (format!("{p}/rap"), format!("{p}/norap"));
     let rap = SubOptions {
@@ -1556,6 +1552,18 @@ async fn retain_as_published_keeps_the_retain_flag_of_a_live_message() {
     publisher.disconnect();
     net.disconnect();
     wait_state(&mut net, |s| s == &ConnState::Disconnected).await;
+}
+
+/// The three subscription-option cases run in one test, side by side. Each has its own topics
+/// and client IDs.
+#[tokio::test(flavor = "current_thread")]
+async fn subscription_options_are_followed() {
+    require_broker();
+    tokio::join!(
+        no_local_hides_our_own_publish(),
+        retain_handling_decides_whether_a_retained_message_comes_at_subscribe(),
+        retain_as_published_keeps_the_retain_flag_of_a_live_message(),
+    );
 }
 
 /// No event comes within a short time.

@@ -2,7 +2,7 @@
 //! consumer that works like the UI scheduler. It uses the anonymous Docker listener (18830).
 //!
 //! Run: `tests/broker/up.sh && cargo test --release -p navigator-core --features broker-tests
-//! --test load_ci -- --nocapture && tests/broker/down.sh`.
+//! --test load_ci -- --ignored --nocapture && tests/broker/down.sh`.
 //! Time: `LOAD_WARMUP_SECS` (default 60) and `LOAD_SECS` (default 300), for example 10 and 60.
 //! The RSS interval starts after the warm-up and after the store is saturated. The publisher
 //! runs until the interval has lasted `LOAD_SECS`. The test fails if the store is not saturated
@@ -117,6 +117,7 @@ fn publisher(
 }
 
 #[test]
+#[ignore = "local tier: release load test"]
 fn ten_thousand_messages_per_second_through_net_and_store() {
     let warmup = Duration::from_secs(env_secs("LOAD_WARMUP_SECS", 60));
     let measure = Duration::from_secs(env_secs("LOAD_SECS", 300));

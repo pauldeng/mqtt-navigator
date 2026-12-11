@@ -1450,16 +1450,18 @@ impl ComposerPane {
                             .child("JSON"),
                     ),
             )
-            .child(qos)
+            .child(div().debug_selector(|| "qos".into()).child(qos))
             .child(
-                Switch::new("retain")
-                    .checked(self.retain)
-                    .label("Retain")
-                    .on_change(cx.listener(|v, on: &bool, _, cx| {
-                        v.retain = *on;
-                        v.model.edited();
-                        cx.notify();
-                    })),
+                div().debug_selector(|| "retain".into()).child(
+                    Switch::new("retain")
+                        .checked(self.retain)
+                        .label("Retain")
+                        .on_change(cx.listener(|v, on: &bool, _, cx| {
+                            v.retain = *on;
+                            v.model.edited();
+                            cx.notify();
+                        })),
+                ),
             )
             .child(div().flex_1())
             .child(more)
