@@ -397,6 +397,14 @@ fn double_click_dynamic(cx: &mut VisualTestContext, selector: String) {
 
 /// Opens the window with no saved profile. It does not connect.
 fn open_empty(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Navigator>) {
+    open_empty_with(cx, Vec::new())
+}
+
+/// `open_empty` with these saved pane widths (design pixels, left and right).
+fn open_empty_with(
+    cx: &mut TestAppContext,
+    pane_widths: Vec<f32>,
+) -> (VisualTestContext, Entity<Navigator>) {
     cx.executor().allow_parking();
     keyring_core::set_default_store(keyring_core::mock::Store::new().expect("mock keyring"));
     cx.update(|cx| {
@@ -408,6 +416,7 @@ fn open_empty(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Navigator>)
         ..Settings::default()
     };
     settings.ui.check_updates = false;
+    settings.ui.pane_widths = pane_widths;
     open_load(
         cx,
         Load {
@@ -5226,4 +5235,102 @@ fn a_held_dirty_tree_is_quiet_and_the_trailing_step_comes_from_app_frames(
         frames(cx, &mut seen);
     }
     assert!(wheel.elapsed() >= Duration::from_millis(950));
+}
+
+/// Width of the details pane and of the centre pane now, from the last frame.
+fn pane_widths(cx: &mut VisualTestContext) -> (f32, f32) {
+    draw_twice(cx);
+    let mut w = |id: &'static str| f32::from(cx.debug_bounds(id).expect(id).size.width);
+    (w("details-pane"), w("centre-pane"))
+}
+
+fn near(got: f32, want: f32, what: &str) {
+    assert!((got - want).abs() <= 1., "{what}: {got} px, want {want} px");
+}
+
+fn show_details(cx: &mut VisualTestContext, nav: &Entity<Navigator>, open: bool) {
+    nav.update(cx, |v, cx| {
+        v.details_open = open;
+        cx.notify();
+    });
+    draw_twice(cx);
+}
+
+/// With no saved widths, the details pane opens at its default width and the centre keeps the
+/// rest. Hide and show keep the width. It needs no broker.
+#[gpui_kit::test]
+fn the_details_pane_opens_at_its_default_width_and_keeps_it(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open_empty(cx);
+    let cx = &mut cx;
+    // No resize: gpui-kit squeezed a panel that was hidden since the first frame.
+    draw_twice(cx);
+    let want = cx.update(|w, _| f32::from(super::ui(360.).to_pixels(w.rem_size())));
+    insert_msg(cx, &nav, "pw/a", "aa");
+    let (right, centre) = pane_widths(cx);
+    near(right, want, "right pane at first open");
+    let left = cx.update(|w, _| f32::from(super::ui(260.).to_pixels(w.rem_size())));
+    near(left + centre + right, 1400., "the centre keeps the rest");
+    show_details(cx, &nav, false);
+    show_details(cx, &nav, true);
+    near(pane_widths(cx).0, want, "right pane after hide and show");
+    assert!(nav.read_with(cx, |v, _| v.settings.ui.pane_widths.is_empty()));
+}
+
+/// A saved width is the width at the first open and after hide and show.
+#[gpui_kit::test]
+fn a_saved_details_width_is_restored(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open_empty_with(cx, vec![260., 500.]);
+    let cx = &mut cx;
+    cx.simulate_resize(size(px(1600.), px(1000.)));
+    draw_twice(cx);
+    let want = cx.update(|w, _| f32::from(super::ui(500.).to_pixels(w.rem_size())));
+    insert_msg(cx, &nav, "pw/b", "bb");
+    near(pane_widths(cx).0, want, "saved width at first open");
+    show_details(cx, &nav, false);
+    show_details(cx, &nav, true);
+    near(pane_widths(cx).0, want, "saved width after hide and show");
+    assert_eq!(
+        nav.read_with(cx, |v, _| v.settings.ui.pane_widths.clone()),
+        vec![260., 500.]
+    );
+}
+
+fn run(cx: &mut VisualTestContext, nav: &Entity<Navigator>, cmd: super::Cmd) {
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.run_cmd(cmd, w, cx)));
+    draw_twice(cx);
+}
+
+/// A pane that closes and opens again while expanded is expanded again, and Restore returns it
+/// to the normal width. "Reset layout" ends Expand. It needs no broker.
+#[gpui_kit::test]
+fn the_details_pane_opens_expanded_again_and_restore_returns_to_the_normal_width(
+    cx: &mut TestAppContext,
+) {
+    use super::Cmd;
+    let (mut cx, nav) = open_empty(cx);
+    let cx = &mut cx;
+    draw_twice(cx);
+    let normal = cx.update(|w, _| f32::from(super::ui(360.).to_pixels(w.rem_size())));
+    insert_msg(cx, &nav, "pw/c", "cc");
+    near(pane_widths(cx).0, normal, "normal width");
+    run(cx, &nav, Cmd::ToggleExpand);
+    let wide = pane_widths(cx).0;
+    assert!(wide > normal + 100., "expanded width {wide}");
+    show_details(cx, &nav, false);
+    show_details(cx, &nav, true);
+    near(
+        pane_widths(cx).0,
+        wide,
+        "expanded width after close and open",
+    );
+    assert!(nav.read_with(cx, |v, _| v.expanded));
+    run(cx, &nav, Cmd::ToggleExpand);
+    near(pane_widths(cx).0, normal, "restored width");
+    // Reset layout while closed: the next open is normal.
+    run(cx, &nav, Cmd::ToggleExpand);
+    show_details(cx, &nav, false);
+    run(cx, &nav, Cmd::ResetLayout);
+    show_details(cx, &nav, true);
+    assert!(nav.read_with(cx, |v, _| !v.expanded));
+    near(pane_widths(cx).0, normal, "width after reset layout");
 }
