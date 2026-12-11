@@ -169,7 +169,9 @@ fn open(cli: Option<ConnectConfig>, prepared: Prepared, cx: &mut App) {
     {
         options.icon = icon;
     }
-    if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
+    // The window opens in the background. The task must stay alive until it finishes, so a
+    // task that waits here keeps it. An error ends the app.
+    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         // Linux without a package: add the app to the user's app menu, so that the dock shows
         // the icon. It runs in the background, after the first frame.
         #[cfg(target_os = "linux")]
@@ -179,10 +181,14 @@ fn open(cli: Option<ConnectConfig>, prepared: Prepared, cx: &mut App) {
                 .detach();
         });
         cx.new(|cx| ui::Navigator::new(cli, load, window, cx))
-    }) {
-        eprintln_cli(&format!("Cannot open the window: {err:#}"));
-        cx.quit();
-    }
+    });
+    cx.spawn(async move |cx| {
+        if let Err(err) = opened.await {
+            eprintln_cli(&format!("Cannot open the window: {err:#}"));
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 const USAGE: &str = "Usage: mqtt-navigator [--host HOST] [--port PORT] [--tcp | --ws | --wss] \

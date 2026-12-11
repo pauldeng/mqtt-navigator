@@ -4,6 +4,10 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+### Changed
+
+- The app uses gpui-kit 0.13.0 (gpui-pre 0.3.16). Nothing changes for the user. If the window cannot open, the app prints the error and ends, as before.
+
 ## [0.2.11] - 2026-12-03
 
 ### Added
