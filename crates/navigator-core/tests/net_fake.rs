@@ -154,7 +154,16 @@ async fn stalled_write(t: Transport, v: Protocol, keep_alive: u16, timers: Timer
     } else {
         2.0 * f64::from(keep_alive) * 1.125
     };
-    let bound = first + 2.5 + ka_part;
+    // ntex starts the write deadline when its write buffer is full. Windows grows the socket
+    // send buffer while the peer reads nothing, so that moment can come seconds after the last
+    // send (CI: about 2.6 s). When only the write timer is short, the test cannot see that
+    // moment. Then the end text proves that the write timer ended the attempt, and the attempt
+    // must end before the operation timer.
+    let bound = if write < op {
+        op
+    } else {
+        first + 2.5 + ka_part
+    };
     let f = Fake::start(t, v, Options::default(), |_, mut conn| {
         if conn.accept_connect().is_ok() {
             conn.stop_reading(Duration::from_secs(30));
@@ -183,15 +192,9 @@ async fn stalled_write(t: Transport, v: Protocol, keep_alive: u16, timers: Timer
     })
     .await;
     let took = started.elapsed();
-    // The write timer starts when the write blocks: after the last send that the buffer took.
-    // A slow runner (Windows CI) can take about 3 s to fill the buffers, so measure the upper
-    // bound from there.
-    let blocked_at = results.last().map_or(Duration::ZERO, |(at, _)| *at);
     assert!(
-        took >= Duration::from_secs_f64(first - 1.0)
-            && took - blocked_at <= Duration::from_secs_f64(bound),
-        "the attempt ended after {took:?} ({blocked_at:?} to fill the buffers), \
-         not between {} s and {bound} s after the block",
+        took >= Duration::from_secs_f64(first - 1.0) && took <= Duration::from_secs_f64(bound),
+        "the attempt ended after {took:?}, not between {} s and {bound} s",
         first - 1.0
     );
     let by_write_timeout = match &ended.state {
