@@ -1341,7 +1341,12 @@ impl DetailsPane {
             .p_3()
             .gap_2()
             .child(head)
-            .child(tabs)
+            .child(
+                div()
+                    .debug_selector(|| "detail-tabs".into())
+                    .w(ui(130.))
+                    .child(tabs),
+            )
             .child(div().flex_1().min_h_0().child(body))
             .children(actions)
             .into_any_element()

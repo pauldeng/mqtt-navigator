@@ -1057,6 +1057,7 @@ impl Navigator {
             "Topics and messages show here.",
             [
                 Button::new("new-connection")
+                    .debug_selector(|| "new-connection".into())
                     .small()
                     .primary()
                     .label("New connection…")

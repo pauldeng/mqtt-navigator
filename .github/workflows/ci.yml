@@ -60,17 +60,33 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Linux packages
         run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1
-      - run: tests/broker/up.sh
-      # Each test has its own topics and client IDs, and a RwLock keeps the restart tests apart.
-      - run: cargo test -p navigator-core --features broker-tests --test net_mosquitto --test broker_matrix --test broker_compat --test net_keepalive_tasks --test net_system_ca
-      - run: cargo test -p navigator-app --features broker-tests gui_round_trip
-      - name: Load test (10 000 msg/s)
-        env:
-          LOAD_WARMUP_SECS: 15
-          LOAD_SECS: 60
-        run: cargo test --release -p navigator-core --features broker-tests --test load_ci -- --nocapture
+      # CI starts Mosquitto only. EMQX and HiveMQ run in the weekly local-tier workflow.
+      - run: tests/broker/up.sh mosquitto
+      # One run: the unit tests, the window tests and the broker tests (the CI tier). Each test has its
+      # own topics and client IDs, and a RwLock keeps the restart tests apart.
+      # `navigator-update` has no `broker-tests` feature, so each crate gets its own `-F`.
+      - run: cargo test --workspace -F navigator-core/broker-tests,navigator-app/broker-tests
       - name: Stop the broker
         if: always()
         run: tests/broker/down.sh
 
-  # Runs on push to main, not on pull requests.
+  # The load test (10 000 msg/s) runs on push to main, not on pull requests: it needs a release
+  # build and a minute of run time.
+  load-test:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (toolchain input = stable)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: tests/broker/up.sh mosquitto
+      - name: Load test (10 000 msg/s)
+        env:
+          LOAD_WARMUP_SECS: 10
+          LOAD_SECS: 30
+        run: cargo test --release -p navigator-core --features broker-tests --test load_ci -- --ignored --nocapture
+      - name: Stop the broker
+        if: always()
+        run: tests/broker/down.sh

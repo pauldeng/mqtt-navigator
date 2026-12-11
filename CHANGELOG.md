@@ -11,6 +11,7 @@ All notable changes to this project are in this file. The format follows [Keep a
 ### Changed
 
 - The app uses gpui-kit 0.13.0 (gpui-pre 0.3.16). Nothing changes for the user. If the window cannot open, the app prints the error and ends, as before.
+- Tests and CI have two tiers. CI runs the essential, fast tests with Mosquitto only. The local tier (`-- --include-ignored`, all brokers) runs weekly and on request. The load test runs on each push to main and weekly. New window tests click through the connection sheet, the view switch, the filter, the details pane and the composer.
 
 ## [0.2.11] - 2026-12-03
 

@@ -3582,25 +3582,33 @@ impl Navigator {
             .border_b_1()
             .border_color(theme.border)
             .child(
-                div().flex_none().w(ui(150.)).child(
-                    TabBar::new("view")
-                        .segmented()
-                        .small()
-                        .selected_index(usize::from(!messages))
-                        .on_click(cx.listener(|v, ix: &usize, window, cx| {
-                            let view = if *ix == 0 { View::Messages } else { View::Tree };
-                            v.set_view(view, window, cx)
-                        }))
-                        .child("Messages")
-                        .child("Tree"),
-                ),
+                div()
+                    .flex_none()
+                    .w(ui(150.))
+                    .debug_selector(|| "view-switch".into())
+                    .child(
+                        TabBar::new("view")
+                            .segmented()
+                            .small()
+                            .selected_index(usize::from(!messages))
+                            .on_click(cx.listener(|v, ix: &usize, window, cx| {
+                                let view = if *ix == 0 { View::Messages } else { View::Tree };
+                                v.set_view(view, window, cx)
+                            }))
+                            .child("Messages")
+                            .child("Tree"),
+                    ),
             )
             .child(
-                div().flex_1().min_w(ui(160.)).child(
-                    Input::new(&self.filter_input)
-                        .small()
-                        .prefix(IconName::Search),
-                ),
+                div()
+                    .flex_1()
+                    .min_w(ui(160.))
+                    .debug_selector(|| "filter".into())
+                    .child(
+                        Input::new(&self.filter_input)
+                            .small()
+                            .prefix(IconName::Search),
+                    ),
             )
             .when(!messages, |d| {
                 let (choice, waiting) = (self.tree_sort_choice(), self.store.pending_tree_sort());

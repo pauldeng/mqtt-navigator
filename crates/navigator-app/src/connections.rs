@@ -546,6 +546,7 @@ impl ConnectionSheet {
                       f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             let entity = entity.clone();
             Button::new(id)
+                .debug_selector(move || format!("sheet-{id}"))
                 .small()
                 .label(label)
                 .on_click(move |_, window, cx| {
@@ -1241,23 +1242,28 @@ impl Render for ConnectionSheet {
             )
             .child(
                 field().label("Transport").child(
-                    TabBar::new("transport")
-                        .segmented()
-                        .small()
-                        .selected_index(transport_ix)
-                        .on_click(cx.listener(|s, ix: &usize, window, cx| {
-                            let t = match *ix {
-                                0 => Transport::Tls,
-                                1 => Transport::Wss,
-                                2 => Transport::Tcp,
-                                _ => Transport::Ws,
-                            };
-                            s.set_transport(t, window, cx);
-                        }))
-                        .child("TLS")
-                        .child("WSS")
-                        .child("TCP")
-                        .child("WS"),
+                    div()
+                        .debug_selector(|| "transport".into())
+                        .w(crate::ui::ui(180.))
+                        .child(
+                            TabBar::new("transport")
+                                .segmented()
+                                .small()
+                                .selected_index(transport_ix)
+                                .on_click(cx.listener(|s, ix: &usize, window, cx| {
+                                    let t = match *ix {
+                                        0 => Transport::Tls,
+                                        1 => Transport::Wss,
+                                        2 => Transport::Tcp,
+                                        _ => Transport::Ws,
+                                    };
+                                    s.set_transport(t, window, cx);
+                                }))
+                                .child("TLS")
+                                .child("WSS")
+                                .child("TCP")
+                                .child("WS"),
+                        ),
                 ),
             )
             .child(

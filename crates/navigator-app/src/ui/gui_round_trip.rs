@@ -373,6 +373,359 @@ fn a_message_goes_through_the_broker_and_comes_back_as_received_and_in_the_pane(
     assert_eq!(cx.update(|w, cx| w.notifications(cx).len()), before + 1);
 }
 
+/// The click on the element `selector` at `x` of its width (0 is the left edge, 1 the right edge):
+/// one segment of a tab bar.
+fn click_at(cx: &mut VisualTestContext, selector: &'static str, x: f32) {
+    let b = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("no element with the debug selector {selector:?}"));
+    let at = gpui_kit::point(b.origin.x + b.size.width * x, b.center().y);
+    cx.simulate_click(at, Modifiers::none());
+}
+
+/// Clicks the input of a field, selects its text and types `text`.
+fn fill_field(cx: &mut VisualTestContext, selector: &'static str, text: &str) {
+    click(cx, selector);
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input(text);
+}
+
+/// A double click on an element whose selector is made at run time.
+fn double_click_dynamic(cx: &mut VisualTestContext, selector: String) {
+    double_click(cx, selector.leak());
+}
+
+/// Opens the window with no saved profile. It does not connect.
+fn open_empty(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Navigator>) {
+    cx.executor().allow_parking();
+    keyring_core::set_default_store(keyring_core::mock::Store::new().expect("mock keyring"));
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        super::init(cx);
+    });
+    let mut settings = Settings {
+        profiles: Vec::new(),
+        ..Settings::default()
+    };
+    settings.ui.check_updates = false;
+    open_load(
+        cx,
+        Load {
+            settings,
+            notice: None,
+            read_only: false,
+        },
+    )
+}
+
+/// The first thing a user does: make a connection in the sheet, change it, connect, and use it.
+/// Every step is a click or a key in the window. One window, with a real broker.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_connection_is_made_in_the_sheet_edited_saved_and_used_with_the_broker(
+    cx: &mut TestAppContext,
+) {
+    use navigator_core::net::Transport;
+    let (mut cx, nav) = open_empty(cx);
+    let cx = &mut cx;
+    // The empty window offers "New connection…". The sheet has the focus in the name field.
+    click(cx, "new-connection");
+    cx.run_until_parked();
+    assert_eq!(sheet_probe(cx, &nav).0, Some("name"));
+    let name = format!("e2e-{}", rid());
+    fill_field(cx, "field:name", &name);
+    fill_field(cx, "field:port", "18830");
+    // The segments are TLS, WSS, TCP and WS: TCP is the third one.
+    click_at(cx, "transport", 0.625);
+    click(cx, "sheet-save");
+    cx.run_until_parked();
+    let saved = nav.read_with(cx, |v, _| v.settings.profiles.clone());
+    assert_eq!(saved.len(), 1, "the profile is not saved");
+    assert_eq!(
+        (saved[0].name.as_str(), saved[0].port, saved[0].transport),
+        (name.as_str(), 18830, Transport::Tcp)
+    );
+    assert!(
+        !cx.update(|w, cx| w.has_active_sheet(cx)),
+        "Save did not close the sheet"
+    );
+
+    // Edit the saved profile: the connection menu, "Edit…" (the third item from the end).
+    click(cx, "connection-menu");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("up up up enter");
+    cx.run_until_parked();
+    let renamed = format!("{name}-b");
+    fill_field(cx, "field:name", &renamed);
+    click(cx, "sheet-save");
+    cx.run_until_parked();
+    let saved = nav.read_with(cx, |v, _| v.settings.profiles.clone());
+    assert_eq!(saved.len(), 1, "the edit made a second profile");
+    assert_eq!(saved[0].name, renamed);
+
+    // Connect, subscribe and publish with the saved profile.
+    click(cx, "connect");
+    wait(cx, "the connection", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+    });
+    let topic = format!("e2e/{}", rid());
+    subscribe(cx, &nav, &topic);
+    let text = format!("t-{}", rid());
+    publish(cx, &topic, &text, true);
+    wait(cx, &format!("Received row {text:?}"), |cx| {
+        nav.read_with(cx, |v, _| {
+            rows(v).contains(&(Direction::Received, topic.clone(), text.clone()))
+        })
+    });
+}
+
+/// The view switch, the filter, the details tabs and the decoder, all by click and key, with
+/// messages that come from the broker. One window, with a real broker.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn the_view_switch_the_filter_the_details_tabs_and_the_decoder_work_with_broker_messages(
+    cx: &mut TestAppContext,
+) {
+    use super::details::DetailTab;
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    // Topics with one level, so that both rows of the tree show without a click to open a parent.
+    let (json_topic, plain_topic) = (format!("j{}", rid()), format!("p{}", rid()));
+    let json = r#"{"a":1,"b":[true,null]}"#;
+    subscribe(cx, &nav, &json_topic);
+    subscribe(cx, &nav, &plain_topic);
+    publish(cx, &json_topic, json, true);
+    publish(cx, &plain_topic, "hello", false);
+    wait(cx, "both Received rows", |cx| {
+        nav.read_with(cx, |v, _| {
+            let r = rows(v);
+            r.contains(&(Direction::Received, json_topic.clone(), json.into()))
+                && r.contains(&(Direction::Received, plain_topic.clone(), "hello".into()))
+        })
+    });
+
+    // The filter of the Messages view searches the payload too.
+    click(cx, "filter");
+    cx.simulate_input("hello");
+    wait(cx, "the filtered list", |cx| {
+        nav.read_with(cx, |v, _| {
+            let r = rows(v);
+            !r.is_empty() && r.iter().all(|(_, _, p)| p == "hello")
+        })
+    });
+    click(cx, "filter");
+    cx.simulate_keystrokes("secondary-a backspace");
+    wait(cx, "the whole list", |cx| {
+        nav.read_with(cx, |v, _| rows(v).iter().any(|(_, t, _)| *t == json_topic))
+    });
+
+    // The Tree view: the switch is the second segment. The filter of the tree searches topics.
+    click_at(cx, "view-switch", 0.75);
+    draw_twice(cx);
+    assert_eq!(nav.read_with(cx, |v, _| v.view), View::Tree);
+    let topics = tree_topics(cx, &nav);
+    assert!(
+        topics.contains(&json_topic) && topics.contains(&plain_topic),
+        "{topics:?}"
+    );
+    click(cx, "filter");
+    cx.simulate_input(&plain_topic);
+    wait(cx, "the filtered tree", |cx| {
+        draw_twice(cx);
+        tree_topics(cx, &nav) == [plain_topic.clone()]
+    });
+    click(cx, "filter");
+    cx.simulate_keystrokes("secondary-a backspace");
+    wait(cx, "the whole tree", |cx| {
+        draw_twice(cx);
+        tree_topics(cx, &nav).len() == 2
+    });
+
+    // A double click on a row opens the details pane. JSON shows formatted.
+    let id = nav.read_with(cx, |v, _| v.store.find(&json_topic).expect("topic"));
+    double_click_dynamic(cx, format!("tree-{}", super::node_key(id)));
+    wait(cx, "the formatted JSON", |cx| {
+        nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full.contains('\n'))
+    });
+    let full = nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full.clone());
+    assert!(full.contains("\"a\": 1"), "{full:?}");
+
+    // The decoder, from the palette: Hex shows the bytes, and Auto returns to the JSON text.
+    for (command, want) in [("Decoder: Hex", "7b 22 61"), ("Decoder: Auto", "\"a\": 1")] {
+        cx.simulate_keystrokes("secondary-k");
+        cx.run_until_parked();
+        draw_twice(cx);
+        cx.simulate_input(command);
+        cx.simulate_keystrokes("enter");
+        wait(cx, command, |cx| {
+            nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full.contains(want))
+        });
+    }
+
+    // The tabs: History lists the message, Message goes back to the text.
+    click_at(cx, "detail-tabs", 0.85);
+    cx.run_until_parked();
+    draw_twice(cx);
+    let tab = |cx: &mut VisualTestContext| nav.read_with(cx, |v, c| v.pane.read(c).insp.tab);
+    assert!(
+        tab(cx) == DetailTab::History,
+        "the History tab is not shown"
+    );
+    let seq = nav.read_with(cx, |v, _| {
+        v.store.history_seq(id).next().expect("history").0
+    });
+    assert!(
+        cx.debug_bounds(format!("hist-{seq}").leak()).is_some(),
+        "no History row"
+    );
+    click_at(cx, "detail-tabs", 0.15);
+    draw_twice(cx);
+    assert!(tab(cx) == DetailTab::Value, "the Message tab is not shown");
+}
+
+/// Types a topic and a payload into the open composer. The shortcut puts the focus in the topic
+/// while it is empty, and in the payload after that: then Shift+Tab goes back to the topic.
+/// Tab moves the focus from the topic to the payload.
+fn compose_in_open_composer(cx: &mut VisualTestContext, topic: &str, text: &str, first: bool) {
+    cx.simulate_keystrokes("secondary-shift-n");
+    if !first {
+        cx.simulate_keystrokes("shift-tab");
+    }
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input(topic);
+    cx.simulate_keystrokes("tab secondary-a");
+    if text.is_empty() {
+        cx.simulate_keystrokes("backspace");
+    }
+    cx.simulate_input(text);
+}
+
+/// The QoS and the retain flag of the Sent rows of `topic`, with the payload.
+#[cfg(feature = "broker-tests")]
+fn sent_rows(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+    topic: &str,
+) -> Vec<(navigator_core::Qos, bool, Vec<u8>)> {
+    nav.read_with(cx, |v, _| {
+        (0..v.store.list_len())
+            .filter_map(|i| match v.store.list_row(i)? {
+                RowView::Message {
+                    topic: t,
+                    msg,
+                    direction: Direction::Sent,
+                    ..
+                } if t == topic => Some((msg.qos, msg.retain, msg.payload.to_vec())),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// The composer with a hex payload, a JSON payload and a QoS 1 retained message, and then the
+/// connection errors that the user sees in the status bar: a wrong password and a TLS server that
+/// the app does not trust. One window, with a real broker (18830, 18831 and 18836).
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn the_composer_sends_hex_json_and_a_retained_qos_1_message_and_a_failed_connect_shows_its_text(
+    cx: &mut TestAppContext,
+) {
+    use crate::composer::PayloadMode;
+    use navigator_core::Qos;
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let topic = format!("c/{}", rid());
+    subscribe(cx, &nav, &topic);
+    let mode = |cx: &mut VisualTestContext| nav.read_with(cx, |v, c| v.comp.read(c).mode);
+
+    // Hex mode (the second segment), QoS 1 (the second segment) and Retain.
+    cx.simulate_keystrokes("secondary-shift-n");
+    click_at(cx, "payload-mode", 0.5);
+    assert!(mode(cx) == PayloadMode::Hex);
+    click_at(cx, "qos", 0.75);
+    click(cx, "retain");
+    compose_in_open_composer(cx, &topic, "48 69", true);
+    click(cx, "send");
+    wait(cx, "the hex message", |cx| {
+        nav.read_with(cx, |v, _| {
+            rows(v).contains(&(Direction::Received, topic.clone(), "Hi".into()))
+        })
+    });
+    assert_eq!(
+        sent_rows(cx, &nav, &topic),
+        [(Qos::AtLeastOnce, true, b"Hi".to_vec())]
+    );
+
+    // JSON mode (the third segment): valid JSON shows no warning, and the text goes out as it is.
+    click_at(cx, "payload-mode", 5. / 6.);
+    assert!(mode(cx) == PayloadMode::Json);
+    compose_in_open_composer(cx, &topic, r#"{"x":1}"#, false);
+    // The check runs in the background: the warning for the old text goes away.
+    wait(cx, "the JSON check", |cx| {
+        draw_twice(cx);
+        cx.debug_bounds("json-warning").is_none()
+    });
+    click(cx, "send");
+    wait(cx, "the JSON message", |cx| {
+        nav.read_with(cx, |v, _| {
+            rows(v).contains(&(Direction::Received, topic.clone(), r#"{"x":1}"#.into()))
+        })
+    });
+
+    // Clear the retained message with an empty retained payload (Text mode).
+    click_at(cx, "payload-mode", 1. / 6.);
+    compose_in_open_composer(cx, &topic, "", false);
+    click(cx, "send");
+    wait(cx, "the clear", |cx| {
+        sent_rows(cx, &nav, &topic).iter().any(|r| r.2.is_empty())
+    });
+
+    // A wrong password: the connection sheet of the profile, the username and a wrong password.
+    click(cx, "connect");
+    wait(cx, "disconnect", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
+    });
+    click(cx, "connection-menu");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("up up up enter");
+    cx.run_until_parked();
+    fill_field(cx, "field:port", "18831");
+    fill_field(cx, "field:username", "test");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("wrong-pass");
+    // Enter in a field is "Save and connect". (A click on the button can hit a toast that the
+    // publishes left over it.)
+    cx.simulate_keystrokes("enter");
+    wait(cx, "the failed connection", |cx| {
+        nav.read_with(cx, |v, _| matches!(v.status.state, ConnState::Failed(_)))
+    });
+    let text = nav.read_with(cx, |v, _| v.state_text());
+    assert_eq!(
+        text,
+        "Disconnected: The broker rejected the connection: this client is not authorized."
+    );
+
+    // A TLS server that the app does not trust (the test CA is not a root of the system).
+    click(cx, "connection-menu");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("up up up enter");
+    cx.run_until_parked();
+    click_at(cx, "transport", 0.125);
+    fill_field(cx, "field:port", "18836");
+    cx.simulate_keystrokes("enter");
+    wait(cx, "the TLS failure", |cx| {
+        nav.read_with(cx, |v, _| {
+            matches!(v.status.state, ConnState::Failed(_))
+                && v.profile.as_ref().is_some_and(|p| p.port == 18836)
+        })
+    });
+    let text = nav.read_with(cx, |v, _| v.state_text());
+    assert!(
+        text.starts_with("Disconnected: The server certificate is not trusted."),
+        "{text:?}"
+    );
+}
+
 /// The Received rows: topic and payload.
 fn received(cx: &mut VisualTestContext, nav: &Entity<Navigator>) -> Vec<(String, String)> {
     nav.read_with(cx, |v, _| {
@@ -752,12 +1105,22 @@ fn send_payload(cx: &mut VisualTestContext, nav: &Entity<Navigator>, payload: Ve
     });
 }
 
+/// The key table, in one window: the shortcuts work with no focus, the main key is the one of the
+/// platform, and the shortcut text comes from the key bindings. It needs no broker.
+#[gpui_kit::test]
+fn the_shortcuts_come_from_one_key_table(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    the_key_bindings_use_the_main_key_of_the_platform(&mut cx);
+    shortcut_text_comes_from_the_key_bindings(&mut cx);
+    app_shortcuts_work_when_nothing_has_the_focus(&mut cx, &nav);
+}
+
 /// The app shortcuts work before the user clicks anything, even if no control has the focus
 /// (the window starts inactive on Windows). It needs no broker.
-#[gpui_kit::test]
-fn app_shortcuts_work_when_nothing_has_the_focus(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
+fn app_shortcuts_work_when_nothing_has_the_focus(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+) {
     cx.update(|w, cx| w.blur(cx));
     cx.update(|w, cx| {
         w.draw(cx).clear(cx);
@@ -1115,10 +1478,8 @@ fn enter_in_a_field_shows_the_wrong_field_and_focuses_it(cx: &mut TestAppContext
 
 /// One main key for each platform: Cmd on macOS, Ctrl elsewhere. On Windows and Linux the Cmd
 /// key is the Super key, and no shortcut may use it.
-#[gpui_kit::test]
-fn the_key_bindings_use_the_main_key_of_the_platform(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        super::init(cx);
+fn the_key_bindings_use_the_main_key_of_the_platform(cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
         let keymap = cx.key_bindings();
         let keymap = keymap.borrow();
         let mac = cfg!(target_os = "macos");
@@ -1144,11 +1505,9 @@ fn the_key_bindings_use_the_main_key_of_the_platform(cx: &mut TestAppContext) {
 
 /// The shortcut text is read from the key bindings, so the text and the key cannot differ: the
 /// menus, the tooltip, the composer hint and the palette all use it.
-#[gpui_kit::test]
-fn shortcut_text_comes_from_the_key_bindings(cx: &mut TestAppContext) {
+fn shortcut_text_comes_from_the_key_bindings(cx: &mut VisualTestContext) {
     use super::commands::bound_action;
     use super::{CONTEXT, OpenPalette, shortcut_text};
-    let (mut cx, _nav) = open(cx);
     let main = if cfg!(target_os = "macos") {
         "⌘"
     } else {
@@ -1224,6 +1583,8 @@ fn composer_with_user_rows(
         })
     });
     cx.update(|w, _| w.activate_window());
+    // A low window shows few rows, so a few rows are enough to leave some unbuilt.
+    cx.simulate_resize(size(px(1400.), px(500.)));
     cx.simulate_keystrokes("secondary-shift-n");
     for _ in 0..n {
         cx.update(|w, cx| {
@@ -1249,12 +1610,20 @@ fn settle(cx: &mut VisualTestContext) {
 /// count stays small, and the area follows the focus: it shows the last row first, and the
 /// focused first row at the end (the least scroll). A window that gets taller shows more rows,
 /// and the first frame after the resize must build them all: the scroll area still has its old
-/// size in that frame. (The walks up and down are two tests: each one takes about 20 s.)
+/// size in that frame. (The walks up and down run one after the other in one test, each in its
+/// own window, with few rows: the draw cost grows with the square of the row count.)
 #[gpui_kit::test]
-fn shift_tab_walks_up_through_rows_that_are_not_built_and_the_area_follows(
-    cx: &mut TestAppContext,
-) {
-    const ROWS: usize = 25;
+fn tab_walks_through_rows_that_are_not_built_and_the_area_follows(cx: &mut TestAppContext) {
+    walk_up(cx);
+    walk_down(cx);
+}
+
+/// The number of user property rows of the walk tests: the least number for which a window of
+/// 1400 x 500 does not build every row.
+const WALK_ROWS: usize = 10;
+
+fn walk_up(cx: &mut TestAppContext) {
+    const ROWS: usize = WALK_ROWS;
     let (mut cx, nav) = composer_with_user_rows(cx, ROWS);
     let cx = &mut cx;
     settle(cx);
@@ -1308,11 +1677,8 @@ fn shift_tab_walks_up_through_rows_that_are_not_built_and_the_area_follows(
 /// Tab walks down from the first row through all rows to the last one, the draw count stays small,
 /// and the area follows the focus. The user then scrolls away from the focused last row:
 /// Shift+Tab still goes to the row before it.
-#[gpui_kit::test]
-fn tab_walks_down_through_rows_that_are_not_built_and_shift_tab_skips_none(
-    cx: &mut TestAppContext,
-) {
-    const ROWS: usize = 25;
+fn walk_down(cx: &mut TestAppContext) {
+    const ROWS: usize = WALK_ROWS;
     let (mut cx, nav) = composer_with_user_rows(cx, ROWS);
     let cx = &mut cx;
     settle(cx);
@@ -1604,16 +1970,23 @@ fn the_connection_rows_work_with_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(sheet_probe(cx, &nav).3, "New connection");
 }
 
+/// The focus returns to its button when a menu or a sheet closes. One window; the last step
+/// deletes the only saved profile, so it runs last.
+#[gpui_kit::test]
+fn the_focus_returns_to_its_button_when_a_menu_or_a_sheet_closes(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    escape_in_a_menu_returns_the_focus_to_its_button(&mut cx, &nav);
+    escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_button(&mut cx, &nav);
+}
+
 /// A sheet that opens from the connection menu returns the focus to the menu button on Escape.
 /// "Discard changes" after Escape in the sheet does the same: the question dialog gives the focus
 /// back late, and it must not win.
-#[gpui_kit::test]
 fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_button(
-    cx: &mut TestAppContext,
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
 ) {
     use gpui_kit::component::WindowExt as _;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
     // The last row is "Manage connections…", the third from the end is "Edit…".
     for (ups, title) in [("up up up", "Edit"), ("up", "Manage")] {
         click(cx, "connection-menu");
@@ -1622,7 +1995,7 @@ fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_butto
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(
-            sheet_probe(cx, &nav).3.starts_with("Edit"),
+            sheet_probe(cx, nav).3.starts_with("Edit"),
             "the sheet did not open ({title})"
         );
         cx.simulate_keystrokes("escape");
@@ -1658,11 +2031,11 @@ fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_butto
     cx.run_until_parked();
     cx.simulate_keystrokes("up up up enter");
     cx.run_until_parked();
-    let sheet = open_sheet(cx, &nav);
+    let sheet = open_sheet(cx, nav);
     cx.update(|w, cx| sheet.update(cx, |s, cx| s.make_invalid(true, w, cx)));
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert_eq!(sheet_probe(cx, &nav).0, Some("will.delay_secs"));
+    assert_eq!(sheet_probe(cx, nav).0, Some("will.delay_secs"));
     cx.simulate_input("5");
     cx.update(|w, cx| sheet.update(cx, |s, cx| s.new_row_for_test(w, cx)));
     cx.run_until_parked();
@@ -1701,7 +2074,7 @@ fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_butto
     cx.run_until_parked();
     cx.update(|w, cx| w.draw(cx).clear(cx));
     assert!(nav.read_with(cx, |v, _| v.settings.profiles.is_empty()));
-    let sheet = open_sheet(cx, &nav);
+    let sheet = open_sheet(cx, nav);
     let name = sheet.read_with(cx, |s, cx| s.focus_target(cx));
     let root = nav.read_with(cx, |v, _| v.root_focus.clone());
     assert!(
@@ -1719,11 +2092,11 @@ fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_butto
 /// Escape in a menu returns the focus to the button that opened it, not to the window root.
 /// The next Tab then continues from the button. The same for the menus of the composer:
 /// "Composer actions" and "Add property".
-#[gpui_kit::test]
-fn escape_in_a_menu_returns_the_focus_to_its_button(cx: &mut TestAppContext) {
+fn escape_in_a_menu_returns_the_focus_to_its_button(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+) {
     use crate::composer::PropKind;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
     for button in ["settings", "connection-menu"] {
         click(cx, button);
         cx.run_until_parked();
@@ -1941,13 +2314,22 @@ fn a_full_composer_keeps_the_publish_button_above_the_status_bar(cx: &mut TestAp
     }
 }
 
+/// The focus stays live when the details pane, the details sheet, a dialog or the History closes
+/// or a resize hides them. One window. The last step leaves a dialog open, so it runs last. It
+/// needs no broker.
+#[gpui_kit::test]
+fn the_focus_stays_live_when_the_details_and_the_dialogs_close(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    the_root_takes_the_focus_when_the_details_pane_closes(&mut cx, &nav);
+    the_details_sheet_keeps_a_live_focus_when_the_history_has_no_list(&mut cx, &nav);
+    enter_in_history_closes_it_at_once(&mut cx, &nav);
+    a_resize_keeps_the_focus_in_an_open_dialog(&mut cx, &nav);
+}
+
 /// Enter in History closes it at once and the composer has the focus right away. The close
 /// takes the focus (not the first row), so Enter does not recall that row. It needs no broker.
-#[gpui_kit::test]
-fn enter_in_history_closes_it_at_once(cx: &mut TestAppContext) {
+fn enter_in_history_closes_it_at_once(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
     use gpui_kit::component::WindowExt as _;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
     cx.simulate_keystrokes("secondary-shift-n");
     cx.run_until_parked();
     cx.update(|w, cx| {
@@ -1990,12 +2372,12 @@ fn enter_in_history_closes_it_at_once(cx: &mut TestAppContext) {
 /// The pane closes while a control inside it holds the focus (a resize hides it): the root takes
 /// the focus. The same when the focus comes back to a control of a pane that is already gone
 /// (a dialog closes after the resize). It needs no broker.
-#[gpui_kit::test]
-fn the_root_takes_the_focus_when_the_details_pane_closes(cx: &mut TestAppContext) {
+fn the_root_takes_the_focus_when_the_details_pane_closes(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+) {
     use gpui_kit::Focusable as _;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    send_payload(cx, &nav, b"{}".to_vec());
+    send_payload(cx, nav, b"{}".to_vec());
     let root = nav.read_with(cx, |v, _| v.root_focus.clone());
     let editor = nav.read_with(cx, |v, cx| {
         v.pane.read(cx).insp.editor.read(cx).focus_handle(cx)
@@ -2039,11 +2421,8 @@ fn the_root_takes_the_focus_when_the_details_pane_closes(cx: &mut TestAppContext
 
 /// A resize closes the details sheet while a dialog is open: the focus stays in the dialog and
 /// does not go to the list under it. It needs no broker.
-#[gpui_kit::test]
-fn a_resize_keeps_the_focus_in_an_open_dialog(cx: &mut TestAppContext) {
+fn a_resize_keeps_the_focus_in_an_open_dialog(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
     use gpui_kit::component::WindowExt as _;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
     cx.simulate_resize(size(px(700.), px(900.)));
     cx.update(|w, cx| nav.update(cx, |v, cx| v.open_details_sheet(w, cx)));
     cx.run_until_parked();
@@ -3044,13 +3423,13 @@ fn scheduled_qos_1_publishes_keep_to_half_of_a_small_broker_window(cx: &mut Test
 /// The details sheet of a narrow window: the History tab focuses the list of the History, and an
 /// empty History has no list. The focus must not stay on that handle (Escape would no longer
 /// close the sheet): the pane of the sheet takes it. It needs no broker.
-#[gpui_kit::test]
-fn the_details_sheet_keeps_a_live_focus_when_the_history_has_no_list(cx: &mut TestAppContext) {
+fn the_details_sheet_keeps_a_live_focus_when_the_history_has_no_list(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+) {
     use gpui_kit::component::WindowExt as _;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
     cx.simulate_resize(size(px(700.), px(900.)));
-    insert_msg(cx, &nav, "narrow/topic", "x");
+    insert_msg(cx, nav, "narrow/topic", "x");
     nav.update(cx, |v, cx| {
         v.details_open = true;
         v.want_sheet = true;
@@ -3242,6 +3621,7 @@ fn the_cron_builder_checks_the_fields_and_starts_a_cron_job(cx: &mut TestAppCont
 /// time. Cron times follow the wall clock, so the test waits in real time.
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
+#[ignore = "local tier: waits real seconds (the shipped 1 s cron tick)"]
 fn a_cron_job_every_second_publishes_about_once_a_second(cx: &mut TestAppContext) {
     use crate::schedule::State;
     let (mut cx, nav) = start_on(cx, 18830, true);
@@ -3302,14 +3682,24 @@ fn a_cron_job_every_second_publishes_about_once_a_second(cx: &mut TestAppContext
     nav.read_with(cx, |v, _| assert!(v.sched.task.is_none()));
 }
 
+/// The focus returns to the list when a confirm dialog closes: one dialog, two in a row, and one
+/// from the palette. One window. It needs no broker.
+#[gpui_kit::test]
+fn a_confirm_dialog_gives_the_focus_back_to_the_list_in_every_flow(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    a_confirm_dialog_gives_the_focus_back_to_the_list(&mut cx, &nav);
+    back_to_back_confirm_dialogs_give_the_focus_back_to_the_list(&mut cx, &nav);
+    clear_from_the_palette_gives_the_focus_back_to_the_list(&mut cx, &nav);
+}
+
 /// A confirm dialog gives the focus back to the control that had it, after its exit. The window
 /// has no focus for a moment, and the root must not take it then. It needs no broker.
-#[gpui_kit::test]
-fn a_confirm_dialog_gives_the_focus_back_to_the_list(cx: &mut TestAppContext) {
+fn a_confirm_dialog_gives_the_focus_back_to_the_list(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+) {
     use gpui_kit::component::WindowExt as _;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    insert_msg(cx, &nav, "a/b", "x");
+    insert_msg(cx, nav, "a/b", "x");
     draw_twice(cx);
     let list = nav.read_with(cx, |v, _| v.list_focus.clone());
     cx.update(|w, cx| list.focus(w, cx));
@@ -3336,15 +3726,15 @@ fn a_confirm_dialog_gives_the_focus_back_to_the_list(cx: &mut TestAppContext) {
 
 /// Two confirm dialogs one after the other: the wait after the first close must not take the
 /// focus while the second one leaves. It needs no broker.
-#[gpui_kit::test]
-fn back_to_back_confirm_dialogs_give_the_focus_back_to_the_list(cx: &mut TestAppContext) {
+fn back_to_back_confirm_dialogs_give_the_focus_back_to_the_list(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+) {
     use gpui_kit::component::WindowExt as _;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
     draw_twice(cx);
     let list = nav.read_with(cx, |v, _| v.list_focus.clone());
     for round in 0..2 {
-        insert_msg(cx, &nav, &format!("a/{round}"), "x");
+        insert_msg(cx, nav, &format!("a/{round}"), "x");
         draw_twice(cx);
         cx.update(|w, cx| list.focus(w, cx));
         click(cx, "clear-messages");
@@ -3380,12 +3770,12 @@ fn back_to_back_confirm_dialogs_give_the_focus_back_to_the_list(cx: &mut TestApp
 
 /// The command palette runs "Messages: Clear…". The question gives the focus back to the list
 /// that had it before the palette. It needs no broker.
-#[gpui_kit::test]
-fn clear_from_the_palette_gives_the_focus_back_to_the_list(cx: &mut TestAppContext) {
+fn clear_from_the_palette_gives_the_focus_back_to_the_list(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+) {
     use gpui_kit::component::WindowExt as _;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    insert_msg(cx, &nav, "a/b", "x");
+    insert_msg(cx, nav, "a/b", "x");
     draw_twice(cx);
     let list = nav.read_with(cx, |v, _| v.list_focus.clone());
     cx.update(|w, cx| list.focus(w, cx));

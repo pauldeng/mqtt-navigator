@@ -2,6 +2,7 @@
 //! Each broker runs the same tests (anonymous TCP and WebSocket): connect, subscribe, a QoS 0 and
 //! QoS 1 round trip with MQTT 5 user properties and a content type, retained delivery and clear,
 //! a persistent session, and a broker restart. A probe test prints the CONNACK limits.
+//! CI runs the Mosquitto tests. The EMQX and HiveMQ tests are `#[ignore]` (local tier).
 //!
 //! Run: `tests/broker/up.sh && cargo test -p navigator-core --features broker-tests --test
 //! broker_compat -- --nocapture && tests/broker/down.sh`.
@@ -502,52 +503,60 @@ async fn connack_probe(b: Broker) {
 }
 
 macro_rules! broker_tests {
-    ($mod:ident, $broker:expr) => {
+    ($mod:ident, $broker:expr $(, #[$m:meta])*) => {
         mod $mod {
             use super::*;
 
+            $(#[$m])*
             #[tokio::test(flavor = "current_thread")]
             async fn connack_probe() {
                 let _broker = BROKER.read().await;
                 super::connack_probe($broker).await;
             }
 
+            $(#[$m])*
             #[tokio::test(flavor = "current_thread")]
             async fn tcp_and_websocket_round_trip_with_properties() {
                 let _broker = BROKER.read().await;
                 tcp_and_ws_round_trip($broker).await;
             }
 
+            $(#[$m])*
             #[tokio::test(flavor = "current_thread")]
             async fn retained_delivery_and_clear() {
                 let _broker = BROKER.read().await;
                 retained($broker).await;
             }
 
+            $(#[$m])*
             #[tokio::test(flavor = "current_thread")]
             async fn persistent_session_keeps_queued_message() {
                 let _broker = BROKER.read().await;
                 persistent_session($broker).await;
             }
 
+            $(#[$m])*
             #[tokio::test(flavor = "current_thread")]
             async fn v3_tcp_and_websocket_round_trip() {
                 let _broker = BROKER.read().await;
                 v3_tcp_and_ws_round_trip($broker).await;
             }
 
+            $(#[$m])*
             #[tokio::test(flavor = "current_thread")]
             async fn v3_retained_delivery_and_clear() {
                 let _broker = BROKER.read().await;
                 retained_with($broker, Protocol::V311).await;
             }
 
+            $(#[$m])*
             #[tokio::test(flavor = "current_thread")]
             async fn v3_persistent_session_keeps_queued_message() {
                 let _broker = BROKER.read().await;
                 persistent_session_with($broker, Protocol::V311).await;
             }
 
+            $(#[$m])*
             #[tokio::test(flavor = "current_thread")]
             async fn restart_reconnects_and_resubscribes() {
                 restart_reconnects($broker).await;
@@ -557,5 +566,5 @@ macro_rules! broker_tests {
 }
 
 broker_tests!(mosquitto, MOSQUITTO);
-broker_tests!(emqx, EMQX);
-broker_tests!(hivemq, HIVEMQ);
+broker_tests!(emqx, EMQX, #[ignore = "local tier: needs the EMQX broker (tests/broker/up.sh)"]);
+broker_tests!(hivemq, HIVEMQ, #[ignore = "local tier: needs the HiveMQ broker (tests/broker/up.sh)"]);

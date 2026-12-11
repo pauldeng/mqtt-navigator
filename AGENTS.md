@@ -12,17 +12,34 @@ cargo deny check
 cargo run --release            # start the app
 ```
 
+There are two test tiers. The CI tier is essential and fast. The local tier is comprehensive and can be slow.
+
 Broker tests need Docker. They run in parallel. See [tests/broker/README.md](tests/broker/README.md).
 
 ```bash
-tests/broker/up.sh             # Mosquitto (18830-18838, 18860), EMQX, HiveMQ CE
-cargo test -p navigator-core --features broker-tests --test net_mosquitto --test broker_matrix --test broker_compat --test net_keepalive_tasks --test net_system_ca
-cargo test -p navigator-app --features broker-tests gui_round_trip
-LOAD_WARMUP_SECS=15 LOAD_SECS=60 cargo test --release -p navigator-core --features broker-tests --test load_ci -- --nocapture
+# CI tier (CI runs this on Linux; Windows and macOS run `cargo test --workspace` only)
+tests/broker/up.sh mosquitto   # the two Mosquitto services (18830-18838, 18860)
+cargo test --workspace -F navigator-core/broker-tests,navigator-app/broker-tests
+tests/broker/down.sh
+
+# Local tier: also EMQX and HiveMQ CE, and every test that has #[ignore = "local tier: ..."]
+tests/broker/up.sh             # all brokers
+cargo test --workspace -F navigator-core/broker-tests,navigator-app/broker-tests -- --include-ignored --skip soak_with_broker_restarts --skip ten_thousand_messages_per_second_through_net_and_store --skip long_run_two_million_messages
+LOAD_WARMUP_SECS=15 LOAD_SECS=60 cargo test --release -p navigator-core --features broker-tests --test load_ci -- --ignored --nocapture
 tests/broker/down.sh
 ```
 
-`LOAD_WARMUP_SECS` (default 60) and `LOAD_SECS` (default 300) set the load test time. `up.sh mosquitto` starts only the two Mosquitto services.
+`LOAD_WARMUP_SECS` (default 60) and `LOAD_SECS` (default 300) set the load test time. CI runs the load test on each push to `main` (10 s and 30 s). The weekly workflow `local-tier.yml` runs the local tier and the load test.
+
+Coverage (cargo-llvm-cov, with the brokers up). Use a separate target directory.
+
+```bash
+export CARGO_LLVM_COV_TARGET_DIR=$PWD/target/llvm-cov
+# CI tier (only Mosquitto needed)
+cargo llvm-cov --workspace -F navigator-core/broker-tests,navigator-app/broker-tests --ignore-filename-regex 'gui_round_trip|/tests/' --summary-only
+# Local tier (all brokers)
+cargo llvm-cov --workspace -F navigator-core/broker-tests,navigator-app/broker-tests --ignore-filename-regex 'gui_round_trip|/tests/' --summary-only -- --include-ignored --skip soak_with_broker_restarts --skip ten_thousand_messages_per_second_through_net_and_store --skip long_run_two_million_messages
+```
 
 Fuzz and soak tests run on a local machine only, not in CI. Run them before a release that changes parsing, the network or the store.
 
@@ -88,3 +105,6 @@ Fuzz and soak tests run on a local machine only, not in CI. Run them before a re
 - Test against a real broker first (`tests/broker/`). Use the fake broker (`crates/navigator-core/tests/common/fake.rs`) only for faults that a real broker does not make. Do not write a second fake of a real broker.
 - Each test uses its own topics and client IDs, so the tests run in parallel. Use the `RwLock` of the file for a test that restarts a broker.
 - Tests may set short `NetLimits.timers`. Keep one test for each limit with the shipped value.
+- Two tiers. A test that takes more than about 5 s alone, needs a second broker (EMQX, HiveMQ), is a performance test, or repeats a transport or version twin of a case that CI runs, gets `#[ignore = "local tier: <reason>"]`. Keep one representative of each twin group in CI.
+- Shipped-value timer tests live in the local tier. Each one has a short `short()` counterpart in CI that isolates the same timer (the other timers are long).
+- A new UI flow gets a `gui_round_trip` test that clicks (`click(cx, selector)`) and presses keys, with a real broker. It does not call methods of `Navigator`. Add a `debug_selector` to a control that has none.

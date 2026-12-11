@@ -6299,6 +6299,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "local tier: pure perf test (asserts a time)"]
     fn rows_splice_is_fast_with_100k_visible_nodes() {
         for order in ORDERS {
             let mut s = TopicStore::new(many_nodes());
@@ -6833,8 +6834,9 @@ mod tests {
     }
 
     /// 100k topics and 10k list rows. The filter rebuilds run in slices. There is no timing
-    /// assert: run `cargo test --release -- --nocapture perf` to see the numbers.
+    /// assert: run `cargo test --release -- --ignored --nocapture perf` to see the numbers.
     #[test]
+    #[ignore = "local tier: pure perf test (prints times, no assert)"]
     fn perf_sanity_with_100k_topics_and_10k_rows() {
         let mut s = TopicStore::new(many_nodes());
         let t0 = Instant::now();
@@ -6998,8 +7000,9 @@ mod tests {
     }
 
     /// The time of single `work` rounds (one chunk each). There is no timing assert:
-    /// run `cargo test --release -- --nocapture round_costs` to see the numbers.
+    /// run `cargo test --release -- --ignored --nocapture round_costs` to see the numbers.
     #[test]
+    #[ignore = "local tier: pure perf test (prints times, no assert)"]
     fn round_costs() {
         let rounds = |s: &mut TopicStore, what: &str| {
             let (mut n, mut worst, mut sum) = (0u32, Duration::ZERO, Duration::ZERO);
@@ -8214,6 +8217,7 @@ mod tests {
     /// sparse filter. The 4 ms target is a release number: the bound here is for a debug build
     /// on a shared runner.
     #[test]
+    #[ignore = "local tier: pure perf test (asserts a time)"]
     fn the_step_walk_time_at_100k_rows_and_at_the_node_cap() {
         let limits = || Limits {
             topic_cap: 200_000,
