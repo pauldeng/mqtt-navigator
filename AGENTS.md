@@ -17,7 +17,8 @@ There are two test tiers. The CI tier is essential and fast. The local tier is c
 Broker tests need Docker. They run in parallel. See [tests/broker/README.md](tests/broker/README.md).
 
 ```bash
-# CI tier (CI runs this on Linux; Windows and macOS run `cargo test --workspace` only)
+# CI tier. The Linux job also runs clippy twice (with and without --all-features).
+# Windows and macOS run `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` only.
 tests/broker/up.sh mosquitto   # the two Mosquitto services (18830-18838, 18860)
 cargo test --workspace -F navigator-core/broker-tests,navigator-app/broker-tests
 tests/broker/down.sh

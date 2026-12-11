@@ -258,12 +258,12 @@ async fn v5_tcp_stalled_write_with_the_real_operation_timeout() {
     stalled_write(Transport::Tcp, Protocol::V5, 0, timers).await;
 }
 
-/// The write timeout alone, short: the operation timeout is 10 s, so only the write timeout (1 s)
+/// The write timeout alone, short: the operation timeout is 10 s, so only the write timeout (2 s)
 /// can end the attempt. This is the CI counterpart of the case with the real value.
 #[tokio::test(flavor = "current_thread")]
 async fn v5_tcp_stalled_write_ends_with_the_short_write_timeout() {
     let timers = Timers {
-        write: Duration::from_secs(1),
+        write: Duration::from_secs(2),
         op: Duration::from_secs(10),
         ..short()
     };
@@ -271,12 +271,12 @@ async fn v5_tcp_stalled_write_ends_with_the_short_write_timeout() {
 }
 
 /// The operation timeout alone, short: the write timeout is 10 s, so only the operation timeout
-/// (1 s) can end the attempt. This is the CI counterpart of the case with the real value.
+/// (2 s) can end the attempt. This is the CI counterpart of the case with the real value.
 #[tokio::test(flavor = "current_thread")]
 async fn v5_tcp_stalled_write_ends_with_the_short_operation_timeout() {
     let timers = Timers {
         write: Duration::from_secs(10),
-        op: Duration::from_secs(1),
+        op: Duration::from_secs(2),
         ..short()
     };
     stalled_write(Transport::Tcp, Protocol::V5, 0, timers).await;
@@ -513,7 +513,7 @@ wires!(missing_pingresp: v5_tcp Tcp V5, v3_tls Tls V311, #[ignore = "local tier:
 macro_rules! long_keep_alive {
     ($name:ident, $t:expr, $v:expr, $ka:expr) => {
         #[tokio::test(flavor = "current_thread")]
-        #[ignore = "runs 2 to 2.5 minutes"]
+        #[ignore = "local tier: runs 2 to 2.5 minutes (shipped keep alive)"]
         async fn $name() {
             missing_pingresp_with($t, $v, $ka).await;
         }
@@ -689,7 +689,7 @@ async fn trickle(t: Transport, v: Protocol, timers: Timers) {
 /// REAL VALUE of the frame read-rate cap (60 s, check 10 s): ends at the cap, in at most 68 s. It
 /// runs 60 s, so it is `#[ignore]`: run it with `--ignored`.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "runs 60 s: the cap of the frame read rate"]
+#[ignore = "local tier: runs 60 s (shipped cap of the frame read rate)"]
 async fn v5_tcp_trickle_with_the_real_cap() {
     trickle(Transport::Tcp, Protocol::V5, Timers::default()).await;
 }
@@ -762,15 +762,16 @@ async fn v5_wss_stalled_upgrade_is_a_temporary_timeout_with_the_real_timer() {
     stalled_upgrade(Timers::default(), 4, 7).await;
 }
 
-/// The CI counterpart: the upgrade timeout is 1 s and the connect deadline is 4 s, so only the
-/// upgrade timer can end the attempt in at most 3 s.
+/// The CI counterpart: the upgrade timeout is 2 s and the connect deadline is 6 s, so only the
+/// upgrade timer can end the attempt, in at most 4 s.
 #[tokio::test(flavor = "current_thread")]
 async fn v5_wss_stalled_upgrade_is_a_temporary_timeout_with_the_short_timer() {
     let timers = Timers {
-        connect: Duration::from_secs(4),
+        connect: Duration::from_secs(6),
+        ws_upgrade: Duration::from_secs(2),
         ..short()
     };
-    stalled_upgrade(timers, 0, 3).await;
+    stalled_upgrade(timers, 1, 4).await;
 }
 
 async fn stalled_upgrade(timers: Timers, at_least: u64, at_most: u64) {

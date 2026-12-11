@@ -1307,8 +1307,21 @@ impl DetailsPane {
                 };
                 cx.notify();
             }))
-            .child("Message")
-            .child("History");
+            // Each tab text has a debug selector for the window tests. It changes no layout.
+            .child(
+                Tab::new().child(
+                    div()
+                        .debug_selector(|| "tab-message".into())
+                        .child("Message"),
+                ),
+            )
+            .child(
+                Tab::new().child(
+                    div()
+                        .debug_selector(|| "tab-history".into())
+                        .child("History"),
+                ),
+            );
 
         let has_topic = inputs.topic.is_some();
         let body = match shown {
@@ -1341,12 +1354,7 @@ impl DetailsPane {
             .p_3()
             .gap_2()
             .child(head)
-            .child(
-                div()
-                    .debug_selector(|| "detail-tabs".into())
-                    .w(ui(130.))
-                    .child(tabs),
-            )
+            .child(tabs)
             .child(div().flex_1().min_h_0().child(body))
             .children(actions)
             .into_any_element()
