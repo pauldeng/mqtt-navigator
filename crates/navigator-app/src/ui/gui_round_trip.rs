@@ -5334,3 +5334,78 @@ fn the_details_pane_opens_expanded_again_and_restore_returns_to_the_normal_width
     assert!(nav.read_with(cx, |v, _| !v.expanded));
     near(pane_widths(cx).0, normal, "width after reset layout");
 }
+
+/// Drags the handle at `edge` (x) to `to` with the left mouse button.
+fn drag_handle(cx: &mut VisualTestContext, edge: f32, to: f32) {
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
+    let at = |x: f32| point(px(x), px(300.));
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at(edge - 1.),
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    for x in [edge + 10., to] {
+        cx.simulate_event(MouseMoveEvent {
+            position: at(x),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::none(),
+        });
+    }
+    cx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: at(to),
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    draw_twice(cx);
+}
+
+/// A drag of the left handle with the details pane closed saves the widths and ends Expand,
+/// also when no width was saved before.
+#[gpui_kit::test]
+fn a_drag_with_the_details_closed_saves_the_widths_and_ends_expand(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open_empty(cx);
+    let cx = &mut cx;
+    draw_twice(cx);
+    nav.update(cx, |v, _| v.expanded = true);
+    let edge = cx.update(|w, _| f32::from(super::ui(260.).to_pixels(w.rem_size())));
+    drag_handle(cx, edge, edge + 100.);
+    nav.read_with(cx, |v, _| {
+        assert!(!v.expanded, "the drag did not end Expand");
+        let saved = &v.settings.ui.pane_widths;
+        assert_eq!(saved.len(), 2, "widths not saved: {saved:?}");
+        assert!(saved[0] > 300., "left width {}", saved[0]);
+    });
+}
+
+/// The left pane at its widest while the details are closed, in a narrow window: the details
+/// pane opens inside the window, and the centre keeps its least width.
+#[gpui_kit::test]
+fn the_details_pane_fits_the_window_after_the_left_pane_is_dragged_wide(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open_empty(cx);
+    let cx = &mut cx;
+    cx.simulate_resize(size(px(1100.), px(900.)));
+    draw_twice(cx);
+    let edge = cx.update(|w, _| f32::from(super::ui(260.).to_pixels(w.rem_size())));
+    drag_handle(cx, edge, 1000.);
+    insert_msg(cx, &nav, "pw/d", "dd");
+    draw_twice(cx);
+    let (left, centre_min) = cx.update(|w, _| {
+        let rem = w.rem_size();
+        (
+            f32::from(super::ui(420.).to_pixels(rem)),
+            f32::from(super::ui(360.).to_pixels(rem)),
+        )
+    });
+    let (right, centre) = pane_widths(cx);
+    let pane = cx.debug_bounds("details-pane").expect("details pane");
+    assert!(
+        f32::from(pane.right()) <= 1100.5,
+        "the pane ends at {} in a 1100 px window",
+        f32::from(pane.right())
+    );
+    assert!(centre >= centre_min - 1., "centre {centre}");
+    assert!(left + centre + right <= 1101., "{left} {centre} {right}");
+}

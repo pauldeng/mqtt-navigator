@@ -4603,12 +4603,16 @@ impl Navigator {
     }
 
     /// The user dragged a handle. Save the side widths. A drag ends "Expand".
-    fn panes_resized(&mut self, sizes: &[Pixels]) {
+    /// `right_default` is the width that the details pane opens at. It stands in for the pane
+    /// while the pane is closed and no width is saved.
+    fn panes_resized(&mut self, sizes: &[Pixels], right_default: Pixels) {
         let w = |i: usize| sizes.get(i).map(|s| f32::from(*s));
         let saved = &self.settings.ui.pane_widths;
         let left = w(0).or_else(|| saved.first().copied());
         // The details panel keeps its last size while it is hidden.
-        let right = w(2).or_else(|| saved.get(1).copied());
+        let right = w(2)
+            .or_else(|| saved.get(1).copied())
+            .or(Some(f32::from(right_default)));
         if let (Some(l), Some(r)) = (left, right) {
             self.settings.ui.pane_widths = vec![l.round(), r.round()];
             self.expanded = false;
@@ -4967,9 +4971,10 @@ impl Render for Navigator {
                         .with_state(&self.panes)
                         .on_resize({
                             let weak = cx.entity().downgrade();
-                            move |state, _, cx| {
+                            move |state, window, cx| {
                                 let sizes = state.read(cx).sizes().clone();
-                                weak.update(cx, |v, _| v.panes_resized(&sizes)).ok();
+                                let right = ui(RIGHT_W.0).to_pixels(window.rem_size());
+                                weak.update(cx, |v, _| v.panes_resized(&sizes, right)).ok();
                             }
                         })
                         .child(
