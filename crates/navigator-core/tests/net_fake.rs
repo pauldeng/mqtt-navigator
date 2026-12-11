@@ -183,9 +183,15 @@ async fn stalled_write(t: Transport, v: Protocol, keep_alive: u16, timers: Timer
     })
     .await;
     let took = started.elapsed();
+    // The write timer starts when the write blocks: after the last send that the buffer took.
+    // A slow runner (Windows CI) can take about 3 s to fill the buffers, so measure the upper
+    // bound from there.
+    let blocked_at = results.last().map_or(Duration::ZERO, |(at, _)| *at);
     assert!(
-        took >= Duration::from_secs_f64(first - 1.0) && took <= Duration::from_secs_f64(bound),
-        "the attempt ended after {took:?}, not between {} s and {bound} s",
+        took >= Duration::from_secs_f64(first - 1.0)
+            && took - blocked_at <= Duration::from_secs_f64(bound),
+        "the attempt ended after {took:?} ({blocked_at:?} to fill the buffers), \
+         not between {} s and {bound} s after the block",
         first - 1.0
     );
     let by_write_timeout = match &ended.state {
