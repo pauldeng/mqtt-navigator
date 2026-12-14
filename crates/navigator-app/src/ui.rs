@@ -1069,6 +1069,16 @@ pub struct Navigator {
     want_sheet: bool,
     /// The details pane is widened over the message list.
     expanded: bool,
+    /// The row of the last press with a click count of 1. A double click toggles a parent only
+    /// if both presses are on this row.
+    /// The store epoch is in it: a new store has new ids.
+    last_click_row: Option<(NodeId, u64)>,
+    /// A click on a tree row opened the details pane. The next press anywhere takes this record
+    /// (`press_guard`). It may be the second press of a double click on a closed-pane row.
+    open_next: bool,
+    /// The press that is now in dispatch follows the click that opened the pane. The pane takes
+    /// it if its click count is 2 or more, so it does not act on a control of the new pane.
+    press_guard: bool,
     /// The details pane is open. It stays closed until the user opens it again.
     details_open: bool,
     /// The window is narrower than `details::NARROW`: the details open as a sheet.
@@ -1268,6 +1278,7 @@ impl Navigator {
         let activation = cx.observe_window_activation(window, |v, window, cx| {
             if !window.is_window_active() {
                 v.hold_release(cx);
+                v.end_click_seq();
             }
         });
         // A key in the list holds the recency step for 1 s. The interceptor runs before the key
@@ -1276,6 +1287,7 @@ impl Navigator {
             let weak = cx.weak_entity();
             cx.intercept_keystrokes(move |_, window, cx| {
                 weak.update(cx, |v, cx| {
+                    v.end_click_seq();
                     if v.list_focus.contains_focused(window, cx) {
                         v.hold_input(cx);
                     }
@@ -1383,6 +1395,9 @@ impl Navigator {
             window_handle: window.window_handle(),
             sheet_open: false,
             want_sheet: false,
+            last_click_row: None,
+            open_next: false,
+            press_guard: false,
             expanded: false,
             details_open: false,
             narrow: false,
@@ -2550,11 +2565,10 @@ impl Navigator {
         self.sel_msg = None;
         self.detail_of = DetailOf::Topic;
         self.selection += 1;
-        // A topic with subtopics takes a double click. Details that open on the first click
-        // change the layout, and the second press lands on another element.
-        if !has_children {
-            self.reveal_details();
-        }
+        // The pane opens at the right of a wide window. The tree rows keep their place, so the
+        // second press of a double click lands on the same row. A narrow window opens no sheet
+        // for a topic with subtopics (see the row click): the sheet covers the tree.
+        self.reveal_details();
         if toggle && has_children {
             self.store.set_expanded(id, !expanded);
             // A paused tree takes a new snapshot: wake the frame loop for the work.
@@ -2607,8 +2621,14 @@ impl Navigator {
         }
     }
 
+    /// A key, a window deactivation or a press with a click count of 1 ends the click sequence.
+    fn end_click_seq(&mut self) {
+        self.last_click_row = None;
+        self.open_next = false;
+    }
+
     /// Enter in the list: shows the details of the selected row. A narrow window opens the
-    /// sheet, a wide window the pane (a click on a topic with subtopics does not open it).
+    /// sheet, a wide window the pane.
     fn enter_on_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail_of == DetailOf::Nothing {
             return;
@@ -2698,6 +2718,7 @@ impl Navigator {
             return;
         }
         self.view = view;
+        self.end_click_seq();
         self.step_arm(cx);
         // The Messages view has no fade timer: drop it now, not at the next draw.
         if view == View::Messages {
@@ -3573,7 +3594,9 @@ impl Navigator {
         let direction = self.direction;
         let weak = cx.entity().downgrade();
         h_flex()
-            .flex_wrap()
+            // The Tree header keeps one line: the details pane opens at the right and must not
+            // move the rows down. The filter shrinks instead.
+            .when(messages, |d| d.flex_wrap())
             .items_center()
             .gap_x_2()
             .gap_y_1()
@@ -3602,7 +3625,7 @@ impl Navigator {
             .child(
                 div()
                     .flex_1()
-                    .min_w(ui(160.))
+                    .min_w(ui(if messages { 160. } else { 40. }))
                     .debug_selector(|| "filter".into())
                     .child(
                         Input::new(&self.filter_input)
@@ -3711,10 +3734,19 @@ impl Navigator {
                 )
             })
             .when(paused, |d| {
-                d.child(div().text_xs().text_color(theme.warning).child(format!(
-                    "Paused · {} new",
-                    group_digits(self.store.paused_new())
-                )))
+                d.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child(format!(
+                            "Paused · {} new",
+                            group_digits(self.store.paused_new())
+                        )),
+                )
             })
             .child(
                 Button::new("pause")
@@ -3726,7 +3758,8 @@ impl Navigator {
                     } else {
                         IconName::Pause
                     })
-                    .label(if paused { "Resume" } else { "Pause" })
+                    .tooltip(if paused { "Resume" } else { "Pause" })
+                    .accessibility_label(if paused { "Resume" } else { "Pause" })
                     .on_click(cx.listener(|v, _, _, cx| v.toggle_pause(cx))),
             )
             .child(
@@ -4385,6 +4418,21 @@ impl Navigator {
                         up.update(cx, |v, cx| v.hold_up(ev.button, cx)).ok();
                     }
                 });
+                let down = view.clone();
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        // This runs before the handlers of the elements (it paints first).
+                        down.update(cx, |v, _| {
+                            v.press_guard = std::mem::take(&mut v.open_next);
+                            // A press with a click count of 1 starts a new click sequence. A
+                            // press that was canceled (released outside) leaves no match.
+                            if ev.click_count < 2 {
+                                v.last_click_row = None;
+                            }
+                        })
+                        .ok();
+                    }
+                });
                 let view = view.clone();
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture && ev.pressed_button.is_none() {
@@ -4471,6 +4519,7 @@ impl Navigator {
                         };
                         let selected = v.sel_topic == Some(id);
                         let parent = n.has_children;
+                        let expanded = n.expanded;
                         let look = row_look(&theme, selected, focused);
                         let muted = look.muted.unwrap_or(theme.muted_foreground);
                         // Colour only: the name, the chevron and the message count inherit it.
@@ -4494,11 +4543,43 @@ impl Navigator {
                             // state.
                             .hover(move |d| look.hover_bg.map_or(d.clone(), |c| d.bg(c)))
                             .child(div().w(ui(n.depth as f32 * 14.)))
-                            .child(
-                                div().w(ui(14.)).flex_none().when_some(chevron, |d, icon| {
-                                    d.child(Icon::new(icon).xsmall())
-                                }),
-                            )
+                            .child(div().w(ui(14.)).flex_none().when_some(chevron, |d, icon| {
+                                // One click toggles the parent. The button is no Tab stop (the
+                                // tree is one), and it stops the click, so the row does not get
+                                // it. A press with a click count of 2 is the second press of a
+                                // sequence: it does nothing, so a double click toggles once.
+                                let label = if expanded { "Collapse" } else { "Expand" };
+                                let icon = Icon::new(icon)
+                                    .xsmall()
+                                    .when_some(fresh_fg.or(look.fg), |i, c| i.text_color(c));
+                                d.child(
+                                    Button::new(("chevron", node_key(id)))
+                                        .debug_selector(move || {
+                                            format!("tree-chevron-{}", node_key(id))
+                                        })
+                                        .ghost()
+                                        .compact()
+                                        .xsmall()
+                                        .tab_stop(false)
+                                        .icon(icon)
+                                        .tooltip(label)
+                                        .accessibility_label(label)
+                                        .on_click(cx.listener(
+                                            move |v, ev: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                v.last_click_row = None;
+                                                if ev.click_count() >= 2 {
+                                                    return;
+                                                }
+                                                let opens = !v.narrow && !v.details_open;
+                                                if v.select(id, generation, epoch, true, cx) {
+                                                    v.open_next = opens;
+                                                    v.list_focus.focus(window, cx);
+                                                }
+                                            },
+                                        )),
+                                )
+                            }))
                             .child(
                                 div()
                                     .font_family(theme.mono_font_family.clone())
@@ -4533,7 +4614,18 @@ impl Navigator {
                             )
                             .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
                                 // A click on a row of an old store does nothing, not even the focus.
-                                if v.select(id, generation, epoch, ev.click_count() == 2, cx) {
+                                // A double click toggles only if both presses are on this row.
+                                // A second press on another row is a single click there.
+                                let double =
+                                    ev.click_count() == 2 && v.last_click_row == Some((id, epoch));
+                                let opens = !v.narrow && !v.details_open;
+                                // Note: the pane opens at the first click and can cover the
+                                // far right of the row. A double click there may only open the
+                                // pane. The chevron and the Enter and Right keys still work.
+                                if v.select(id, generation, epoch, double, cx) {
+                                    v.open_next = opens;
+                                    v.last_click_row =
+                                        (ev.click_count() == 1).then_some((id, epoch));
                                     v.list_focus.focus(window, cx);
                                     // As in `select`: a topic with subtopics opens no sheet.
                                     v.want_sheet = v.narrow && !parent;
