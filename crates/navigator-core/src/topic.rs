@@ -226,6 +226,19 @@ fn match_inner(filter: &str, topic: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// The Unicode tables come from `unicode-properties` 0.1.3 (Unicode 16.0), the version that
+    /// gpui pins. A character that Unicode 17 assigns is still unassigned here, so a string with
+    /// it fails. Change this test when you update the crate to a newer Unicode version.
+    #[test]
+    fn unicode_16_tables_decide_unassigned_characters() {
+        assert_eq!(check_string("a/\u{1FAEA}"), Err(StringError::Unassigned));
+        assert_eq!(check_string("a/\u{FFFE}"), Err(StringError::Unassigned));
+        assert_eq!(check_string("a/\u{0378}"), Err(StringError::Unassigned));
+        // Unicode 16.0 assigns U+1FAE9.
+        assert_eq!(check_string("a/\u{1FAE9}"), Ok(()));
+        assert_eq!(unicode_properties::UNICODE_VERSION, (16, 0, 0));
+    }
+
     #[test]
     fn matching_table() {
         let yes = [
