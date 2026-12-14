@@ -860,6 +860,439 @@ fn wildcard_subscriptions_match_by_level_and_show_only_follows_the_row(cx: &mut 
     wait(cx, "Show only #", |cx| received(cx, &nav).len() == 4);
 }
 
+/// A click on a topic with subtopics opens the details pane of a wide window. The tree rows keep
+/// their place, so a double click on the same row still expands and collapses it. The count
+/// column is at the right of the row: its double click works too.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_click_on_a_parent_topic_opens_the_pane_and_a_double_click_still_toggles_it(
+    cx: &mut TestAppContext,
+) {
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let u = format!("pt{}", rid());
+    let (b, leaf) = (format!("{u}/b"), format!("{u}/b/c"));
+    subscribe(cx, &nav, &format!("{u}/#"));
+    publish(cx, &leaf, "x", true);
+    wait(cx, "the leaf", |cx| {
+        nav.read_with(cx, |v, _| v.store.find(&leaf).is_some())
+    });
+    click_at(cx, "view-switch", 0.75);
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| !v.narrow && !v.details_open));
+    // A double click on the first level expands it.
+    let row = |cx: &mut VisualTestContext, t: &str| -> &'static str {
+        let id = nav.read_with(cx, |v, _| v.store.find(t).expect("topic"));
+        format!("tree-{}", super::node_key(id)).leak()
+    };
+    let expanded = |cx: &mut VisualTestContext, t: &str| {
+        nav.read_with(cx, |v, _| {
+            v.store
+                .get(v.store.find(t).expect("topic"))
+                .expect("node")
+                .expanded
+        })
+    };
+    let shown_topic =
+        |cx: &mut VisualTestContext| nav.read_with(cx, |v, _| v.selected_topic().map(|t| t.0));
+    let r = row(cx, &u);
+    double_click(cx, r);
+    wait(cx, "the row of b", |cx| {
+        draw_twice(cx);
+        let r = row(cx, &b);
+        cx.debug_bounds(r).is_some()
+    });
+    // One click on `b` opens the pane with its topic (the pane starts closed here).
+    click(cx, "close-details");
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| !v.details_open));
+    let r = row(cx, &b);
+    click(cx, r);
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| v.details_open));
+    assert!(cx.debug_bounds("details-pane").is_some());
+    wait(cx, "the pane shows b", |cx| {
+        shown_topic(cx).as_deref() == Some(b.as_str())
+    });
+    // A double click on `b` toggles it, and the pane stays.
+    let before = expanded(cx, &b);
+    double_click(cx, r);
+    draw_twice(cx);
+    assert_ne!(expanded(cx, &b), before);
+    assert!(nav.read_with(cx, |v, _| v.details_open));
+    // The count column with the pane closed: the first click opens the pane, and the second
+    // press lands in the pane. The row does not get it. The parent may stay as it is, but no
+    // other row toggles, and the selection and the pane stay right.
+    click(cx, "close-details");
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| !v.details_open));
+    let (before_b, before_u) = (expanded(cx, &b), expanded(cx, &u));
+    let bounds = cx.debug_bounds(r).expect("row");
+    let at = gpui_kit::point(
+        bounds.origin.x + bounds.size.width * 0.97,
+        bounds.center().y,
+    );
+    let press = |cx: &mut VisualTestContext, at: gpui_kit::Point<gpui_kit::Pixels>, n: usize| {
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: at,
+            click_count: n,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: at,
+            click_count: n,
+            ..Default::default()
+        });
+    };
+    press(cx, at, 1);
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| v.details_open));
+    assert!(
+        cx.debug_bounds("details-pane").expect("pane").contains(&at),
+        "the point is not in the pane"
+    );
+    press(cx, at, 2);
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert_eq!(expanded(cx, &u), before_u);
+    assert_eq!(expanded(cx, &b), before_b);
+    assert_eq!(shown_topic(cx).as_deref(), Some(b.as_str()));
+    assert!(nav.read_with(cx, |v, _| v.details_open));
+
+    // A second press on another row never toggles that row: it is a single click there.
+    let (ru, rb) = (row(cx, &u), row(cx, &b));
+    click(cx, rb);
+    let before_u = expanded(cx, &u);
+    let at_u = cx.debug_bounds(ru).expect("row u").center();
+    press(cx, at_u, 2);
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert_eq!(expanded(cx, &u), before_u);
+    assert_eq!(shown_topic(cx).as_deref(), Some(u.as_str()));
+
+    // The chevron: one click toggles the parent and opens the pane.
+    click(cx, "close-details");
+    draw_twice(cx);
+    let id = nav.read_with(cx, |v, _| v.store.find(&b).expect("topic"));
+    let chevron: &'static str = format!("tree-chevron-{}", super::node_key(id)).leak();
+    let before = expanded(cx, &b);
+    click(cx, chevron);
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert_ne!(expanded(cx, &b), before);
+    assert!(nav.read_with(cx, |v, _| v.details_open));
+    assert_eq!(shown_topic(cx).as_deref(), Some(b.as_str()));
+
+    // The menu of the pane opens: its last item, Expand, widens the pane.
+    let narrow = pane_widths(cx).0;
+    click(cx, "details-more");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    let wide = pane_widths(cx).0;
+    assert!(
+        wide > narrow + 100.,
+        "the pane did not widen: {narrow} {wide}"
+    );
+}
+
+/// Opens the tree with `<u>/b/c` and `<u>` expanded, with the real broker. Returns the names.
+#[cfg(feature = "broker-tests")]
+fn parent_tree(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+    prefix: &str,
+) -> (String, String) {
+    let u = format!("{prefix}{}", rid());
+    let b = format!("{u}/b");
+    subscribe(cx, nav, &format!("{u}/#"));
+    publish(cx, &format!("{b}/c"), "x", true);
+    wait(cx, "the leaf", |cx| {
+        nav.read_with(cx, |v, _| v.store.find(&format!("{b}/c")).is_some())
+    });
+    click_at(cx, "view-switch", 0.75);
+    draw_twice(cx);
+    (u, b)
+}
+
+fn key_of(cx: &mut VisualTestContext, nav: &Entity<Navigator>, t: &str) -> String {
+    let id = nav.read_with(cx, |v, _| v.store.find(t).expect("topic"));
+    super::node_key(id).to_string()
+}
+
+fn is_expanded(cx: &mut VisualTestContext, nav: &Entity<Navigator>, t: &str) -> bool {
+    nav.read_with(cx, |v, _| {
+        v.store
+            .get(v.store.find(t).expect("topic"))
+            .expect("node")
+            .expanded
+    })
+}
+
+fn press_at(cx: &mut VisualTestContext, at: gpui_kit::Point<gpui_kit::Pixels>, n: usize) {
+    cx.simulate_event(gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: at,
+        click_count: n,
+        ..Default::default()
+    });
+    cx.simulate_event(gpui_kit::MouseUpEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: at,
+        click_count: n,
+        ..Default::default()
+    });
+}
+
+/// A far-right double click on a closed-pane row: the second press can land on a control of the
+/// new pane (the History tab). The pane takes no press that continues the sequence.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn the_second_press_of_the_opening_sequence_does_not_act_on_a_pane_control(
+    cx: &mut TestAppContext,
+) {
+    use super::details::DetailTab;
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let (u, _b) = parent_tree(cx, &nav, "gd");
+    let ru: &'static str = format!("tree-{}", key_of(cx, &nav, &u)).leak();
+    // The row of `u` is the top row. Find the History tab in the open pane.
+    click(cx, ru);
+    draw_twice(cx);
+    let tab = cx.debug_bounds("tab-history").expect("tab").center();
+    click(cx, "close-details");
+    draw_twice(cx);
+    let row = cx.debug_bounds(ru).expect("row u");
+    assert!(
+        row.contains(&tab),
+        "the point is not on the closed-pane row"
+    );
+    let tab_now = |cx: &mut VisualTestContext| nav.read_with(cx, |v, c| v.pane.read(c).insp.tab);
+    let settle = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        draw_twice(cx);
+    };
+    // Sequence A: press 1 opens the pane, press 2 is taken, press 3 (a retry) is delivered.
+    press_at(cx, tab, 1);
+    settle(cx);
+    assert!(nav.read_with(cx, |v, _| v.details_open));
+    assert!(
+        cx.debug_bounds("tab-history").expect("tab").contains(&tab),
+        "the History tab is not under the point"
+    );
+    press_at(cx, tab, 2);
+    settle(cx);
+    assert!(tab_now(cx) == DetailTab::Value, "press 2 changed the tab");
+    press_at(cx, tab, 3);
+    settle(cx);
+    assert!(tab_now(cx) == DetailTab::History, "press 3 was lost");
+    // Sequence B: a canceled first press (released outside), then a click with a count of 2 opens
+    // the pane. The next press (count 3) is taken. It does not toggle or select anything else.
+    click(cx, "tab-message");
+    click(cx, "close-details");
+    settle(cx);
+    let away = cx.debug_bounds("view-switch").expect("switch").center();
+    cx.simulate_event(gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: tab,
+        click_count: 1,
+        ..Default::default()
+    });
+    cx.simulate_event(gpui_kit::MouseUpEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: away,
+        click_count: 1,
+        ..Default::default()
+    });
+    press_at(cx, tab, 2);
+    settle(cx);
+    assert!(nav.read_with(cx, |v, _| v.details_open));
+    assert!(tab_now(cx) == DetailTab::Value);
+    press_at(cx, tab, 3);
+    settle(cx);
+    assert!(tab_now(cx) == DetailTab::Value, "press 3 changed the tab");
+    // A fresh double click in the topic field of the pane still selects a word.
+    let field = cx.debug_bounds("details-topic").expect("topic field");
+    let at = gpui_kit::point(field.origin.x + px(8.), field.center().y);
+    press_at(cx, at, 1);
+    press_at(cx, at, 2);
+    cx.simulate_keystrokes("secondary-c");
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .unwrap_or_default();
+    // The topic starts with `u`, one alphanumeric word.
+    assert_eq!(copied, u);
+}
+
+/// A press that is canceled (released outside the row) does not arm a later double click: the
+/// next click with a count of 2 does not toggle the parent.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_canceled_press_does_not_make_the_next_click_toggle_a_parent(cx: &mut TestAppContext) {
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let (u, _b) = parent_tree(cx, &nav, "cp");
+    let ru: &'static str = format!("tree-{}", key_of(cx, &nav, &u)).leak();
+    let body = cx.debug_bounds(ru).expect("row").center();
+    let before = is_expanded(cx, &nav, &u);
+    click(cx, ru);
+    let away = cx.debug_bounds("view-switch").expect("switch").center();
+    cx.simulate_event(gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: body,
+        click_count: 1,
+        ..Default::default()
+    });
+    cx.simulate_event(gpui_kit::MouseUpEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: away,
+        click_count: 1,
+        ..Default::default()
+    });
+    press_at(cx, body, 2);
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert_eq!(is_expanded(cx, &nav, &u), before);
+    // A real double click still toggles once.
+    double_click(cx, ru);
+    draw_twice(cx);
+    assert_ne!(is_expanded(cx, &nav, &u), before);
+}
+
+/// The chevron: no Tab stop, the keys work from the list, one toggle for each sequence.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn the_chevron_is_no_tab_stop_and_toggles_once_for_each_click_sequence(cx: &mut TestAppContext) {
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let (u, _b) = parent_tree(cx, &nav, "cv");
+    let ru: &'static str = format!("tree-{}", key_of(cx, &nav, &u)).leak();
+    let chev: &'static str = format!("tree-chevron-{}", key_of(cx, &nav, &u)).leak();
+    // One press on the chevron toggles. Its second press (click count 2) does nothing.
+    let at = cx.debug_bounds(chev).expect("chevron").center();
+    let before = is_expanded(cx, &nav, &u);
+    press_at(cx, at, 1);
+    press_at(cx, at, 2);
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert_ne!(is_expanded(cx, &nav, &u), before);
+    // A pair that is on the chevron and then on the row body: no second toggle.
+    let before = is_expanded(cx, &nav, &u);
+    let at = cx.debug_bounds(chev).expect("chevron").center();
+    press_at(cx, at, 1);
+    let body = cx.debug_bounds(ru).expect("row").center();
+    press_at(cx, body, 2);
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert_ne!(is_expanded(cx, &nav, &u), before);
+    // The same on the row body and then on the chevron.
+    let before = is_expanded(cx, &nav, &u);
+    let body = cx.debug_bounds(ru).expect("row").center();
+    press_at(cx, body, 1);
+    let at = cx.debug_bounds(chev).expect("chevron").center();
+    press_at(cx, at, 2);
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert_eq!(is_expanded(cx, &nav, &u), before);
+    // The list focus: Right and Left expand and collapse. Tab leaves the tree.
+    click(cx, ru);
+    draw_twice(cx);
+    let list_has_focus = |cx: &mut VisualTestContext| {
+        cx.update(|w, cx| nav.read(cx).list_focus.contains_focused(w, cx))
+    };
+    assert!(list_has_focus(cx));
+    cx.simulate_keystrokes("right");
+    draw_twice(cx);
+    assert!(is_expanded(cx, &nav, &u));
+    cx.simulate_keystrokes("left");
+    draw_twice(cx);
+    assert!(!is_expanded(cx, &nav, &u));
+    // Enter opens the pane again after the close button.
+    click(cx, "close-details");
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| !v.details_open));
+    click(cx, ru);
+    click(cx, "close-details");
+    draw_twice(cx);
+    cx.simulate_keystrokes("enter");
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| v.details_open));
+    cx.simulate_keystrokes("tab");
+    draw_twice(cx);
+    assert!(!list_has_focus(cx), "Tab stayed in the tree");
+}
+
+/// With the paused count shown and a centre of 360 px (1100 px window, 380 px and 360 px side
+/// panes), the Tree header keeps its controls inside it, and the details pane that opens does not
+/// move the rows. It needs no broker.
+#[gpui_kit::test]
+fn the_paused_tree_header_fits_a_360_px_centre_and_the_rows_stay_when_the_pane_opens(
+    cx: &mut TestAppContext,
+) {
+    let (mut cx, nav) = open_empty_with(cx, vec![380., 360.]);
+    let cx = &mut cx;
+    cx.simulate_resize(size(px(1100.), px(900.)));
+    click_at(cx, "view-switch", 0.75);
+    draw_twice(cx);
+    assert_eq!(nav.read_with(cx, |v, _| v.view), View::Tree);
+    insert_msg(cx, &nav, "ph/a", "1");
+    draw_twice(cx);
+    // The pane closes with its button.
+    if nav.read_with(cx, |v, _| v.details_open) {
+        click(cx, "close-details");
+        draw_twice(cx);
+    }
+    assert!(nav.read_with(cx, |v, _| !v.details_open));
+    click(cx, "pause");
+    insert_msg(cx, &nav, "ph/b", "2");
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| v.store.is_paused() && v.store.paused_new() > 0));
+    let centre = cx.debug_bounds("centre-pane").expect("centre");
+    let fits = |cx: &mut VisualTestContext| {
+        let c = cx.debug_bounds("centre-pane").expect("centre");
+        for s in [
+            "view-switch",
+            "filter",
+            "sort-topics",
+            "pause",
+            "clear-messages",
+        ] {
+            let b = cx.debug_bounds(s).expect(s);
+            assert!(
+                b.origin.x >= c.origin.x && b.right() <= c.right() + px(0.5),
+                "{s} is outside the header: {b:?} {c:?}"
+            );
+        }
+    };
+    fits(cx);
+    let row_y = |cx: &mut VisualTestContext| {
+        let id = nav.read_with(cx, |v, _| v.store.find("ph").expect("topic"));
+        cx.debug_bounds(format!("tree-{}", super::node_key(id)).leak())
+            .expect("row")
+            .origin
+            .y
+    };
+    let before = row_y(cx);
+    // A click on the row opens the pane (a wide window).
+    let id = nav.read_with(cx, |v, _| v.store.find("ph").expect("topic"));
+    click(cx, format!("tree-{}", super::node_key(id)).leak());
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| v.details_open));
+    let want = cx.update(|w, _| f32::from(super::ui(360.).to_pixels(w.rem_size())));
+    near(pane_widths(cx).1, want, "the centre width");
+    assert!(
+        cx.debug_bounds("centre-pane").expect("centre").size.width < centre.size.width + px(1.)
+    );
+    fits(cx);
+    assert_eq!(row_y(cx), before);
+}
+
 /// On Windows the title bar is the caption of the window. A press that no element stops goes to
 /// the system move loop, and the loop takes the release: the click never comes. So each control
 /// of the bar must stop the press, and the free bar must not (it moves the window).

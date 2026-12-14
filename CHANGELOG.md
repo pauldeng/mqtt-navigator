@@ -12,6 +12,10 @@ All notable changes to this project are in this file. The format follows [Keep a
 - Accessibility: tabs report their position and count. The **Settings**, **Clear** and connection buttons have names. The items of a Select have names.
 - The JSON indent guides in the details pane draw correctly (upstream fix in gpui-kit 1.0).
 
+### Fixed
+
+- In a wide window, a click on a topic with subtopics opens the details pane.
+
 ## [0.2.12] - 2026-12-12
 
 ### Added

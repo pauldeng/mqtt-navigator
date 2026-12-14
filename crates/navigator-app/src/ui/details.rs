@@ -1276,12 +1276,16 @@ impl DetailsPane {
                             .child("Topic"),
                     )
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.insp.topic_view)
-                                .small()
-                                .readonly(true)
-                                .appearance(false),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .debug_selector(|| "details-topic".into())
+                            .child(
+                                Input::new(&self.insp.topic_view)
+                                    .small()
+                                    .readonly(true)
+                                    .appearance(false),
+                            ),
                     )
                     .into_any_element()
             }))
@@ -1289,6 +1293,7 @@ impl DetailsPane {
             .when(!sheet, |d| {
                 d.child(
                     Button::new("close-details")
+                        .debug_selector(|| "close-details".into())
                         .ghost()
                         .xsmall()
                         .icon(IconName::Close)
@@ -1350,6 +1355,19 @@ impl DetailsPane {
         v_flex()
             .size_full()
             .debug_selector(|| "details-pane".into())
+            // The press after the click that opened the pane (a double click on a row of the
+            // closed-pane tree) does nothing here, if it continues the sequence.
+            .capture_any_mouse_down({
+                let nav = self.nav.clone();
+                move |ev: &MouseDownEvent, window, cx| {
+                    if ev.click_count >= 2
+                        && nav.read_with(cx, |v, _| v.press_guard).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
+                }
+            })
             // The sheet has its own focus and keys. The pane is its live owner of the focus.
             .track_focus(&self.insp.pane_focus)
             .when(!sheet, |d| {

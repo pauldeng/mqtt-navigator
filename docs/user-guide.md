@@ -220,8 +220,8 @@ The centre pane has two views. Switch with **Messages | Tree**, `Ctrl/Cmd+1` or 
 
 - The tree shows new topics at the top. Use the **Sort** button after the filter to change the order (see below). Each row shows the topic name, "N topics" when topics with messages are below it (not on a leaf), a preview of the latest payload and the number of messages of the topic and all its subtopics. The tree has no activity dot and no retained marker. The Messages list shows the retained mark (R).
 - The tree is the first view. It shows the first topic level. All topics below are collapsed.
-- Click a row to select it. A click on a topic without subtopics also opens its details.
-- Double-click a topic that has subtopics to expand or collapse it. To see its details, press Enter or click **Details**.
+- Click a row to select it. In a wide window, the click also opens the details pane. In a narrow window, a click on a topic without subtopics opens the details sheet. For a topic with subtopics, select the topic and press Enter to open the details sheet. In a wide window, Enter opens the pane again after you close it.
+- Click the arrow at the left of a topic with subtopics to expand or collapse it. You can also double-click the row. Both presses must be on the same row. When the pane is closed, a double click at the far right of the row can only open the pane. Then use the arrow or the keys.
 - Use Up and Down to move. Use Left and Right to collapse and expand.
 - **Sort topics:** the **Sort** button (the arrows icon) after the filter of the Tree opens a menu: **New topics at the top** (default), **New topics at the bottom**, **Name A to Z** and **Name Z to A**. A check mark shows the current choice. The sort applies at every level. The command palette has the same choices ("Sort topics: …"). The app saves the choice, and **Clear** keeps it. While **Pause** is on, a choice waits for **Resume**: the menu shows it as checked, with "(at Resume)". When a new topic comes in above the rows that you see, the visible rows stay where they are. When the list is at the top, the new topic shows at the top and the rows below move down.
 - **Recently updated sorts and Reorder:** **Recently updated first** puts the topic with the newest message first, at every level. **Recently updated last** does the opposite. A message on a topic moves the topic and its parent levels. The rows move in steps. Between two steps a new topic has no row, and the order stays as it is. Counts, previews and colours still update at once. When you choose one of these sorts, the **Sort** menu shows a **Reorder** submenu: **Instant**, 1 s, **2 s** (default), 3 s and 5 s. With **Instant**, the order changes at most 4 times a second. The palette has the same choices ("Reorder: …"). The tree does not move while you work with it: a mouse button is down on the tree or on its scroll bar, less than 1 s has passed since your last key, click or scroll, or the details sheet of a narrow window is open. When the hold ends, a step that is overdue runs at once. Else it runs when its interval ends. **Pause**, the Messages view and a hidden window also stop the steps. Choose a recency sort, and the tree changes at once, also when no message comes.
@@ -242,7 +242,7 @@ Each active Show only or direction filter is a tag under the header. Its **×** 
 ### Pause and Follow
 
 - **Follow** has no switch. It is on when the list opens, and the newest row stays in view. If you scroll away from the top or select a row, Follow turns off. The reading position then stays still, and a **Jump to newest (N)** button shows over the list. N is the number of messages that arrived since Follow turned off. Select the button to go to the top and turn Follow on. The selection stays.
-- **Pause** freezes the view. The button then reads **Resume**. The app still receives messages inside the memory limit. The header shows how many are new, for example "Paused · 1 240 new". **Jump to newest** does not show while you pause. **Resume** returns to the Follow state from before the pause, unless you cleared the messages meanwhile.
+- **Pause** (the pause icon) freezes the view. The button then shows the play icon, with the tooltip **Resume**. The app still receives messages inside the memory limit. The header shows how many are new, for example "Paused · 1 240 new". **Jump to newest** does not show while you pause. **Resume** returns to the Follow state from before the pause, unless you cleared the messages meanwhile.
 - If the memory limit removed messages while you paused, a marker row says "Older messages were removed (memory limit)".
 
 ### Clear messages
@@ -457,7 +457,7 @@ Version 0.1.x does not load a schema 2 settings file. It leaves the file unchang
 | `Left` / `Right` | In the tree only: collapse / expand the selected topic |
 | `Up`, `Down`, `Enter` (History tab) | Move the cursor, and show the row in the Message tab. Click the History list first. |
 
-In a narrow window, `Enter` in the Messages list or the tree opens the details sheet for the selected row. In a wide window, it does nothing. Pause, Edit and publish, Reply, Publish to this topic and the details pane have no shortcut. Use the buttons or the command palette. Pane widths change with the mouse. "Reset the layout" is in the command palette.
+In a narrow window, `Enter` in the Messages list or the tree opens the details sheet for the selected row. In a wide window, it opens the details pane again after you close it. Pause, Edit and publish, Reply and Publish to this topic have no shortcut. Use the buttons or the command palette. Pane widths change with the mouse. "Reset the layout" is in the command palette.
 
 ## Command line options
 
