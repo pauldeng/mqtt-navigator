@@ -4,6 +4,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.13] - 2026-12-15
+
 ### Added
 
 - Message logs: write the messages of a topic filter to a JSON Lines file (up to 5 logs for each connection). Start a log from a subscription, the details pane or the command palette. The **Logs** button in the status bar shows them.
@@ -357,7 +359,8 @@ First version.
 - The `ms-mqtt-client` library has no limit for the packet size. The app uses a local patch.
 - Software rendering is only partly tested. On Linux the app starts with the Mesa lavapipe driver. Windows WARP, virtual machines and remote desktops are not tested.
 
-[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.12...HEAD
+[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.13...HEAD
+[0.2.13]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.12...v0.2.13
 [0.2.12]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.11...v0.2.12
 [0.2.11]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.10...v0.2.11
 [0.2.10]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.9...v0.2.10
