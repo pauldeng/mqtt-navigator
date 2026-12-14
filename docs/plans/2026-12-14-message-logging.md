@@ -1,6 +1,6 @@
 # Message logging to files: design and plan
 
-Status: draft 10, after Codex review rounds 1 to 9 (round 9: no P1; its one P2 is applied). Codex round 10 stopped at its usage limit before a verdict; its one early note (Edit and append consent) is applied. The net thread has only an on/off switch; the writer owns the filters and all log state; every writer command takes effect at an exact queue position. Date: 2026-12-14.
+Status: draft 11 (only 3 MQTT 5 properties, owner decision 2026-12-15). Before: draft 10, after Codex review rounds 1 to 9 (round 9: no P1; its one P2 is applied). Codex round 10 stopped at its usage limit before a verdict; its one early note (Edit and append consent) is applied. The net thread has only an on/off switch; the writer owns the filters and all log state; every writer command takes effect at an exact queue position. Date: 2026-12-14.
 
 ## 1. Goal
 
@@ -61,7 +61,7 @@ Default record:
 | `qos` | off | `0` or `1`, as received |
 | `retain` | off | The retain flag of the received PUBLISH. `true` for a retained message that the broker sends on subscribe. With MQTT 5 Retain As Published, a live message can also have it |
 | `size` | off | Payload length in bytes |
-| `props` | off | A subset of the MQTT 5 properties: `{"content_type", "response_topic", "correlation_data" (Base64), "message_expiry" (the remaining interval in seconds, as the broker sent it), "user" (list of [name, value] pairs, in order, duplicates kept)}`. Each key is present, `null` when absent. `null` for MQTT 3.1.1 |
+| `props` | off | The three most used MQTT 5 properties (owner decision, 2026-12-15): `{"content_type": …, "response_topic": …, "user": [["name","value"], …]}`. `user` keeps the order and duplicates. Each key is present, `null` when the message does not have it. `props` is `null` for MQTT 3.1.1. Correlation data and message expiry are not logged (later work) |
 
 ### 3.1 Payload
 
@@ -279,7 +279,7 @@ Title "Log to file". Width in rem (about 36 rem). The dialog follows the Schedul
 | Topic filter | `Input` (monospace), validated with `topic::filter_error` | From the entry point |
 | Folder | `Input` with the full folder path and a **Browse…** button (the native folder picker, `prompt_for_paths` with directories, at its default location). A folder picker does not ask to overwrite a file | `<Documents>/MQTT Navigator/<connection>-<id8>` |
 | File name | `Input`, validated as one portable file name (no separators, no reserved names) | `<filter slug>.jsonl` |
-| Fields | 7 `Checkbox`es in two rows: Time, Topic, Payload (on); QoS, Retain, Size, MQTT 5 properties (off) | Defaults |
+| Fields | 7 `Checkbox`es in two rows: Time, Topic, Payload (on); QoS, Retain, Size, MQTT 5 properties (off). The tooltip of the last one names the 3 properties | Defaults |
 | Example | One muted monospace line: a fixed sample record with the chosen fields | Live |
 
 - `<connection>`: the profile name made safe for one path part (separators, `..`, control and reserved characters and Windows names such as `CON` become `_`, at most 40 characters). `<id8>`: the first 8 hex digits of the profile id, so two connections with the same name do not share a folder. If another profile already uses the folder name, the app adds more digits (checked in the background).
@@ -340,6 +340,7 @@ Each step is one commit that builds and passes its tests alone, with a read-only
 
 ## 10. Later work
 
+- More MQTT 5 properties in `props` (correlation data, message expiry), if users need them.
 - A low free-space warning (the queue warning and the disk-full error cover the need for now).
 - Rotation by size or by day, with a kept-file count.
 - Gzip of closed files.
