@@ -654,6 +654,12 @@ impl ComposerPane {
         self.rows.last().expect("a user row").spot.remove.clone()
     }
 
+    /// For the window tests: the bounds of user row `i` at the last layout, and the viewport.
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn user_row_and_view(&self, i: usize) -> (Option<Bounds<Pixels>>, Bounds<Pixels>) {
+        (self.rows[i].spot.bounds.get(), self.props_scroll.bounds())
+    }
+
     /// For the window tests: the last user row is inside the scroll viewport.
     #[cfg(all(test, debug_assertions))]
     pub(super) fn last_user_row_in_view(&self) -> bool {

@@ -1881,6 +1881,80 @@ fn shift_tab_to_a_hidden_remove_button_scrolls_to_its_row(cx: &mut TestAppContex
     }
 }
 
+/// Tab and Shift+Tab to a MIDDLE property row that the area hides scroll the least: the kit and
+/// the composer must not both scroll. Coming from above, the row bottom is at the viewport
+/// bottom. Coming from below, the row top is at the viewport top.
+#[gpui_kit::test]
+fn tab_to_a_middle_row_scrolls_the_least(cx: &mut TestAppContext) {
+    const ROWS: usize = WALK_ROWS;
+    let (mut cx, nav) = composer_with_user_rows(cx, ROWS);
+    let cx = &mut cx;
+    settle(cx);
+    let state = |cx: &mut VisualTestContext, i: usize| {
+        nav.read_with(cx, |v, c| {
+            let c = v.comp.read(c);
+            let (b, view) = c.user_row_and_view(i);
+            (b, view, c.props_offset())
+        })
+    };
+    let has_focus = |cx: &mut VisualTestContext, i: usize| {
+        let h = nav.read_with(cx, |v, c| v.comp.read(c).user_row_focus(i));
+        cx.update(|w, cx| h.contains_focused(w, cx))
+    };
+    // Down: from the top, Tab through the rows.
+    nav.update(cx, |v, cx| {
+        v.comp.update(cx, |c, _| c.scroll_props_to_top())
+    });
+    settle(cx);
+    let first = nav.read_with(cx, |v, c| v.comp.read(c).first_user_row_focus());
+    cx.update(|w, cx| first.focus(w, cx));
+    settle(cx);
+    let mut scrolled = [None::<(gpui::Pixels, gpui::Pixels)>; ROWS];
+    for dir in ["tab", "shift-tab"] {
+        let mut steps = 0;
+        let mut row = if dir == "tab" { 0 } else { ROWS - 1 };
+        if dir == "shift-tab" {
+            let last = nav.read_with(cx, |v, c| v.comp.read(c).last_user_row_focus());
+            cx.update(|w, cx| last.focus(w, cx));
+            settle(cx);
+        }
+        while steps < 6 * ROWS {
+            steps += 1;
+            let before = state(cx, row).2;
+            cx.simulate_keystrokes(dir);
+            settle(cx);
+            let Some(now) = (0..ROWS).find(|&i| has_focus(cx, i)) else {
+                break;
+            };
+            let (b, view, after) = state(cx, now);
+            let b = b.expect("the focused row is drawn");
+            assert!(
+                b.top() >= view.top() - px(1.) && b.bottom() <= view.bottom() + px(1.),
+                "{dir}: row {now} is not fully visible: {b:?} in {view:?}"
+            );
+            // A middle row that made the area scroll: the least distance aligns one edge.
+            if now != row && now > 0 && now < ROWS - 1 && after != before {
+                let gap = if dir == "tab" {
+                    view.bottom() - b.bottom()
+                } else {
+                    b.top() - view.top()
+                };
+                scrolled[now] = Some((before, after));
+                assert!(
+                    gap.abs() <= px(1.),
+                    "{dir}: row {now} scrolled {before:?} -> {after:?}, edge gap {gap:?}"
+                );
+            }
+            row = now;
+        }
+        assert!(
+            scrolled.iter().any(Option::is_some),
+            "{dir}: no middle row made the area scroll"
+        );
+        scrolled = [None; ROWS];
+    }
+}
+
 /// New text in the password field cancels "Remove the saved password". The box is off while
 /// the field has text, so the text never wins in silence.
 #[gpui_kit::test]
