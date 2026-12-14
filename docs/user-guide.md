@@ -393,6 +393,54 @@ Rules of a Cron job:
 - A change of the time zone of the computer shows in the times within about 10 minutes.
 - A job that starts at 12:00:01 does not send the 12:00:00 time. Use **Publish once now** to send the first message at once.
 
+## Log messages to files
+
+A log writes the messages that match a topic filter to a text file, for later analysis. Each log has its own file. A connection can have 5 logs.
+
+Start a log in one of these ways:
+
+- Subscription row **⋯**, then **Log to file…** (the filter of the row).
+- Details pane **⋯**, then **Log to file…** (the topic, or `topic/#` for a topic that has subtopics).
+- Command palette, **Log to file…** (you type the filter).
+
+The dialog suggests a folder and a file name. Choose the fields and select **Start logging**. When you choose the destination and the file exists, the dialog asks you to tick a box before the app appends to it. A saved log reuses its path at the next **Connect** and appends to it. Tick **Also subscribe to this filter** if the filter is not covered by a subscription.
+
+The **Logs** button in the status bar opens the **Logs** popover. A switch for each log turns it on and off. The **⋯** menu of a log has **Open file**, **Show in folder**, **Copy path**, **Edit…** (only while the log is off) and **Remove** (the file stays on disk). **Add log…** and **Turn all off** are at the bottom. The button shows "Logs: 1 problem" when a log has an error or lost messages. A log that fails turns off, and a notification shows the reason. The button shows "Log queue nearly full" when the queue is almost full.
+
+A log writes one JSON object on each line (JSON Lines, `.jsonl`):
+
+```json
+{"ts":"2026-12-14T21:47:38.123+12:00","topic":"plant/line1/temp","payload":{"t":21.5,"unit":"C"}}
+```
+
+| Field | Default | Value |
+|---|---|---|
+| `ts` | on | The receive time in the local time of the PC, with the UTC offset. It is the time that the message list shows |
+| `topic` | on | The topic of the message |
+| `payload` | on | A JSON payload is a JSON value. Other text is a JSON string. A payload that is not valid UTF-8 is Base64 text, and the record also has `"payload_encoding":"base64"` |
+| `qos`, `retain`, `size` | off | As received. `size` is the payload length in bytes |
+| `props` | off | With props on: `content_type`, `response_topic` and `user` (the user properties). On MQTT 3.1.1, `props` is `null` |
+
+Read the file with DuckDB or pandas:
+
+```sql
+SELECT * FROM read_json('file.jsonl', format = 'newline_delimited');
+```
+
+```python
+pd.read_json(path, lines=True)
+```
+
+Limits:
+
+- A log writes one record for each message that the app receives. Two overlapping subscriptions can give two records for one message. A log does not replay older or retained messages unless you subscribe again.
+- When you choose an existing file as the destination, the app asks you to tick a box before it appends. A saved log reuses its path at each Connect without a new question. A file that another program creates after the check is appended to, too.
+- A manual disconnect, or a connection that ends with no more retries, stops the logs and closes their files. **Connect** starts them again. A lost connection that the app retries keeps the files open.
+- Stop a log before you move or delete its file.
+- If the queue is full, the app drops messages and counts them. The count shows in the popover.
+- Records that are still in the queue when you force-quit the app can be lost. A quit from the macOS Dock or an OS logout is best effort.
+- A payload that is JSON with a lone surrogate escape is written as a JSON string of its text.
+
 ## Memory limit
 
 The app keeps all messages inside one memory limit. The default is 128 MiB. The settings file accepts 32 MiB to 2 GiB. The palette and the status-bar memory menu offer 64 MiB, 128 MiB, 256 MiB, 512 MiB, 1 GiB and 2 GiB. A change applies at once and the app saves it.
@@ -524,7 +572,7 @@ The settings file is `settings.json` in the `mqtt-navigator` folder of your syst
 - The largest incoming packet is 1 MiB. The app closes the connection if a packet is larger. One exception: on MQTT 3.1.1 the app checks the Remaining Length, so a packet with a non-minimal length encoding can be up to 3 bytes larger.
 - After a very high message rate (far above 10 000 messages per second), the app can keep more memory than at a normal rate until it exits. In a Linux test it stayed the same over repeated overloads.
 - No proxy support.
-- No message export. Only connection profiles export.
+- No message export from the list. Use a log to write received messages to a file (see [Log messages to files](#log-messages-to-files)). Connection profiles export without their logs.
 - No accessibility support for screen readers.
 - One connection at a time.
 - English only.

@@ -32,6 +32,10 @@ The app has two major features: **Subscribe** and **Publish**. Received messages
 - Each connection has a generation number. The UI ignores data from an old generation.
 - A panic in the session task stops the session, not the app.
 
+### Message logs
+
+Data path: net thread tap → bounded log queue (entries and bytes; full = drop++) → log-writer thread → files. The tap runs only while the log switch is on. The writer thread owns the filters, the files and all log state. The UI sends `Open`, `Stop` and the seal on one control channel, and reads a snapshot after a wake-up. `Open` starts a log; `Stop` drains the queue up to its boundary and closes the file. A failed log keeps its failure until the next `Open`. The queue warning starts at 80 % and clears below 50 %. A slow disk delays the logs, never the net thread or the UI. See [ADR 0011](docs/adr/0011-message-log-files.md).
+
 ## MQTT client
 
 The session uses `ntex-mqtt` ([ADR 0006](docs/adr/0006-ntex-mqtt.md)). Only `navigator-core/src/net.rs` and its submodules use ntex.

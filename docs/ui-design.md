@@ -141,6 +141,7 @@ The window has one place for each job. A control shows when it can act. Rare act
   - Always: the broker URL, msg/s and the **Details** button. The Details button also shows when you are not connected.
   - While a job is Running or Waiting: a ghost button with a timer icon and "N scheduled". A click moves the focus to the Scheduled section.
   - Only when it applies: a `Tag::warning()` "Not encrypted" (TCP and WS) or "Insecure TLS" (TLS verification off); drops above 0 (red, with text); memory above 80% of the budget; "Reconnect to apply your changes" with its **Reconnect** button.
+  - The **Logs** button shows only while the connection has a log. Its label is "N logging", "Logs", "Logs: N problem" or "Log queue nearly full" (a warning icon and text). It opens the **Logs** `Popover`: one row for each log (a `Switch`, the file path, a state line, a **⋯** `PopupMenu`), and the footer **Add log…** and **Turn all off**. A failed log turns off and shows a notification with the filter and the error.
   - The **Details** `Popover` shows: Connection details (only while connected, see the user guide), topics, memory used against the budget with the budget control, and drops.
   - While the view is paused, marker rows show the removed rows. When it is not paused, the status bar shows "N rows removed (memory limit)" while that count is above 0. This count is separate from the dropped incoming messages.
 - **Panes:** the three panes (subscriptions, centre, details) are resizable. Each side pane has a least and a most width in rem, and the centre keeps at least 22.5 rem. The app saves the two side widths (`ui.pane_widths`) and clamps them when it loads them. "Expand" widens the details pane. The expanded width is not saved. "Reset the layout" restores the default widths (16.25 rem and 22.5 rem).
@@ -220,7 +221,8 @@ This table lists what the app uses now.
 | Messages to the user | `push_notification`. Errors stay until the user closes them. |
 | Command palette | `Command` in `open_dialog` |
 | Empty states | `Empty` with `EmptyHeader`, `EmptyTitle`, `EmptyDescription` and `EmptyContent` |
-| Status bar | `StatusBar` with `.left()` and `.right()`; `Popover` with a ghost `Button` trigger (Details) |
+| Status bar | `StatusBar` with `.left()` and `.right()`; `Popover` with a ghost `Button` trigger (Details, Logs) |
+| Log dialog | `open_dialog` with `Input`s (filter, folder, file name), **Browse…**, 7 `Checkbox`es and one example line. Keys follow the Schedule dialog |
 | Icons | Lucide icons from `gpui_kit::assets::Assets`, and the few extra icons that the app embeds with `icon_assets!` (`main.rs`). Use one icon set only. Use icons, not text glyphs (chevrons, arrows, check marks). |
 
 The **Cron** tab (the beginner builder), from top to bottom:
