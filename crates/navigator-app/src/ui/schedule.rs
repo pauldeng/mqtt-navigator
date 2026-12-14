@@ -639,7 +639,7 @@ impl Navigator {
     /// The clock text of a time on the monotonic clock.
     fn clock_text(&self, at: Instant) -> String {
         let wall = SystemTime::now() + at.saturating_duration_since(Instant::now());
-        format_time(wall, self.utc_offset, false)
+        format_time(wall, &self.tz, false)
     }
 
     fn render_scheduled(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

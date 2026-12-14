@@ -26,7 +26,7 @@ tests/broker/down.sh
 # Local tier: also EMQX and HiveMQ CE, and every test that has #[ignore = "local tier: ..."]
 tests/broker/up.sh             # all brokers
 cargo test --workspace -F navigator-core/broker-tests,navigator-app/broker-tests -- --include-ignored --skip soak_with_broker_restarts --skip ten_thousand_messages_per_second_through_net_and_store --skip long_run_two_million_messages
-LOAD_WARMUP_SECS=15 LOAD_SECS=60 cargo test --release -p navigator-core --features broker-tests --test load_ci -- --ignored --nocapture
+LOAD_WARMUP_SECS=15 LOAD_SECS=60 cargo test --release -p navigator-core --features broker-tests --test load_ci -- --ignored --nocapture ten_thousand_messages_per_second_through_net_and_store --exact
 tests/broker/down.sh
 ```
 
@@ -46,7 +46,7 @@ Fuzz and soak tests run on a local machine only, not in CI. Run them before a re
 
 ```bash
 # Fuzz (nightly Rust and cargo-fuzz). A crash stops the loop with an error. The input goes to fuzz/artifacts.
-(cd fuzz && for t in decode_render:60 parse_hex:20 topic_matches:20 profile_import:60; do cargo +nightly fuzz run "${t%%:*}" -- -max_total_time="${t##*:}" || exit 1; done)
+(cd fuzz && for t in decode_render:60 parse_hex:20 topic_matches:20 log_minify:20 profile_import:60; do cargo +nightly fuzz run "${t%%:*}" -- -max_total_time="${t##*:}" || exit 1; done)
 # Soak: 1 h at 500 msg/s with 6 broker restarts (SOAK_SECS, SOAK_RATE). The broker stops also after a failure, and the status of the test stays.
 (tests/broker/up.sh mosquitto && cargo test --release -p navigator-core --features broker-tests --test soak -- --ignored --nocapture; s=$?; tests/broker/down.sh; exit $s)
 ```
@@ -83,7 +83,7 @@ Fuzz and soak tests run on a local machine only, not in CI. Run them before a re
 - Do no blocking I/O on the UI thread (files, keyring, DNS, certificates, network). Run it in the background and send the result back as an event.
   - One exception: the panic hook writes the crash file synchronously. A panic on the UI thread ends the app, and a background write would often be lost before the process exits. A contained panic (for example in the net thread) also runs the hook; that write is small, rare and not on the UI thread.
 - Keep every UI-thread task within the frame budget (≤ 4 ms of merge work in each frame). Time-slice long work or move it off the UI thread.
-- Never log payloads, passwords or keys.
+- Never log payloads, passwords or keys. One exception: a message log file that the user starts and chooses ([ADR 0011](docs/adr/0011-message-log-files.md)) holds payloads. Diagnostics never do.
 
 ### gpui-kit
 

@@ -20,7 +20,10 @@ use crate::model::{Incoming, MsgProps, Qos};
 use crate::tls::{TlsDiag, TlsMaterial};
 
 mod dial;
+mod logfeed;
 mod wire;
+
+pub use logfeed::{LOG_QUEUE_BYTES, LOG_QUEUE_ENTRIES, LogEntry, LogFeed, LogRx};
 
 use crate::topic::filter_error;
 use wire::{Connected, Params, UnsubFail, Wire};
@@ -446,6 +449,9 @@ pub struct Net {
     done: watch::Receiver<bool>,
     /// Wakes the net thread when the UI took events out of the log (see [`Net::recv_event`]).
     drained: Arc<Notify>,
+    log_feed: LogFeed,
+    /// The reader of the log queue. The log writer takes it once (`Option::take`).
+    pub log_rx: Option<LogRx>,
 }
 
 /// A handle that tells the net thread "I took events out of the log". See
@@ -473,6 +479,7 @@ impl Net {
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let broker_max_packet = Arc::new(AtomicU32::new(0));
         let (done_tx, done) = watch::channel(false);
+        let (log_feed, log_rx) = LogFeed::new();
 
         let events_weak = events_tx.downgrade();
         let drained = Arc::new(Notify::new());
@@ -484,14 +491,23 @@ impl Net {
             queued_bytes.clone(),
             broker_max_packet.clone(),
             drained.clone(),
+            log_feed.clone(),
         );
         // The thread is detached. `done_tx` is dropped if the thread cannot start or dies, and
         // that also ends `shutdown`.
         let thread = std::thread::Builder::new()
             .name("mqtt-net".into())
             .spawn(move || {
-                let (incoming, events, status, stats, queued_bytes, broker_max_packet, drained) =
-                    parts;
+                let (
+                    incoming,
+                    events,
+                    status,
+                    stats,
+                    queued_bytes,
+                    broker_max_packet,
+                    drained,
+                    log,
+                ) = parts;
                 let shared = Rc::new(Shared {
                     incoming,
                     events,
@@ -500,6 +516,7 @@ impl Net {
                     queued_bytes,
                     broker_max_packet,
                     drained,
+                    log,
                     details: RefCell::default(),
                     limits,
                     active: Cell::new(0),
@@ -545,6 +562,8 @@ impl Net {
             broker_max_packet,
             done,
             drained,
+            log_feed,
+            log_rx: Some(log_rx),
         }
     }
 
@@ -569,8 +588,25 @@ impl Net {
     /// net thread uses the number as the generation of the connection. Every status, event and
     /// message of this connection carries it, so the UI can tell it from an older connection
     /// before the net thread has answered anything.
-    pub fn connect(&self, mut config: ConnectConfig) -> Result<u64, SendError> {
-        let generation = self.last_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    pub fn connect(&self, config: ConnectConfig) -> Result<u64, SendError> {
+        let generation = self.new_generation();
+        self.connect_as(config, generation)?;
+        Ok(generation)
+    }
+
+    /// Gives out the next generation. Use it with [`Net::connect_as`] when you need the number
+    /// before the connect (for example to bind a log to it).
+    pub fn new_generation(&self) -> u64 {
+        self.last_generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The switch of the message log (see [`LogFeed`]).
+    pub fn log_feed(&self) -> LogFeed {
+        self.log_feed.clone()
+    }
+
+    /// Like [`Net::connect`] with a generation from [`Net::new_generation`].
+    pub fn connect_as(&self, mut config: ConnectConfig, generation: u64) -> Result<(), SendError> {
         config.generation = generation;
         let epoch = *self.cancel.borrow();
         self.commands
@@ -579,7 +615,7 @@ impl Net {
                 mpsc::error::TrySendError::Full(_) => SendError::Full,
                 mpsc::error::TrySendError::Closed(_) => SendError::Closed,
             })?;
-        Ok(generation)
+        Ok(())
     }
 
     /// Queues a command. Never blocks. Returns [`SendError::Full`] if 64 commands are waiting,
@@ -716,6 +752,8 @@ struct Shared {
     details: RefCell<Option<(u64, u64, Box<ConnectionDetails>)>>,
     /// The UI signals here when it took events out of the log (see [`Net::recv_event`]).
     drained: Arc<Notify>,
+    /// The switch and queue of the message log.
+    log: LogFeed,
     limits: NetLimits,
     /// Token of the one attempt that may change the status and queue messages. 0: none. The
     /// supervisor sets it when it starts an attempt, and clears it when it cancels or ends the
@@ -1661,6 +1699,9 @@ impl Ingest {
         message.seq = seq;
         message.fresh_tick = crate::tick::now_tick();
         let cost = queue_cost(&message);
+        if s.log.is_on() {
+            s.log.offer(&message, cost);
+        }
         // Only this thread adds to the counter, so check-then-add is safe.
         let fits =
             s.queued_bytes.load(Ordering::Acquire).saturating_add(cost) <= s.limits.queue_bytes;
@@ -2003,6 +2044,7 @@ mod tests {
             queued_bytes: Arc::default(),
             broker_max_packet: Arc::default(),
             drained: Arc::default(),
+            log: LogFeed::new().0,
             details: RefCell::default(),
             limits: NetLimits::default(),
             active: Cell::new(0),
@@ -2482,6 +2524,7 @@ mod tests {
             queued_bytes: Arc::default(),
             broker_max_packet: Arc::default(),
             drained: Arc::default(),
+            log: LogFeed::new().0,
             details: RefCell::default(),
             limits: NetLimits::default(),
             active: Cell::new(0),
@@ -2555,6 +2598,7 @@ mod tests {
             queued_bytes: Arc::default(),
             broker_max_packet: Arc::default(),
             drained: Arc::default(),
+            log: LogFeed::new().0,
             details: RefCell::default(),
             limits: NetLimits::default(),
             active: Cell::new(1),

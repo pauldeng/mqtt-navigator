@@ -39,6 +39,7 @@ fn same_connection(a: &Profile, b: &Profile) -> bool {
         subscriptions: Vec::new(),
         subscription_options: std::collections::BTreeMap::new(),
         session_filters: Vec::new(),
+        logs: Vec::new(),
         ..p.clone()
     };
     strip(a) == strip(b)
@@ -407,6 +408,7 @@ impl Navigator {
     /// results.
     fn clear_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.banner_closed = false;
+        // This also closes the logs of the old profile. They must not use the slots of the new one.
         self.cancel_connection(cx);
         // The jobs belong to the profile.
         self.sched_clear(cx);
@@ -800,6 +802,8 @@ impl Navigator {
                 // changed while connected.
                 profile.subscriptions = slot.subscriptions.clone();
                 profile.subscription_options = slot.subscription_options.clone();
+                // The sheet keeps the log rules too.
+                profile.logs = slot.logs.clone();
                 profile.carry_session_from(slot);
                 *slot = profile.clone();
             }

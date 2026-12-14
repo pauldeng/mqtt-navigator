@@ -98,6 +98,9 @@ impl Navigator {
             Cmd::SchedulePauseAll => self.sched_pause_all(cx),
             Cmd::ScheduleResumeAll => self.sched_resume_all(cx),
             Cmd::ScheduleRemoveAll => self.confirm_remove_all_jobs(window, cx),
+            Cmd::LogAdd => self.open_log_dialog(super::logdialog::LogForm::new(""), window, cx),
+            Cmd::LogsShow => self.show_logs(cx),
+            Cmd::LogsOffAll => self.turn_all_logs_off(cx),
             Cmd::CloseComposer => self.comp.update(cx, |c, cx| c.close_composer(window, cx)),
             Cmd::SubQos(_) | Cmd::SubOptions | Cmd::SubRetry | Cmd::SubRemove => {
                 self.run_sub_cmd(cmd, window, cx)
@@ -123,7 +126,7 @@ impl Navigator {
                 self.persist();
                 cx.notify();
             }
-            Cmd::Quit => cx.quit(),
+            Cmd::Quit => self.begin_quit(cx),
         }
     }
 

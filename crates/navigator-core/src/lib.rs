@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 pub mod decode;
+pub mod logfmt;
+pub mod logrule;
 pub mod model;
 pub mod net;
 pub mod private_fs;

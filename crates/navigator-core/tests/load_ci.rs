@@ -63,6 +63,7 @@ fn rss() -> Option<i64> {
 /// Publishes QoS 0 messages at `RATE` until `stop` is set (or `hard_cap` has passed). The first
 /// 8 payload bytes are the sequence number. `sent` counts the messages that the client accepted.
 fn publisher(
+    prefix: String,
     start: Instant,
     hard_cap: Duration,
     stop: Arc<AtomicBool>,
@@ -75,7 +76,7 @@ fn publisher(
         .expect("runtime");
     let result = rt.block_on(async {
         let mut publisher = Publisher::connect("127.0.0.1", PORT).await?;
-        let topics: Vec<String> = (0..TOPICS).map(|i| format!("load/t{i}")).collect();
+        let topics: Vec<String> = (0..TOPICS).map(|i| format!("{prefix}/t{i}")).collect();
         let batch = RATE / 100;
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         let mut seq = 0u64;
@@ -119,6 +120,25 @@ fn publisher(
 #[test]
 #[ignore = "local tier: release load test"]
 fn ten_thousand_messages_per_second_through_net_and_store() {
+    load(0);
+}
+
+/// The same load with the log feed on and 5 logs that match every message. A thread does the
+/// work of the app writer: it encodes each record and writes it to a file with one `write_all`.
+#[test]
+#[ignore = "local tier: performance"]
+fn ten_thousand_messages_per_second_through_net_and_store_with_five_logs_on() {
+    load(5);
+}
+
+/// The load test. `logs` is the number of logs that the writer thread serves (0: the feed is off).
+fn load(logs: usize) {
+    // Each variant has its own topics, so two runs on one broker do not mix.
+    let prefix = if logs == 0 {
+        "load".to_owned()
+    } else {
+        format!("load-logs{logs}")
+    };
     let warmup = Duration::from_secs(env_secs("LOAD_WARMUP_SECS", 60));
     let measure = Duration::from_secs(env_secs("LOAD_SECS", 300));
     // The consumer ends the run. This is only a safety stop.
@@ -134,7 +154,8 @@ fn ten_thousand_messages_per_second_through_net_and_store() {
             host: "127.0.0.1".into(),
             port: PORT,
             transport: Transport::Tcp,
-            subscriptions: vec![("load/#".into(), Qos::AtMostOnce)],
+            subscriptions: vec![(format!("{prefix}/#"), Qos::AtMostOnce)],
+            client_id: format!("{prefix}-consumer"),
             protocol: Protocol::V5,
             ..Profile::default()
         }))))
@@ -157,12 +178,50 @@ fn ten_thousand_messages_per_second_through_net_and_store() {
             }
         }
 
+        let feed = net.log_feed();
+        let logged = Arc::new(AtomicU64::new(0));
+        let log_dir = tempfile::tempdir().expect("dir");
+        if logs > 0 {
+            use navigator_core::logfmt::{LogFields, encode_record};
+            use std::io::Write;
+            let filters = ["#".to_owned(), format!("{prefix}/#"), format!("{prefix}/+/#"), "+/#".into(), "+/+".into()];
+            let mut files: Vec<_> = filters[..logs]
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let file = std::fs::File::create(log_dir.path().join(format!("{i}.jsonl")))
+                        .expect("log file");
+                    (f.clone(), file)
+                })
+                .collect();
+            let mut rx = net.log_rx.take().expect("log queue");
+            feed.set_on(true);
+            let logged = logged.clone();
+            std::thread::spawn(move || {
+                let (fields, mut buf) = (LogFields::default(), Vec::new());
+                while let Some(entry) = rx.recv() {
+                    for (filter, file) in &mut files {
+                        if navigator_core::topic::matches(filter.as_str(), &entry.msg.topic) {
+                            buf.clear();
+                            encode_record(
+                                &mut buf,
+                                &fields,
+                                "2026-12-15T10:00:00.000+00:00",
+                                &entry.msg,
+                            );
+                            file.write_all(&buf).expect("write");
+                            logged.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
         let (sent, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
         let stop = Arc::new(AtomicBool::new(false));
         let start = Instant::now();
         let thread = {
             let (stop, sent, done) = (stop.clone(), sent.clone(), done.clone());
-            std::thread::spawn(move || publisher(start, hard_cap, stop, sent, done))
+            std::thread::spawn(move || publisher(prefix.clone(), start, hard_cap, stop, sent, done))
         };
 
         let mut store = TopicStore::new(limits());
@@ -270,10 +329,12 @@ fn ten_thousand_messages_per_second_through_net_and_store() {
         let net_drops = net.stats.drops.load(Ordering::Relaxed);
         let event_drops = net.stats.event_drops.load(Ordering::Relaxed);
         let missing = sent.saturating_sub(received);
+        let log_drops = feed.drops();
         println!(
             "load: sent {sent} ({rate:.0} msg/s) received {received} missing {missing} dup {duplicates} \
-             net_drops {net_drops} event_drops {event_drops} store_drops {}/{} topics {} used {} B \
+             net_drops {net_drops} event_drops {event_drops} log_drops {log_drops} logged {} store_drops {}/{} topics {} used {} B \
              rss_growth {} B over {:.0}s elapsed {:.0}s; merge slices {} p99 {p99:?} max {slice_max:?}",
+            logged.load(Ordering::Relaxed),
             stats.drops,
             stats.topic_drops,
             stats.topics,
@@ -290,6 +351,7 @@ fn ten_thousand_messages_per_second_through_net_and_store() {
         assert_eq!(missing, 0, "{missing} of {sent} messages missing");
         assert_eq!(net_drops, 0, "net drops");
         assert_eq!(event_drops, 0, "event drops");
+        assert_eq!(log_drops, 0, "log drops");
         assert_eq!((stats.drops, stats.topic_drops), (0, 0), "store drops");
         assert!(stats.used_bytes <= store.hard_limit(), "over the hard ceiling");
         if cfg!(not(debug_assertions)) {

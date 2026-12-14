@@ -222,6 +222,40 @@ fn match_inner(filter: &str, topic: &str) -> bool {
     }
 }
 
+/// True if each valid, non-empty topic name that matches `filter` also matches `sub`.
+///
+/// - Both arguments can have a `$share/<group>/` prefix. The inner filter is used.
+/// - A filter that starts with `+` or `#` matches no `$` topic (MQTT 4.7.2). So `#` does not cover
+///   `$SYS/x`, and `$SYS/#` covers `$SYS/a`.
+/// - `a/#` also matches `a`, so `a/+/#` does not cover `a/#`. The parent topic of a trailing `#`
+///   is only a valid topic when it is not empty: `/+/#` covers `/#`, `+/#` covers `#`, and
+///   `+/+/#` covers `/#`.
+/// - An invalid filter covers nothing and is covered by nothing.
+pub fn covers(sub: &str, filter: &str) -> bool {
+    let (Some(s), Some(f)) = (inner(sub), inner(filter)) else {
+        return false;
+    };
+    let (s, mut f): (Vec<&str>, Vec<&str>) = (s.split('/').collect(), f.split('/').collect());
+    // A wildcard first level never matches a `$` topic, and `f` can match one.
+    if matches!(s[0], "+" | "#") && f[0].starts_with('$') {
+        return false;
+    }
+    // A trailing `#` adds one topic to `prefix/+/#`: `prefix` itself. For `#` and `/#` that topic
+    // is the empty one, which is not valid, so they are the same as `+/#` and `/+/#`.
+    if f == ["#"] || f == ["", "#"] {
+        f.insert(f.len() - 1, "+");
+    }
+    for i in 0.. {
+        match (s.get(i).copied(), f.get(i).copied()) {
+            (Some("#"), _) | (None, None) => return true,
+            (None, Some(_)) | (Some(_), None) | (Some(_), Some("#")) => return false,
+            (Some(a), Some(b)) if a == "+" || a == b => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +461,122 @@ mod tests {
             valid > 2_000 && hits > 200,
             "weak test data: {valid} {hits}"
         );
+    }
+
+    #[test]
+    fn covers_table() {
+        let yes = [
+            ("a/b", "a/b"),
+            ("#", "a"),
+            ("#", "a/b"),
+            ("#", "#"),
+            ("#", "+"),
+            ("#", "+/#"),
+            ("$SYS/#", "$SYS/a"),
+            ("$SYS/#", "$SYS/#"),
+            ("$SYS/+", "$SYS/a"),
+            ("a/+", "a/b"),
+            ("a/+", "a/+"),
+            ("a/#", "a"),
+            ("a/#", "a/b/c"),
+            ("a/#", "a/+/c"),
+            ("a/#", "a/#"),
+            ("+/#", "#"),
+            ("/+/#", "/#"),
+            ("+/+/#", "/#"),
+            ("/#", "/+/#"),
+            ("+/#", "/#"),
+            ("+/#", "a/#"),
+            ("+/#", "+/+"),
+            ("+", "a"),
+            ("+/b", "a/b"),
+            ("a/+/c", "a/b/c"),
+            ("a/+/#", "a/b/#"),
+            ("a//b", "a//b"),
+            ("a/+", "a/"),
+            ("/#", "/a"),
+            ("$share/g/a/+", "a/b"),
+            ("a/#", "$share/g/a/b"),
+            ("$share/g/#", "$share/h/a/b"),
+            ("a/#", "$share/g/a/#"),
+        ];
+        for (s, f) in yes {
+            assert!(covers(s, f), "{s} should cover {f}");
+        }
+        let no = [
+            ("#", "$SYS/x"),
+            ("#", "$SYS/#"),
+            ("+/#", "$SYS/x"),
+            ("+/+", "$SYS/x"),
+            ("+", "$SYS"),
+            ("a/b", "a/#"),
+            ("a/b", "a/+"),
+            ("a/b", "a"),
+            ("a", "a/b"),
+            ("a/+", "a"),
+            ("a/+", "a/b/c"),
+            ("a/+", "a/#"),
+            ("a/+/#", "a/#"),
+            ("/+/#", "#"),
+            ("+/+/#", "#"),
+            ("//+/#", "/#"),
+            ("/+/#", "a/#"),
+            ("+/#", "$SYS/#"),
+            ("+", "#"),
+            ("+/+", "#"),
+            ("+", "+/#"),
+            ("a/#", "#"),
+            ("a/#", "+/b"),
+            ("a/#", "b/c"),
+            ("a/b", "A/b"),
+            ("a//b", "a/b"),
+            ("a/b", "a//b"),
+            ("a/b/", "a/b"),
+            ("a/b", "a/b/"),
+            ("#", "a/#/b"),
+            ("a/#/b", "a/b"),
+            ("", "a"),
+            ("a", ""),
+            ("", ""),
+            ("a+", "a+"),
+            ("#", "$share/g"),
+            ("#", "$share/g/$SYS/x"),
+            ("$share/g", "a"),
+            ("$share//a", "a"),
+            ("$share/+/a", "a"),
+            ("$share/g/a/+", "a/#"),
+            ("$share/g/a/b", "a/+"),
+        ];
+        for (s, f) in no {
+            assert!(!covers(s, f), "{s} should not cover {f}");
+        }
+    }
+
+    #[test]
+    fn covers_agrees_with_matches() {
+        // Brute force: if covers(s, f) and f matches t, then s matches t. Also the reverse for
+        // a small topic set, where no filter needs a topic outside the set.
+        let words = ["a", "b", "", "$S", "+", "#"];
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let build = |rng: &mut Rng, n: u64, wild: bool| {
+            let k = 1 + rng.next() % n;
+            let w = if wild { &words[..] } else { &words[..4] };
+            (0..k).map(|_| rng.pick(w)).collect::<Vec<_>>().join("/")
+        };
+        let mut yes = 0;
+        for _ in 0..30_000 {
+            let (s, f) = (build(&mut rng, 3, true), build(&mut rng, 3, true));
+            if !covers(&s, &f) {
+                continue;
+            }
+            yes += 1;
+            for _ in 0..40 {
+                let t = build(&mut rng, 4, false);
+                if !t.is_empty() && matches(&f, &t) {
+                    assert!(matches(&s, &t), "{s} covers {f} but not {t}");
+                }
+            }
+        }
+        assert!(yes > 300, "weak test data: {yes}");
     }
 }

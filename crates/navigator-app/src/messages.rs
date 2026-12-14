@@ -1,7 +1,10 @@
 //! Pure helpers for the message list: time text, colour slots, send status text.
 //! These functions have no gpui types, so tests can run them.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 
 use navigator_core::net::PublishResult;
 use navigator_core::store::SendStatus;
@@ -14,16 +17,46 @@ pub fn colour_slot(index: usize) -> usize {
     index % PALETTE
 }
 
-/// Local time as `hh:mm:ss.mmm`, or `hh:mm:ss` without `millis`. `utc_offset` is in seconds.
-pub fn format_time(at: SystemTime, utc_offset: i32, millis: bool) -> String {
-    let d = at.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let day = (d.as_secs() as i64 + i64::from(utc_offset)).rem_euclid(86_400);
-    let (h, m, s) = (day / 3600, day / 60 % 60, day % 60);
+/// `at` in the time zone `tz`, with the offset of that instant (a daylight-saving change is
+/// right). A time out of range gives the epoch.
+fn local(at: SystemTime, tz: &TimeZone) -> jiff::ZonedDateTime {
+    let ts = Timestamp::try_from(at).unwrap_or(Timestamp::UNIX_EPOCH);
+    ts.to_zoned_datetime(tz.clone())
+}
+
+/// `hh:mm:ss.mmm` of a zoned time. Milliseconds are cut, not rounded.
+fn clock(z: &jiff::ZonedDateTime, millis: bool) -> String {
+    let (h, m, s) = (z.hour(), z.minute(), z.second());
     if millis {
-        format!("{h:02}:{m:02}:{s:02}.{:03}", d.subsec_millis())
+        format!(
+            "{h:02}:{m:02}:{s:02}.{:03}",
+            z.subsec_nanosecond() / 1_000_000
+        )
     } else {
         format!("{h:02}:{m:02}:{s:02}")
     }
+}
+
+/// Local time as `hh:mm:ss.mmm`, or `hh:mm:ss` without `millis`.
+pub fn format_time(at: SystemTime, tz: &TimeZone, millis: bool) -> String {
+    clock(&local(at, tz), millis)
+}
+
+/// The `ts` of a log record: RFC 3339 local time with 3 fraction digits and the offset, for
+/// example `2026-12-14T21:47:38.123+12:00`. The time part is the text that [`format_time`] gives.
+pub fn log_ts(at: SystemTime, tz: &TimeZone) -> String {
+    let z = local(at, tz);
+    let off = z.offset().seconds();
+    let (sign, off) = if off < 0 { ('-', -off) } else { ('+', off) };
+    format!(
+        "{:04}-{:02}-{:02}T{}{sign}{:02}:{:02}",
+        z.year(),
+        z.month(),
+        z.day(),
+        clock(&z, true),
+        off / 3600,
+        off / 60 % 60
+    )
 }
 
 /// A number with a space between each group of three digits, for example `1 240`.
@@ -152,24 +185,58 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::{
-        colour_slot, details_lines, format_time, granted_text, group_digits, options_text,
+        colour_slot, details_lines, format_time, granted_text, group_digits, log_ts, options_text,
         row_result, status_from_result, status_text,
     };
+    use jiff::Timestamp;
+    use jiff::tz::TimeZone;
     use navigator_core::net::PublishResult;
     use navigator_core::store::SendStatus;
+    use std::time::SystemTime;
+
+    fn zone(hours: i8) -> TimeZone {
+        TimeZone::fixed(jiff::tz::Offset::constant(hours))
+    }
 
     #[test]
     fn time_is_local_with_milliseconds() {
         // 2026-11-11 12:04:01.120 UTC.
         let at = UNIX_EPOCH + Duration::new(1_794_398_641, 120_000_000);
-        assert_eq!(format_time(at, 0, true), "12:04:01.120");
-        assert_eq!(format_time(at, 0, false), "12:04:01");
+        assert_eq!(format_time(at, &zone(0), true), "12:04:01.120");
+        assert_eq!(format_time(at, &zone(0), false), "12:04:01");
         // +13 h (New Zealand summer time) wraps past midnight.
-        assert_eq!(format_time(at, 13 * 3600, true), "01:04:01.120");
+        assert_eq!(format_time(at, &zone(13), true), "01:04:01.120");
         // A negative offset wraps back past midnight.
         let early = UNIX_EPOCH + Duration::from_secs(3600);
-        assert_eq!(format_time(early, -2 * 3600, false), "23:00:00");
-        assert_eq!(format_time(UNIX_EPOCH, 0, true), "00:00:00.000");
+        assert_eq!(format_time(early, &zone(-2), false), "23:00:00");
+        assert_eq!(format_time(UNIX_EPOCH, &zone(0), true), "00:00:00.000");
+    }
+
+    #[test]
+    fn the_log_ts_has_the_time_of_the_ui_text_for_every_offset() {
+        let at = UNIX_EPOCH + Duration::new(1_794_398_641, 120_999_999);
+        for (hours, tail, date) in [
+            (0, "+00:00", "2026-11-11"),
+            (13, "+13:00", "2026-11-12"),
+            (-5, "-05:00", "2026-11-11"),
+        ] {
+            let ts = log_ts(at, &zone(hours));
+            let ui = format_time(at, &zone(hours), true);
+            assert_eq!(ts, format!("{date}T{ui}{tail}"));
+        }
+        assert_eq!(log_ts(at, &zone(0)), "2026-11-11T12:04:01.120+00:00");
+    }
+
+    #[test]
+    fn the_offset_follows_the_instant_across_a_daylight_saving_change() {
+        let tz = TimeZone::get("Pacific/Auckland").expect("zone");
+        // 2026-09-26 is NZST (+12). 2026-09-28 is NZDT (+13).
+        let before = SystemTime::try_from("2026-09-26T00:00:00Z".parse::<Timestamp>().expect("ts"))
+            .expect("time");
+        let after = SystemTime::try_from("2026-09-28T00:00:00Z".parse::<Timestamp>().expect("ts"))
+            .expect("time");
+        assert!(log_ts(before, &tz).ends_with("+12:00"));
+        assert!(log_ts(after, &tz).ends_with("+13:00"));
     }
 
     #[test]

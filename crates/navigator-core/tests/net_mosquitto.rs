@@ -1903,3 +1903,183 @@ async fn nothing_is_queued_after_disconnect() {
     publisher.shutdown().await;
     net.shutdown().await;
 }
+
+/// `connect_as` uses the generation that `new_generation` gave out, also for the messages.
+#[tokio::test(flavor = "current_thread")]
+async fn connect_as_uses_the_given_generation() {
+    require_broker();
+    let mut net = Net::start(NetLimits::default());
+    let p = prefix();
+    let _skipped = net.new_generation();
+    let g = net.new_generation();
+    assert_eq!(g, 2);
+    net.connect_as(profile(&[&format!("{p}/#")]).into(), g)
+        .expect("connect_as");
+    tokio::time::timeout(
+        WAIT,
+        net.status
+            .wait_for(|s| s.generation == g && s.state == ConnState::Connected),
+    )
+    .await
+    .expect("timeout")
+    .expect("status");
+    assert!(matches!(
+        next_event(&mut net).await,
+        Event::Subscribed { result: Ok(_), .. }
+    ));
+    publish_plain(&format!("{p}/x"), b"1".to_vec()).await;
+    assert_eq!(next_incoming(&mut net).await.generation, g);
+    // `connect` goes on from the last number.
+    assert_eq!(net.connect(profile(&[]).into()).expect("connect"), g + 1);
+}
+
+/// The log feed: with the switch on every message is queued with the next admission number and
+/// its generation. With the switch off nothing is queued. The UI path gets every message.
+#[tokio::test(flavor = "current_thread")]
+async fn log_feed_queues_messages_only_when_on() {
+    require_broker();
+    let mut net = Net::start(NetLimits::default());
+    let feed = net.log_feed();
+    let mut rx = net.log_rx.take().expect("log reader");
+    let p = prefix();
+    assert!(!feed.is_on());
+    let gen1 = connect(&mut net, profile(&[&format!("{p}/#")])).await;
+    assert!(matches!(
+        next_event(&mut net).await,
+        Event::Subscribed { result: Ok(_), .. }
+    ));
+
+    feed.set_on(true);
+    for i in 0..5 {
+        publish_plain(&format!("{p}/on{i}"), vec![i as u8]).await;
+    }
+    for i in 0..5 {
+        let m = next_incoming(&mut net).await;
+        assert_eq!(&*m.topic, format!("{p}/on{i}"));
+    }
+    assert_eq!(rx.admitted(), 5);
+    for want in 1..=5u64 {
+        let e = tokio::time::timeout(WAIT, rx.recv_async())
+            .await
+            .expect("no entry");
+        let e = e.expect("entry");
+        assert_eq!((e.number, e.msg.generation), (want, gen1));
+        assert_eq!(&*e.msg.topic, format!("{p}/on{}", want - 1));
+        assert_eq!(&e.msg.payload[..], [(want - 1) as u8]);
+    }
+    assert_eq!(
+        (rx.level(), rx.drops(), rx.nearly_full()),
+        ((0, 0), 0, false)
+    );
+
+    feed.set_on(false);
+    publish_plain(&format!("{p}/off"), b"x".to_vec()).await;
+    assert_eq!(&*next_incoming(&mut net).await.topic, format!("{p}/off"));
+    assert_eq!((rx.admitted(), rx.level()), (5, (0, 0)));
+}
+
+/// Subscribes to `{p}/#` at QoS 0 with the log on, and returns the net, the feed and the reader.
+async fn logging_client(
+    limits: NetLimits,
+    p: &str,
+) -> (
+    Net,
+    navigator_core::net::LogFeed,
+    navigator_core::net::LogRx,
+) {
+    let mut net = Net::start(limits);
+    let feed = net.log_feed();
+    let rx = net.log_rx.take().expect("log reader");
+    let mut prof = profile(&[&format!("{p}/#")]);
+    prof.subscriptions[0].1 = Qos::AtMostOnce;
+    connect(&mut net, prof).await;
+    assert!(matches!(
+        next_event(&mut net).await,
+        Event::Subscribed { result: Ok(_), .. }
+    ));
+    feed.set_on(true);
+    (net, feed, rx)
+}
+
+/// Design section 6: the UI queue is full and nobody reads it. The log still gets every message.
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_ui_queue_does_not_starve_the_log() {
+    require_broker();
+    const N: u64 = 100;
+    let p = prefix();
+    let limits = NetLimits {
+        queue_len: 4,
+        ..NetLimits::default()
+    };
+    let (net, _feed, rx) = logging_client(limits, &p).await;
+    let mut publisher = Publisher::connect("127.0.0.1", 18830)
+        .await
+        .expect("publisher");
+    for _ in 0..N {
+        publisher
+            .send(
+                &format!("{p}/m"),
+                Bytes::from_static(b"x"),
+                Qos::AtLeastOnce,
+            )
+            .await
+            .expect("send");
+    }
+    publisher.settle(WAIT).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while rx.admitted() < N && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!((rx.admitted(), rx.drops()), (N, 0), "the log lost messages");
+    assert!(
+        net.stats.drops.load(Ordering::Relaxed) > 0,
+        "the UI queue was not full"
+    );
+    publisher.shutdown().await;
+    net.shutdown().await;
+}
+
+/// Design section 6: the log queue is full (nobody reads it). The drops are counted, the wake-up
+/// fires, and the UI still receives every message. The byte limit fills the queue with a few big
+/// messages: a burst of 8 000 small QoS 0 messages overflows the broker's own queue for a slow
+/// subscriber, so the broker drops some and the UI never sees all of them.
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_log_queue_counts_drops_and_the_ui_gets_every_message() {
+    require_broker();
+    const N: u64 = 80;
+    let p = prefix();
+    let limits = NetLimits {
+        queue_bytes: 256 * 1024 * 1024,
+        ..NetLimits::default()
+    };
+    let (mut net, feed, rx) = logging_client(limits, &p).await;
+    let (wake, mut wake_rx) = tokio::sync::mpsc::channel(1);
+    feed.set_waker(wake);
+    let mut publisher = Publisher::connect("127.0.0.1", 18830)
+        .await
+        .expect("publisher");
+    for _ in 0..N {
+        publisher
+            .send(
+                &format!("{p}/m"),
+                Bytes::from(vec![b'x'; 512 * 1024]),
+                Qos::AtMostOnce,
+            )
+            .await
+            .expect("send");
+    }
+    let cost = navigator_core::net::queue_cost(&next_incoming(&mut net).await);
+    for _ in 1..N {
+        next_incoming(&mut net).await;
+    }
+    let cap = (navigator_core::net::LOG_QUEUE_BYTES / cost) as u64;
+    assert!(cap < N, "the burst does not fill the log queue");
+    assert_eq!((rx.admitted(), rx.drops()), (cap, N - cap));
+    assert!(rx.nearly_full());
+    tokio::time::timeout(WAIT, wake_rx.recv())
+        .await
+        .expect("no wake-up")
+        .expect("closed");
+    publisher.shutdown().await;
+    net.shutdown().await;
+}

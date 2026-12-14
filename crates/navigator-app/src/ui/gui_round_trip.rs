@@ -203,6 +203,15 @@ fn open_on(cx: &mut TestAppContext, port: u16, v5: bool) -> (VisualTestContext, 
 
 /// Opens the window with these settings. It does not connect.
 fn open_load(cx: &mut TestAppContext, load: Load) -> (VisualTestContext, Entity<Navigator>) {
+    open_cli(cx, load, None)
+}
+
+/// Opens the window with these settings and a command line profile (it connects at once).
+fn open_cli(
+    cx: &mut TestAppContext,
+    load: Load,
+    cli: Option<navigator_core::net::ConnectConfig>,
+) -> (VisualTestContext, Entity<Navigator>) {
     let opened = cx.update(|cx| {
         gpui_kit::open_window(
             gpui_kit::WindowOptions {
@@ -213,7 +222,19 @@ fn open_load(cx: &mut TestAppContext, load: Load) -> (VisualTestContext, Entity<
                 ..Default::default()
             },
             cx,
-            move |window, cx| cx.new(|cx| Navigator::new(None, load, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| {
+                    Navigator::new(
+                        cli,
+                        load,
+                        jiff::tz::TimeZone::UTC,
+                        Vec::new(),
+                        None,
+                        window,
+                        cx,
+                    )
+                })
+            },
         )
     });
     let (win, nav) = cx
@@ -5915,4 +5936,889 @@ fn the_details_pane_fits_the_window_after_the_left_pane_is_dragged_wide(cx: &mut
     );
     assert!(centre >= centre_min - 1., "centre {centre}");
     assert!(left + centre + right <= 1101., "{left} {centre} {right}");
+}
+
+/// Opens the window with a saved profile for the test Mosquitto that has one log rule (on) for
+/// `gl/<id>/#`, with a file in `dir`. It does not connect.
+#[cfg(feature = "broker-tests")]
+fn open_logging(
+    cx: &mut TestAppContext,
+    id: &str,
+    dir: &std::path::Path,
+) -> (VisualTestContext, Entity<Navigator>, Uuid) {
+    use navigator_core::logrule::{LogRule, LogSpec};
+    cx.executor().allow_parking();
+    keyring_core::set_default_store(keyring_core::mock::Store::new().expect("mock keyring"));
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        super::init(cx);
+    });
+    let rule = Uuid::new_v4();
+    let profile = Profile {
+        name: "gui log".into(),
+        host: "localhost".into(),
+        port: 18830,
+        transport: Transport::Tcp,
+        client_id: format!("nav-gui-{}", Uuid::new_v4()),
+        subscriptions: Vec::new(),
+        logs: vec![LogRule::Valid(LogSpec {
+            id: rule,
+            filter: format!("gl/{id}/#"),
+            path: dir.join("a.jsonl"),
+            fields: Default::default(),
+            on: true,
+        })],
+        ..Profile::default()
+    };
+    let mut settings = Settings {
+        last_profile_id: Some(profile.id),
+        profiles: vec![profile],
+        ..Settings::default()
+    };
+    settings.ui.check_updates = false;
+    let (cx, nav) = open_load(
+        cx,
+        Load {
+            settings,
+            notice: None,
+            read_only: false,
+        },
+    );
+    (cx, nav, rule)
+}
+
+#[cfg(feature = "broker-tests")]
+fn received_count(v: &Navigator) -> usize {
+    rows(v)
+        .iter()
+        .filter(|(d, _, _)| *d == Direction::Received)
+        .count()
+}
+
+#[cfg(feature = "broker-tests")]
+fn log_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(dir.join("a.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// A log of the profile writes the messages of the connection to its file with the same time
+/// text as the message list, and turning it off stops the file.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_log_of_the_profile_writes_the_messages_and_off_stops_the_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    let id = rid();
+    let (mut cx, nav, rule) = open_logging(cx, &id, dir.path());
+    let cx = &mut cx;
+    click(cx, "connect");
+    wait(cx, "connection", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+    });
+    subscribe(cx, &nav, &format!("gl/{id}/#"));
+    publish(cx, &format!("gl/{id}/a"), r#"{ "n": 1 }"#, true);
+    wait(cx, "the record", |_| log_lines(dir.path()).len() == 1);
+    let line = log_lines(dir.path()).remove(0);
+    assert_eq!(line["topic"], format!("gl/{id}/a"));
+    assert_eq!(line["payload"], serde_json::json!({"n": 1}));
+    let ts = line["ts"].as_str().expect("ts").to_string();
+    assert_eq!(ts.len(), 29, "{ts}");
+    // Off: the next message is not in the file.
+    nav.update(cx, |v, cx| v.set_log_on(rule, false, cx));
+    wait(cx, "the stop", |cx| {
+        nav.read_with(cx, |v, _| {
+            v.log_snapshot()
+                .logs
+                .get(&rule)
+                .is_some_and(|s| s.state == crate::logwriter::LogState::Stopped)
+        })
+    });
+    publish(cx, &format!("gl/{id}/a"), "two", false);
+    wait(cx, "the second message", |cx| {
+        nav.read_with(cx, |v, _| received_count(v) >= 2)
+    });
+    assert_eq!(log_lines(dir.path()).len(), 1);
+}
+
+/// The palette Quit, the Quit shortcut (the action of the app) and the native close all seal the
+/// writer: the records that the net thread accepted are in the file, and the log is closed.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn quit_and_the_native_close_seal_the_log(cx: &mut TestAppContext) {
+    for mode in 0..3 {
+        let dir = tempfile::tempdir().expect("dir");
+        let id = rid();
+        let (mut cx, nav, rule) = open_logging(cx, &id, dir.path());
+        let cx = &mut cx;
+        click(cx, "connect");
+        wait(cx, "connection", |cx| {
+            nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+        });
+        subscribe(cx, &nav, &format!("gl/{id}/#"));
+        for i in 0..3 {
+            publish(cx, &format!("gl/{id}/q"), &format!("m{i}"), i == 0);
+        }
+        wait(cx, "3 messages", |cx| {
+            nav.read_with(cx, |v, _| received_count(v) >= 3)
+        });
+        match mode {
+            0 => cx.update(|w, cx| nav.update(cx, |v, cx| v.run_cmd(super::Cmd::Quit, w, cx))),
+            // The same handler as `main`. The key reaches it through the `Root` of gpui-kit.
+            1 => {
+                cx.update(|_, cx| {
+                    cx.on_action(|_: &crate::Quit, cx| super::quit_app(cx));
+                });
+                cx.simulate_keystrokes("secondary-q");
+            }
+            _ => assert!(!cx.simulate_close(), "the window stays until gpui quits"),
+        }
+        wait(cx, &format!("the seal (mode {mode})"), |cx| {
+            nav.read_with(cx, |v, _| {
+                v.log_snapshot()
+                    .logs
+                    .get(&rule)
+                    .is_some_and(|s| s.state == crate::logwriter::LogState::Stopped)
+            })
+        });
+        assert_eq!(log_lines(dir.path()).len(), 3);
+    }
+}
+
+/// A switch to another connection closes the logs of the old one first: five open logs do not
+/// block the first retained message of the new connection.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_profile_switch_stops_the_old_logs_before_it_opens_the_new_ones(cx: &mut TestAppContext) {
+    use navigator_core::logrule::{LogRule, LogSpec};
+    let dir = tempfile::tempdir().expect("dir");
+    let id = rid();
+    let filters: Vec<String> = (0..5).map(|i| format!("gs/{id}/a{i}")).collect();
+    let (mut cx, nav) = open_with_rules(cx, &filters, dir.path());
+    let cx = &mut cx;
+    click(cx, "connect");
+    wait(cx, "connection", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+    });
+    let ids: Vec<Uuid> = nav.read_with(cx, |v, _| {
+        v.profile
+            .iter()
+            .flat_map(|p| p.logs.iter())
+            .filter_map(|r| r.spec().map(|s| s.id))
+            .collect()
+    });
+    cx.update(|_, cx| {
+        nav.update(cx, |v, cx| {
+            ids.iter().for_each(|i| v.set_log_on(*i, true, cx))
+        });
+    });
+    wait(cx, "five open logs", |cx| {
+        nav.read_with(cx, |v, _| {
+            v.log_snapshot()
+                .logs
+                .values()
+                .filter(|s| s.state == crate::logwriter::LogState::Writing)
+                .count()
+                == 5
+        })
+    });
+    // A retained message for the second connection.
+    let topic = format!("gs/{id}/b");
+    cx.simulate_keystrokes("secondary-shift-n secondary-a");
+    cx.simulate_input(&topic);
+    cx.simulate_keystrokes("tab secondary-a");
+    cx.simulate_input("kept");
+    click(cx, "retain");
+    click(cx, "send");
+    pass_time(cx, Duration::from_millis(300));
+    let file = dir.path().join("b.jsonl");
+    let other = Profile {
+        name: "other".into(),
+        host: "localhost".into(),
+        port: 18830,
+        transport: Transport::Tcp,
+        client_id: format!("nav-gui-{}", Uuid::new_v4()),
+        subscriptions: vec![(topic.clone(), navigator_core::model::Qos::AtMostOnce)],
+        logs: vec![LogRule::Valid(LogSpec {
+            id: Uuid::new_v4(),
+            filter: topic,
+            path: file.clone(),
+            fields: Default::default(),
+            on: true,
+        })],
+        ..Profile::default()
+    };
+    let other_id = other.id;
+    nav.update(cx, |v, _| v.settings.profiles.push(other));
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.request_switch(other_id, true, w, cx)));
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("enter");
+    settle_dialog(cx);
+    wait(cx, "the new connection", |cx| {
+        nav.read_with(cx, |v, _| {
+            v.status.state == ConnState::Connected
+                && v.profile.as_ref().is_some_and(|p| p.id == other_id)
+        })
+    });
+    wait(
+        cx,
+        "the retained message of the new connection in its file",
+        |_| records(&file).len() == 1,
+    );
+    assert_eq!(records(&file)[0]["payload"], "kept");
+}
+
+/// A log that cannot open turns the rule off and keeps its error on the row.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_failed_open_turns_the_rule_off_and_keeps_the_error(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    // The file path is a folder: the writer cannot open it.
+    std::fs::create_dir(dir.path().join("a.jsonl")).expect("folder");
+    let id = rid();
+    let (mut cx, nav, rule) = open_logging(cx, &id, dir.path());
+    let cx = &mut cx;
+    click(cx, "connect");
+    wait(cx, "the failed open", |cx| {
+        nav.read_with(cx, |v, _| !v.any_log_on())
+    });
+    nav.read_with(cx, |v, _| {
+        let stat = v.log_snapshot().logs.get(&rule).expect("stat");
+        assert!(
+            matches!(&stat.state, crate::logwriter::LogState::Failed(t) if t.contains("folder")),
+            "{stat:?}"
+        );
+    });
+}
+
+/// The failure of an old attempt does not turn off a newer attempt of the rule. This is a
+/// `Navigator` test, not a click test: the old failure has to be in the snapshot while the rule
+/// is on again, and the GUI cannot set that up without a race with the writer.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_failure_of_an_old_attempt_does_not_turn_off_a_newer_attempt(cx: &mut TestAppContext) {
+    use crate::logwriter::{LogStat, LogState};
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut cx, nav, rule) = open_logging(cx, &rid(), dir.path());
+    let cx = &mut cx;
+    let failed = |ticket| LogStat {
+        ticket,
+        state: LogState::Failed("old".into()),
+        records: 0,
+        bytes: 0,
+    };
+    // Not connected: the user turns the rule off and on. The attempt is number 1 or more.
+    nav.update(cx, |v, cx| {
+        v.set_log_on(rule, false, cx);
+        v.set_log_on(rule, true, cx);
+        let current = v.log_attempt[&rule];
+        v.log_snap.logs.insert(rule, failed(current - 1));
+        v.log_reports(cx);
+        assert!(v.any_log_on(), "an old failure turned the new attempt off");
+        // The failure of this attempt turns the rule off.
+        v.log_snap.logs.insert(rule, failed(current));
+        v.log_reports(cx);
+        assert!(!v.any_log_on());
+    });
+}
+
+/// A manual disconnect closes the log files. A moved file does not get the records of the next
+/// connection: the log opens the configured path again.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_manual_disconnect_closes_the_log_and_connect_opens_the_path_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    let id = rid();
+    let (mut cx, nav, _rule) = open_logging(cx, &id, dir.path());
+    let cx = &mut cx;
+    let connect = |cx: &mut VisualTestContext| {
+        click(cx, "connect");
+        wait(cx, "connection", |cx| {
+            nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+        });
+        subscribe(cx, &nav, &format!("gl/{id}/#"));
+    };
+    connect(cx);
+    publish(cx, &format!("gl/{id}/a"), "one", true);
+    wait(cx, "the first record", |_| log_lines(dir.path()).len() == 1);
+    click(cx, "connect");
+    wait(cx, "the disconnect", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
+    });
+    let moved = dir.path().join("old.jsonl");
+    std::fs::rename(dir.path().join("a.jsonl"), &moved).expect("rename");
+    connect(cx);
+    publish(cx, &format!("gl/{id}/a"), "two", false);
+    wait(cx, "the record in the new file", |_| {
+        log_lines(dir.path()).len() == 1
+    });
+    let old = std::fs::read_to_string(&moved).expect("old file");
+    assert_eq!(old.lines().count(), 1, "the moved file got a record");
+}
+
+/// A rule that the user adds to a command line profile stays after a disconnect and a connect.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_command_line_profile_keeps_its_log_rule_across_a_reconnect(cx: &mut TestAppContext) {
+    use navigator_core::logrule::{LogRule, LogSpec};
+    cx.executor().allow_parking();
+    keyring_core::set_default_store(keyring_core::mock::Store::new().expect("mock keyring"));
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        super::init(cx);
+    });
+    let dir = tempfile::tempdir().expect("dir");
+    let id = rid();
+    let rule = Uuid::new_v4();
+    let profile = Profile {
+        name: "cli".into(),
+        host: "localhost".into(),
+        port: 18830,
+        transport: Transport::Tcp,
+        client_id: format!("nav-gui-{}", Uuid::new_v4()),
+        logs: vec![LogRule::Valid(LogSpec {
+            id: rule,
+            filter: format!("gl/{id}/#"),
+            path: dir.path().join("a.jsonl"),
+            fields: Default::default(),
+            on: false,
+        })],
+        ..Profile::default()
+    };
+    let mut settings = Settings::default();
+    settings.ui.check_updates = false;
+    let load = Load {
+        settings,
+        notice: None,
+        read_only: false,
+    };
+    let (mut cx, nav) = open_cli(
+        cx,
+        load,
+        Some(navigator_core::net::ConnectConfig::from(profile)),
+    );
+    let cx = &mut cx;
+    let connected = |cx: &mut VisualTestContext| {
+        wait(cx, "connection", |cx| {
+            nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+        });
+    };
+    connected(cx);
+    nav.update(cx, |v, cx| v.set_log_on(rule, true, cx));
+    click(cx, "connect");
+    wait(cx, "the disconnect", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
+    });
+    click(cx, "connect");
+    connected(cx);
+    subscribe(cx, &nav, &format!("gl/{id}/#"));
+    publish(cx, &format!("gl/{id}/a"), "kept", true);
+    wait(cx, "the record of the second connection", |_| {
+        !log_lines(dir.path()).is_empty()
+    });
+}
+
+// -------------------------------------------------------------------------------------------
+// Message logs: the dialog, the popover and the status bar button
+// -------------------------------------------------------------------------------------------
+
+/// The records of a log file as JSON values.
+#[cfg(feature = "broker-tests")]
+fn records(path: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// The path of the rule with this filter.
+#[cfg(feature = "broker-tests")]
+fn log_path(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+    filter: &str,
+) -> Option<std::path::PathBuf> {
+    use navigator_core::logrule::LogRule;
+    nav.read_with(cx, |v, _| {
+        v.profile.as_ref()?.logs.iter().find_map(|r| match r {
+            LogRule::Valid(s) if s.filter == filter => Some(s.path.clone()),
+            _ => None,
+        })
+    })
+}
+
+#[cfg(feature = "broker-tests")]
+fn log_count(cx: &mut VisualTestContext, nav: &Entity<Navigator>) -> usize {
+    nav.read_with(cx, |v, _| v.profile.as_ref().map_or(0, |p| p.logs.len()))
+}
+
+/// Opens "Log to file…" in the `⋯` menu of the subscription row (Show only, Log to file…).
+#[cfg(feature = "broker-tests")]
+fn log_dialog_from_sub_menu(cx: &mut VisualTestContext, filter: &str) {
+    draw_twice(cx);
+    click(cx, sub_row_menu(filter));
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("log-start").is_some(),
+        "the menu did not open the log dialog"
+    );
+}
+
+/// Presses Enter in the filter field until the dialog starts the log (the prefilled folder and
+/// file name come from a background task).
+#[cfg(feature = "broker-tests")]
+fn start_log_with_enter(cx: &mut VisualTestContext, nav: &Entity<Navigator>, n: usize) {
+    wait(cx, "the started log", |cx| {
+        cx.simulate_keystrokes("enter");
+        log_count(cx, nav) >= n
+    });
+    settle_dialog(cx);
+}
+
+/// A log from the subscription menu: the folder and name are prefilled, Enter starts it, the
+/// file has the record; the popover switch turns it off and on; Turn all off stops it.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_log_starts_from_the_subscription_menu_and_the_popover_switch_controls_it(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().expect("dir");
+    super::logdialog::TEST_BASE.with(|b| *b.borrow_mut() = Some(dir.path().into()));
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let id = rid();
+    let filter = format!("lg/{id}/#");
+    assert!(
+        cx.debug_bounds("logs-button").is_none(),
+        "no log, no button"
+    );
+    subscribe(cx, &nav, &filter);
+    log_dialog_from_sub_menu(cx, &filter);
+    start_log_with_enter(cx, &nav, 1);
+    let path = log_path(cx, &nav, &filter).expect("the rule");
+    assert!(path.starts_with(dir.path()), "{path:?}");
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some(format!("lg-{id}-all.jsonl").as_str())
+    );
+    publish(cx, &format!("lg/{id}/a"), r#"{ "n": 1 }"#, true);
+    wait(cx, "the record", |_| records(&path).len() == 1);
+    assert_eq!(records(&path)[0]["payload"], serde_json::json!({"n": 1}));
+
+    // The status bar button counts the log. The popover has the switch.
+    draw_twice(cx);
+    assert!(cx.debug_bounds("logs-button").is_some());
+    click(cx, "logs-button");
+    cx.run_until_parked();
+    draw_twice(cx);
+    let switch: &'static str = Box::leak(format!("log-switch-{filter}").into_boxed_str());
+    click(cx, switch);
+    wait(cx, "the stop", |cx| {
+        nav.read_with(cx, |v, _| {
+            v.profile
+                .as_ref()
+                .and_then(|p| p.logs.first())
+                .and_then(|r| r.spec())
+                .is_some_and(|s| !s.on)
+        })
+    });
+    publish(cx, &format!("lg/{id}/a"), "two", false);
+    wait(cx, "the second message", |cx| {
+        nav.read_with(cx, |v, _| received_count(v) >= 2)
+    });
+    assert_eq!(records(&path).len(), 1, "an off log wrote");
+
+    // On again, then "Turn all off".
+    draw_twice(cx);
+    // The click on Send in `publish` closed the popover.
+    click(cx, "logs-button");
+    cx.run_until_parked();
+    draw_twice(cx);
+    click(cx, switch);
+    wait(cx, "the log on", |cx| {
+        nav.read_with(cx, |v, _| v.any_log_on())
+    });
+    draw_twice(cx);
+    click(cx, "logs-off-all");
+    wait(cx, "all off", |cx| {
+        nav.read_with(cx, |v, _| !v.any_log_on())
+    });
+}
+
+/// Opens the `⋯` menu of a log row. The pointer goes away from the menu, so that no item is
+/// selected by the pointer: "down" then starts at the first item and "up" at the last.
+#[cfg(feature = "broker-tests")]
+fn open_log_menu(cx: &mut VisualTestContext, filter: &str) {
+    click(cx, Box::leak(format!("log-menu-{filter}").into_boxed_str()));
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_mouse_move(gpui_kit::point(px(2.), px(2.)), None, Modifiers::none());
+    cx.run_until_parked();
+    draw_twice(cx);
+}
+
+/// Clicks a field of the log dialog, replaces its text and waits for the draw.
+#[cfg(feature = "broker-tests")]
+fn type_into(cx: &mut VisualTestContext, selector: &'static str, text: &str) {
+    click(cx, selector);
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input(text);
+    cx.run_until_parked();
+    draw_twice(cx);
+}
+
+/// `open` with these log rules in the saved profile (a path that is not `.../a.jsonl` for each).
+#[cfg(feature = "broker-tests")]
+fn open_with_rules(
+    cx: &mut TestAppContext,
+    filters: &[String],
+    dir: &std::path::Path,
+) -> (VisualTestContext, Entity<Navigator>) {
+    use navigator_core::logrule::{LogRule, LogSpec};
+    cx.executor().allow_parking();
+    keyring_core::set_default_store(keyring_core::mock::Store::new().expect("mock keyring"));
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        super::init(cx);
+    });
+    let profile = Profile {
+        name: "gui log".into(),
+        host: "localhost".into(),
+        port: 18830,
+        transport: Transport::Tcp,
+        client_id: format!("nav-gui-{}", Uuid::new_v4()),
+        subscriptions: Vec::new(),
+        logs: filters
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                LogRule::Valid(LogSpec {
+                    id: Uuid::new_v4(),
+                    filter: f.clone(),
+                    path: dir.join(format!("r{i}.jsonl")),
+                    fields: Default::default(),
+                    on: false,
+                })
+            })
+            .collect(),
+        ..Profile::default()
+    };
+    let mut settings = Settings {
+        last_profile_id: Some(profile.id),
+        profiles: vec![profile],
+        ..Settings::default()
+    };
+    settings.ui.check_updates = false;
+    open_load(
+        cx,
+        Load {
+            settings,
+            notice: None,
+            read_only: false,
+        },
+    )
+}
+
+/// An existing file needs the "Add the records at the end of this file" box. The popover of five
+/// logs has Add off, and Edit works only for a log that is off. Remove asks first. Escape closes
+/// the popover and gives the focus back to the button; the last Remove gives it to the list.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_file_that_exists_needs_the_append_box_and_the_popover_limits_add_edit_and_remove(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().expect("dir");
+    let id = rid();
+    // One saved rule only: the dialog adds the second with an existing file.
+    let filters: Vec<String> = (0..1).map(|i| format!("lg/{id}/{i}")).collect();
+    let (mut cx, nav) = open_with_rules(cx, &filters, dir.path());
+    let cx = &mut cx;
+    click(cx, "connect");
+    wait(cx, "connection", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+    });
+    let old = dir.path().join("old.jsonl");
+    std::fs::write(&old, "{\"old\":1}\n").expect("old file");
+
+    // Palette: Log to file…, an empty filter. The new filter, the folder and an existing file.
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Log to file");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(cx.debug_bounds("log-start").is_some(), "no dialog");
+    let filter = format!("lg/{id}/new/#");
+    cx.simulate_input(&filter);
+    type_into(cx, "log-folder", dir.path().to_str().expect("utf8"));
+    type_into(cx, "log-name", "old.jsonl");
+    wait(cx, "the file check", |cx| {
+        draw_twice(cx);
+        cx.debug_bounds("log-append").is_some()
+    });
+    // Start is off until the box is checked: Enter changes nothing.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        log_count(cx, &nav),
+        1,
+        "Enter started with an existing file"
+    );
+    // The uncovered filter shows its note.
+    assert!(cx.debug_bounds("log-coverage").is_some());
+    click(cx, "log-append");
+    draw_twice(cx);
+    click(cx, "log-start");
+    wait(cx, "the second log", |cx| log_count(cx, &nav) == 2);
+    settle_dialog(cx);
+    assert_eq!(log_path(cx, &nav, &filter), Some(old.clone()));
+    subscribe(cx, &nav, &format!("lg/{id}/new/#"));
+    publish(cx, &format!("lg/{id}/new/x"), "tail", true);
+    wait(cx, "the appended record", |_| records(&old).len() == 2);
+    assert_eq!(records(&old)[0]["old"], 1, "the old line changed");
+
+    // Fill up to five logs by the rules (the popover Add is the entry point).
+    nav.update(cx, |v, cx| {
+        use navigator_core::logrule::{LogRule, LogSpec};
+        for i in 0..3 {
+            let spec = LogSpec {
+                id: Uuid::new_v4(),
+                filter: format!("lg/{id}/f{i}"),
+                path: dir.path().join(format!("f{i}.jsonl")),
+                fields: Default::default(),
+                on: false,
+            };
+            v.profile
+                .as_mut()
+                .expect("profile")
+                .logs
+                .push(LogRule::Valid(spec));
+        }
+        cx.notify();
+    });
+    draw_twice(cx);
+    click(cx, "logs-button");
+    cx.run_until_parked();
+    draw_twice(cx);
+    click(cx, "logs-add");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("log-start").is_none(),
+        "Add opened a dialog at 5 logs"
+    );
+
+    // Escape closes the popover and gives the focus back to the button.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw_twice(cx);
+    let button = nav.read_with(cx, |v, _| v.logs_focus.clone());
+    assert!(
+        cx.update(|w, _| button.is_focused(w)),
+        "Escape did not return the focus to the Logs button"
+    );
+
+    // The log is on (the second one): its Edit… does not open. The first one is off: it does.
+    let on_filter = filter.clone();
+    let off_filter = format!("lg/{id}/0");
+    click(cx, "logs-button");
+    cx.run_until_parked();
+    draw_twice(cx);
+    let menu_of = |f: &str| -> &'static str { Box::leak(format!("log-menu-{f}").into_boxed_str()) };
+    open_log_menu(cx, &on_filter);
+    cx.simulate_keystrokes("down down down down down enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("log-start").is_none(),
+        "Edit opened for a log that is on"
+    );
+    // Whatever the key landed on (Remove asks), Escape cancels it.
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+    assert_eq!(log_count(cx, &nav), 5);
+    click(cx, "logs-button");
+    cx.run_until_parked();
+    draw_twice(cx);
+    if cx.debug_bounds(menu_of(&off_filter)).is_none() {
+        click(cx, "logs-button");
+        cx.run_until_parked();
+        draw_twice(cx);
+    }
+    open_log_menu(cx, &off_filter);
+    cx.simulate_keystrokes("down down down down down enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("log-start").is_some(),
+        "Edit did not open for a log that is off"
+    );
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+
+    // Remove asks. Cancel keeps the rule. Remove removes it, and the file stays.
+    for round in 0..2 {
+        click(cx, "logs-button");
+        cx.run_until_parked();
+        draw_twice(cx);
+        if cx.debug_bounds(menu_of(&off_filter)).is_none() {
+            click(cx, "logs-button");
+            cx.run_until_parked();
+            draw_twice(cx);
+        }
+        open_log_menu(cx, &off_filter);
+        cx.simulate_keystrokes("up enter");
+        cx.run_until_parked();
+        draw_twice(cx);
+        assert!(
+            cx.update(|w, cx| w.has_active_dialog(cx)),
+            "Remove did not ask"
+        );
+        if round == 0 {
+            cx.simulate_keystrokes("escape");
+            settle_dialog(cx);
+            assert_eq!(log_count(cx, &nav), 5, "Cancel removed the log");
+        } else {
+            cx.simulate_keystrokes("tab");
+            press(cx, "enter");
+            settle_dialog(cx);
+            assert_eq!(log_count(cx, &nav), 4, "Remove did not remove the log");
+        }
+    }
+    assert!(old.exists(), "Remove deleted the file");
+}
+
+/// "Also subscribe to this filter" adds the subscription after the log is on, so that the
+/// retained message of the new subscription is in the file. A connection with no log has no
+/// button. The last Remove sends the focus to the message list.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn also_subscribe_adds_the_subscription_and_the_retained_message_reaches_the_file(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let id = rid();
+    let topic = format!("lg/{id}/ret");
+    // A retained message that the app does not subscribe to yet.
+    cx.simulate_keystrokes("secondary-shift-n");
+    click(cx, "retain");
+    compose_in_open_composer(cx, &topic, "kept", true);
+    click(cx, "send");
+    wait(cx, "the sent row", |cx| {
+        nav.read_with(cx, |v, _| {
+            rows(v).contains(&(Direction::Sent, topic.clone(), "kept".into()))
+        })
+    });
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Log to file");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_input(&topic);
+    type_into(cx, "log-folder", dir.path().to_str().expect("utf8"));
+    type_into(cx, "log-name", "ret.jsonl");
+    wait(cx, "the subscribe box", |cx| {
+        draw_twice(cx);
+        cx.debug_bounds("log-subscribe").is_some()
+    });
+    click(cx, "log-subscribe");
+    draw_twice(cx);
+    wait(cx, "the start", |cx| {
+        click(cx, "log-start");
+        log_count(cx, &nav) == 1
+    });
+    settle_dialog(cx);
+    let path = dir.path().join("ret.jsonl");
+    wait(cx, "the retained record", |_| records(&path).len() == 1);
+    assert_eq!(records(&path)[0]["payload"], "kept");
+    assert!(
+        nav.read_with(cx, |v, _| v.subs.contains(&topic)),
+        "no subscription"
+    );
+
+    // Clear the retained message again.
+    publish(cx, &topic, "", false);
+
+    // Remove the only log: the button goes away and the focus goes to the message list.
+    draw_twice(cx);
+    click(cx, "logs-button");
+    cx.run_until_parked();
+    draw_twice(cx);
+    open_log_menu(cx, &topic);
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("tab");
+    press(cx, "enter");
+    settle_dialog(cx);
+    assert_eq!(log_count(cx, &nav), 0);
+    assert!(
+        cx.debug_bounds("logs-button").is_none(),
+        "the button stays without a log"
+    );
+    let list = nav.read_with(cx, |v, _| v.list_focus.clone());
+    assert!(
+        cx.update(|w, _| list.is_focused(w)),
+        "the focus is not on the message list"
+    );
+}
+
+/// "Log to file…" in the Details `⋯` menu of a parent topic logs `topic/#`: the topic itself and
+/// its subtopic reach the file. The palette "Logs: Turn all off" stops the log.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn log_to_file_from_the_details_menu_of_a_parent_topic_logs_the_topic_and_its_child(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().expect("dir");
+    super::logdialog::TEST_BASE.with(|b| *b.borrow_mut() = Some(dir.path().into()));
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let root = format!("lgd{}", rid());
+    subscribe(cx, &nav, &format!("{root}/#"));
+    tree_view(cx, &nav);
+    show_details(cx, &nav, true);
+    publish(cx, &format!("{root}/a/b"), "child", true);
+    wait(cx, "the child", |cx| {
+        nav.read_with(cx, |v, _| v.store.find(&root).is_some())
+    });
+    draw_twice(cx);
+    let at = row_center(cx, &nav, &root);
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    draw_twice(cx);
+    click(cx, "details-more");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_mouse_move(gpui_kit::point(px(2.), px(2.)), None, Modifiers::none());
+    cx.run_until_parked();
+    draw_twice(cx);
+    // Copy topic, (Copy payload: a parent has no payload), Publish to this topic, Log to file…
+    cx.simulate_keystrokes("down down down enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(cx.debug_bounds("log-start").is_some(), "no dialog");
+    start_log_with_enter(cx, &nav, 1);
+    let filter = format!("{root}/#");
+    let path = log_path(cx, &nav, &filter).expect("the rule is for topic/#");
+    publish(cx, &root, "parent", false);
+    publish(cx, &format!("{root}/c"), "child2", false);
+    wait(cx, "the two records", |_| records(&path).len() == 2);
+
+    // The palette stops it.
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Logs: Turn all off");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    wait(cx, "all off", |cx| {
+        nav.read_with(cx, |v, _| !v.any_log_on())
+    });
 }
