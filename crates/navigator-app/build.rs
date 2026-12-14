@@ -1,7 +1,7 @@
 //! Windows: embeds the app icon and the version information in `mqtt-navigator.exe`.
 //!
 //! gpui loads the window and taskbar icon from the icon resource with ID 1 of the exe
-//! (`LoadImageW` in gpui-pre-windows). Explorer and the shortcuts use the same icon.
+//! (`LoadImageW` in gpui_platform_windows). Explorer and the shortcuts use the same icon.
 //! Other platforms: this script does nothing.
 
 fn main() {
