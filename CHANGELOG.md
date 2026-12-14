@@ -8,8 +8,9 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 - The app uses gpui-kit 1.0.0 on the official GPUI 0.3.0.
 - A multi-line paste into a one-line field (topic, filter, connection fields) puts a space at each line break. A pasted "a/b⏎c" becomes the topic "a/b c".
-- Topics, filters, Will topics and response topics with characters that Unicode 17 or 18 added are refused. The Unicode tables are 16.0, the version that GPUI uses.
-- Accessibility names: more buttons, tabs and lists have names.
+- The app refuses topics, filters, Will topics and response topics that have characters which Unicode 17 or 18 added. The Unicode tables are 16.0, the version that GPUI uses.
+- Accessibility: tabs report their position and count. The **Settings**, **Clear** and connection buttons have names. The items of a Select have names.
+- The JSON indent guides in the details pane draw correctly (upstream fix in gpui-kit 1.0).
 
 ## [0.2.12] - 2026-12-12
 
