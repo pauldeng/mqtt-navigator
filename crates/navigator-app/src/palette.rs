@@ -67,6 +67,11 @@ pub enum Cmd {
     ScheduleResumeAll,
     /// Asks, and then removes all scheduled jobs.
     ScheduleRemoveAll,
+    /// Opens the "Log to file" dialog with an empty filter.
+    LogAdd,
+    /// Opens the Logs popover.
+    LogsShow,
+    LogsOffAll,
     CloseComposer,
     /// The subscription in "Show only" (see `Facts::sub_qos`).
     SubQos(Qos),
@@ -158,6 +163,10 @@ pub struct Facts {
     /// A scheduled job is Paused.
     pub jobs_paused: bool,
     pub jobs_any: bool,
+    /// The connection has at least one log rule.
+    pub logs_any: bool,
+    /// At least one log of the connection is on.
+    pub logs_on: bool,
 }
 
 /// One row of the table.
@@ -677,6 +686,11 @@ pub static COMMANDS: &[Entry] = &[
         Cmd::ScheduleRemoveAll,
         |f| f.jobs_any,
     ),
+    e("log-add", "Log to file…", Cmd::LogAdd, |f| f.has_profile),
+    e("logs-show", "Logs: Show", Cmd::LogsShow, |f| f.logs_any),
+    e("logs-off-all", "Logs: Turn all off", Cmd::LogsOffAll, |f| {
+        f.logs_on
+    }),
     e(
         "close-composer",
         "Close the composer",

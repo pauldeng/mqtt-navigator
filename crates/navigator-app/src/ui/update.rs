@@ -132,11 +132,11 @@ impl Navigator {
             .detach();
     }
 
-    /// "Restart to update": quit now. The quit handler starts the app again.
+    /// "Restart to update": the shutdown path starts the app again, then quits.
     fn restart_to_update(&mut self, cx: &mut Context<Self>) {
         if let Some(Badge::Ready { install, .. }) = &self.update.badge {
             self.update.restart = Some(install.clone());
-            cx.quit();
+            self.begin_quit(cx);
         }
     }
 

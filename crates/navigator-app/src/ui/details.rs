@@ -145,7 +145,7 @@ pub(super) struct Inspector {
     topic_view: Entity<InputState>,
     topic_text: String,
     /// The escaped metadata line of the Message tab, for the message of this identity.
-    meta: Option<(DetailKey, i32, SharedString)>,
+    meta: Option<(DetailKey, SharedString)>,
     /// The last `Navigator::selection` that the pane saw: a new one drops the History pick.
     selection: u64,
     /// The Properties section of the Message tab is open (collapsed by default).
@@ -293,7 +293,7 @@ struct Inputs {
     /// The details are in the sheet of a narrow window.
     sheet: bool,
     expanded: bool,
-    utc: i32,
+    tz: TimeZone,
     /// The result of the selected sent message.
     sent: Option<(String, bool)>,
     /// Identity and size of the base of the Message tab (selection or latest value).
@@ -445,7 +445,7 @@ impl Navigator {
             retained: self.has_retained() && self.connected(),
             sheet: self.narrow,
             expanded: self.expanded,
-            utc: self.utc_offset,
+            tz: self.tz.clone(),
             sent: self
                 .sent_status(pick)
                 .map(|st| (format!("Result: {}", status_text(&st)), status_failed(&st))),
@@ -491,7 +491,6 @@ impl Navigator {
             self.connected(),
             self.narrow,
             self.expanded,
-            self.utc_offset,
             self.rem.to_bits(),
             theme.theme_name(),
         )
@@ -551,6 +550,8 @@ impl Navigator {
             check_updates: self.settings.ui.check_updates,
             sub_qos: self.show_only_sub().map(|s| s.qos),
             composer_open: self.comp.read(cx).vis.open,
+            logs_any: self.any_log(),
+            logs_on: self.any_log_on(),
             sub_removing: self
                 .show_only_sub()
                 .is_some_and(|s| s.state.removal_accepted()),
@@ -1399,11 +1400,11 @@ impl DetailsPane {
         let result = inputs.sent.clone();
         // One text for one message: the pane draws again for a click, with the same message.
         let meta = match &self.insp.meta {
-            Some((key, utc, text)) if *key == s.key && *utc == inputs.utc => text.clone(),
+            Some((key, text)) if *key == s.key => text.clone(),
             _ => {
                 let text = SharedString::from(format!(
                     "{} · {}",
-                    format_time(m.received_at, inputs.utc, true),
+                    format_time(m.received_at, &inputs.tz, true),
                     meta_line(
                         m.qos,
                         m.retain,
@@ -1412,7 +1413,7 @@ impl DetailsPane {
                         m.truncated
                     ),
                 ));
-                self.insp.meta = Some((s.key, inputs.utc, text.clone()));
+                self.insp.meta = Some((s.key, text.clone()));
                 text
             }
         };
@@ -1491,7 +1492,7 @@ impl DetailsPane {
         // Its History copy can be shorter (the store cuts it).
         let (base_seq, base_len) = (inputs.base_seq, inputs.base_len);
         let earlier = self.insp.hist_pick.as_ref().and_then(|(q, p)| {
-            let at = format_time(p.received_at, inputs.utc, false);
+            let at = format_time(p.received_at, &inputs.tz, false);
             if *q == base_seq {
                 return (p.payload.len() != base_len).then(|| format!("Shortened copy from {at}"));
             }
@@ -1698,7 +1699,7 @@ impl DetailsPane {
                         let theme = cx.theme().clone();
                         let picked = v.insp.hist_pick.as_ref().map(|(q, _)| *q);
                         let cursor = v.insp.hist_cursor;
-                        let (utc, rows): (i32, Vec<_>) = v
+                        let (utc, rows): (TimeZone, Vec<_>) = v
                             .nav
                             .read_with(cx, |n, _| {
                                 let rows = n
@@ -1716,13 +1717,14 @@ impl DetailsPane {
                                         )
                                     })
                                     .collect();
-                                (n.utc_offset, rows)
+                                (n.tz.clone(), rows)
                             })
-                            .unwrap_or_default();
+                            .unwrap_or_else(|_| (TimeZone::UTC, Vec::new()));
                         rows.into_iter()
                             .map(|(seq, at, size, qos, text)| {
                                 v.history_row(
-                                    seq, at, size, qos, text, node, picked, cursor, utc, &theme, cx,
+                                    seq, at, size, qos, text, node, picked, cursor, &utc, &theme,
+                                    cx,
                                 )
                             })
                             .collect()
@@ -1750,7 +1752,7 @@ impl DetailsPane {
         node: NodeId,
         picked: Option<u64>,
         cursor: Option<u64>,
-        utc: i32,
+        utc: &TimeZone,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1954,6 +1956,14 @@ impl DetailsPane {
                     .item(
                         item("Publish to this topic", |v, w, cx| {
                             v.publish_to_topic(w, cx)
+                        })
+                        .disabled(!has_topic),
+                    )
+                    .item(
+                        item("Log to file…", |_, w, cx| {
+                            // The menu closes first and gives the focus to its button. The
+                            // dialog then gives it back there.
+                            cx.defer_in(w, |v, w, cx| v.log_selected_topic(w, cx));
                         })
                         .disabled(!has_topic),
                     );

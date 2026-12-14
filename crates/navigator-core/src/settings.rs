@@ -214,8 +214,13 @@ fn v1_to_v2(value: &mut serde_json::Value) {
     }
 }
 
-fn parse(text: &str) -> Result<Result<Settings, u32>, serde_json::Error> {
-    let mut value: serde_json::Value = serde_json::from_str(text)?;
+/// The settings, and the number of log rules that were ignored (more than 5 for a profile).
+type Parsed = (Settings, usize);
+
+fn parse(text: &str) -> Result<Result<Parsed, u32>, serde_json::Error> {
+    // The log rules are cut out first and decoded alone, so a bad rule cannot fail the file.
+    let (text, logs) = crate::logrule::split_logs(text);
+    let mut value: serde_json::Value = serde_json::from_str(&text)?;
     let version = value
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
@@ -229,7 +234,15 @@ fn parse(text: &str) -> Result<Result<Settings, u32>, serde_json::Error> {
     }
     let mut settings: Settings = serde_json::from_value(value)?;
     settings.schema_version = CURRENT_SCHEMA;
-    Ok(Ok(settings))
+    let mut ignored = 0;
+    for (index, raw) in logs {
+        if let Some(p) = settings.profiles.get_mut(index) {
+            let (rules, more) = crate::logrule::decode_logs(&raw);
+            p.logs = rules;
+            ignored += more;
+        }
+    }
+    Ok(Ok((settings, ignored)))
 }
 
 fn fallback(notice: String, read_only: bool) -> Load {
@@ -265,9 +278,9 @@ pub fn load(path: &Path) -> Load {
         }
     };
     match parse(&text) {
-        Ok(Ok(settings)) => Load {
+        Ok(Ok((settings, ignored))) => Load {
             settings,
-            notice: None,
+            notice: (ignored > 0).then(|| format!("{ignored} more log rules were ignored.")),
             read_only: false,
         },
         Ok(Err(version)) => fallback(
@@ -600,6 +613,42 @@ mod tests {
         // An older file has no field.
         fs::write(&path, r#"{"ui":{}}"#).expect("write");
         assert_eq!(load(&path).settings.ui.reorder_ms, 2000);
+    }
+
+    #[test]
+    fn a_bad_log_rule_never_breaks_the_file_and_a_good_one_survives_save_and_load() {
+        use crate::logrule::LogRule;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("settings.json");
+        let id = uuid::Uuid::from_u128(5);
+        // The path is absolute on every system, and JSON escapes it.
+        let file = serde_json::to_string(&dir.path().join("a.jsonl")).expect("json");
+        let good = format!(r#"{{"id":"{id}","filter":"a/#","path":{file},"on":true}}"#);
+        // `"logs":null` is an empty list: it holds no rule to keep.
+        let text = format!(
+            r#"{{"schema_version":2,"profiles":[{{"name":"p","logs":[{good},{{"id":1e400}},{{"id":"x"}}]}},{{"name":"q"}},{{"name":"r","logs":null}}]}}"#
+        );
+        fs::write(&path, text).expect("write");
+        let l = load(&path);
+        assert_eq!((l.notice.clone(), l.read_only), (None, false));
+        let p = &l.settings.profiles[0];
+        assert_eq!(p.name, "p");
+        assert_eq!(p.logs.len(), 3);
+        assert!(p.logs[0].spec().is_some_and(|s| s.id == id && s.on));
+        assert!(matches!(p.logs[1], LogRule::Invalid { .. }));
+        assert!(l.settings.profiles[1].logs.is_empty());
+        assert!(l.settings.profiles[2].logs.is_empty());
+        save_atomic(&path, &l.settings).expect("save");
+        let again = load(&path);
+        assert_eq!(again.settings, l.settings);
+        // A profile without rules writes no `logs` key.
+        assert_eq!(
+            fs::read_to_string(&path)
+                .expect("read")
+                .matches("\"logs\"")
+                .count(),
+            1
+        );
     }
 
     #[test]

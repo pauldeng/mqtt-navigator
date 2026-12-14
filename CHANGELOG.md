@@ -4,6 +4,10 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- Message logs: write the messages of a topic filter to a JSON Lines file (up to 5 logs for each connection). Start a log from a subscription, the details pane or the command palette. The **Logs** button in the status bar shows them.
+
 ### Changed
 
 - The app uses gpui-kit 1.0.0 on the official GPUI 0.3.0.

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::logrule::LogRule;
 use crate::model::Qos;
 use crate::net::{ConnectConfig, Protocol};
 use crate::topic;
@@ -159,6 +160,19 @@ pub struct Profile {
     /// and gives them back at the next start, so a removal is not lost across a restart. It is
     /// state, not a setting: an export and an import leave it out.
     pub session_filters: Vec<String>,
+    /// The message logs of this connection (at most 5). The settings loader reads them (see
+    /// `settings::load`). A normal decode and an import ignore this field: the rules hold local
+    /// paths, so an export leaves them out.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "ignore_logs"
+    )]
+    pub logs: Vec<LogRule>,
+}
+
+fn ignore_logs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<LogRule>, D::Error> {
+    serde::de::IgnoredAny::deserialize(d)?;
+    Ok(Vec::new())
 }
 
 fn protocol_of_old_files() -> Protocol {
@@ -215,6 +229,7 @@ impl Profile {
             subscriptions: vec![("#".into(), Qos::AtMostOnce)],
             subscription_options: BTreeMap::new(),
             session_filters: Vec::new(),
+            logs: Vec::new(),
         }
     }
 
@@ -389,6 +404,7 @@ pub fn export_profiles(profiles: &[Profile]) -> String {
         .iter()
         .map(|p| Profile {
             session_filters: Vec::new(),
+            logs: Vec::new(),
             ..p.clone()
         })
         .collect();
@@ -653,6 +669,25 @@ mod tests {
         let again = import_profiles(&json, &all).expect("again");
         assert_eq!(again[0].name, "Site (3)");
         assert_eq!(again[1].name, "Other (2)");
+    }
+
+    #[test]
+    fn export_leaves_out_the_logs_and_import_ignores_them() {
+        use crate::logrule::{LogRule, LogSpec};
+        let mut a = named("A");
+        a.logs = vec![LogRule::Valid(LogSpec {
+            id: Uuid::new_v4(),
+            filter: "a/#".into(),
+            path: "/home/secret/a.jsonl".into(),
+            fields: Default::default(),
+            on: true,
+        })];
+        let json = export_profiles(&[a]);
+        assert!(!json.contains("secret") && !json.contains("logs"));
+        // A file that has logs (also a number that is out of range) still imports, without them.
+        let doc = r#"{"format":"mqtt-navigator-profiles","version":1,"profiles":[{"name":"B","logs":[{"x":1e400}]}]}"#;
+        let got = import_profiles(doc, &[]);
+        assert!(got.is_ok_and(|p| p[0].logs.is_empty()), "{doc}");
     }
 
     #[test]

@@ -4,6 +4,9 @@
 mod commands;
 mod compose;
 mod details;
+mod logdialog;
+mod logs;
+pub(crate) use logs::quit_app;
 mod profiles;
 mod schedule;
 mod step;
@@ -38,6 +41,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use jiff::tz::TimeZone;
 use navigator_core::Qos;
 use navigator_core::decode::preview;
 use navigator_core::net::{
@@ -1033,8 +1037,25 @@ pub struct Navigator {
     tree_reveal: Option<TreeReveal>,
     /// The Sort button of the Tree header. Escape in its menu returns the focus here.
     sort_focus: FocusHandle,
-    /// Local time zone offset in seconds. It is read once in the background.
-    utc_offset: i32,
+    /// The message log writer (see `logs.rs`).
+    logs: crate::logwriter::LogWriter,
+    /// The last snapshot of the writer.
+    log_snap: crate::logwriter::Snapshot,
+    /// The opens that the writer has not answered yet, and the last ticket (see `logs.rs`).
+    log_pending: HashMap<Uuid, logs::LogPending>,
+    log_ticket: u64,
+    /// The number of the last attempt of each rule (each time it is turned on). A failure counts
+    /// only for the attempt that made it.
+    log_attempt: HashMap<Uuid, u64>,
+    /// The Logs popover is open, and the status bar button that Escape gives the focus to.
+    logs_open: bool,
+    logs_focus: FocusHandle,
+    /// The focus of the open popover (Escape in it goes to `logs_focus`).
+    logs_pop_focus: FocusHandle,
+    /// The shutdown path has started (see `begin_quit`).
+    quit_started: bool,
+    /// The time zone of the PC. It is read once in the background, before the window opens.
+    tz: TimeZone,
     root_focus: FocusHandle,
     /// A dialog was open in the last frame, and the wait after a dialog close that ends with the
     /// root taking the focus when no control has it (see `render`).
@@ -1135,6 +1156,8 @@ pub struct Navigator {
     clear_seq: u64,
     /// The net drop counter at the last "Clear". The screen shows the drops since then.
     drops_base: u64,
+    /// The log queue drop counter at the start of the current connection.
+    log_drops_base: u64,
     /// Start of the last allocation. `allocate` uses it to keep one frame budget for the loop and
     /// the frame callbacks.
     last_alloc: Option<Instant>,
@@ -1192,6 +1215,9 @@ impl Navigator {
     pub fn new(
         cli: Option<ConnectConfig>,
         load: Load,
+        tz: TimeZone,
+        protected: Vec<std::path::PathBuf>,
+        settings_path: Option<std::path::PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1210,6 +1236,7 @@ impl Navigator {
             c.profile
         });
         let mut net = Net::start(NetLimits::default());
+        let logs = logs::start_writer(&mut net, tz.clone(), protected, window, cx);
         let incoming = std::mem::replace(&mut net.incoming, tokio_channel_placeholder());
         let events = std::mem::replace(&mut net.events, tokio_channel_placeholder());
         let status_rx = net.status.clone();
@@ -1300,25 +1327,21 @@ impl Navigator {
         Self::spawn_ingest(incoming.clone(), kick_rx, cx);
         Self::spawn_events(events, drained, cx);
         Self::spawn_status(status_rx, cx);
-        // The time zone file is read off the UI thread.
-        cx.spawn(async move |this, cx| {
-            let offset = cx
-                .background_executor()
-                .spawn(async { jiff::ZonedDateTime::now().offset().seconds() })
-                .await;
-            this.update(cx, |v, cx| {
-                v.utc_offset = offset;
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        // The native close (the window manager, Alt+F4, the Windows and macOS buttons) takes
+        // the shutdown path too. The window closes when gpui quits.
+        {
+            let weak = cx.weak_entity();
+            window.on_window_should_close(cx, move |_, cx| {
+                weak.update(cx, |v, cx| v.begin_quit(cx)).ok();
+                false
+            });
+        }
         let root_focus = cx.focus_handle();
         root_focus.focus(window, cx);
 
         let subs = Subs::of_profile(profile.as_ref());
         let (writer_errors, writer_errors_rx) = tokio::sync::mpsc::channel(4);
-        let writer = crate::persist::settings_path().map(|p| Writer::start(p, writer_errors));
+        let writer = settings_path.map(|p| Writer::start(p, writer_errors));
         let list_focus = cx.focus_handle().tab_stop(true);
         let comp = {
             let nav = cx.weak_entity();
@@ -1379,7 +1402,16 @@ impl Navigator {
             tree_paint: None,
             tree_reveal: None,
             sort_focus: cx.focus_handle(),
-            utc_offset: 0,
+            tz,
+            logs,
+            log_snap: crate::logwriter::Snapshot::default(),
+            log_pending: HashMap::new(),
+            log_ticket: 0,
+            log_attempt: HashMap::new(),
+            logs_open: false,
+            logs_focus: cx.focus_handle(),
+            logs_pop_focus: cx.focus_handle(),
+            quit_started: false,
             root_focus,
             dialog_open: false,
             root_focus_task: None,
@@ -1437,6 +1469,7 @@ impl Navigator {
             held: None,
             clear_seq: 0,
             drops_base: 0,
+            log_drops_base: 0,
             last_alloc: None,
             last_frame: None,
             armed: false,
@@ -1461,31 +1494,23 @@ impl Navigator {
                 comp_inputs,
                 sub_events,
                 filter_events,
-                // On quit, the settings writer saves a pending change at once.
+                // A quit that the system starts (the shutdown path did not run): seal the log
+                // writer and save the settings. gpui gives 200 ms to all handlers together.
                 cx.on_app_quit(|v: &mut Self, cx| {
+                    let seal = v.quit_handler_seal();
                     // A resize that waits for its timer is saved too.
                     if v.resize_save.take().is_some() {
                         v.persist();
                     }
                     let net = v.net.shutdown();
                     let flush = v.writer.as_ref().map(Writer::flush);
-                    let restart = v.update.restart.take();
-                    let background = cx.background_executor().clone();
+                    let _ = cx;
                     async move {
+                        if let Some(seal) = seal {
+                            let _ = seal.await;
+                        }
                         if let Some(flush) = flush {
                             let _ = flush.await;
-                        }
-                        // "Restart to update": the new process applies the update at its
-                        // start and runs the new version. This comes after the save and before the slow net stop.
-                        if let Some(install) = restart {
-                            background
-                                .spawn(async move {
-                                    let args = std::env::args_os().skip(1);
-                                    if let Err(e) = navigator_update::restart(&install, args) {
-                                        tracing::warn!(error = %e, "Cannot start the app again");
-                                    }
-                                })
-                                .await;
                         }
                         net.await
                     }
@@ -1518,6 +1543,9 @@ impl Navigator {
     /// Cancels the connection. From now on no data of it is accepted (see [`GenGate`]).
     fn cancel_connection(&mut self, cx: &mut Context<Self>) {
         self.net.disconnect();
+        // A manual disconnect or reconnect closes the log files. A rule keeps its on state, and
+        // the next Connect opens the path again.
+        self.stop_logs();
         self.sched_block(cx);
         self.gate.clear();
         // The gate drops the later statuses of the old connection. Its last status must not
@@ -1543,6 +1571,7 @@ impl Navigator {
             .cloned()
             .unwrap_or_default();
         let owner = profile.id;
+        let logs = profile.logs.clone();
         let config = ConnectConfig {
             session_filters: profile.session_filters.clone(),
             password: secrets.password,
@@ -1555,8 +1584,14 @@ impl Navigator {
         self.details.clear();
         self.conn_protocol = config.protocol;
         tracing::info!(url = %self.url(), "Connect");
-        match self.net.connect(config) {
-            Ok(generation) => {
+        // The logs open and the feed turns on before the connect goes out, so the first message
+        // of the session is in the file. The generation binds them to this connection.
+        let generation = self.net.new_generation();
+        self.log_drops_base = self.logs.queue_state().0;
+        self.log_snap.drops = 0;
+        self.start_logs(&logs, generation);
+        match self.net.connect_as(config, generation) {
+            Ok(()) => {
                 self.gate.begin(generation);
                 self.connect_owners.push((generation, owner));
                 let extra = self.connect_owners.len().saturating_sub(16);
@@ -1566,7 +1601,10 @@ impl Navigator {
                 Ok(())
             }
             // ponytail: the command queue (64) is full only under extreme UI spam.
-            Err(e) => Err(send_error_text(e).into()),
+            Err(e) => {
+                self.stop_logs();
+                Err(send_error_text(e).into())
+            }
         }
     }
 
@@ -2501,6 +2539,11 @@ impl Navigator {
                             v.subs.connection_reset();
                             v.details.clear();
                         }
+                        // No automatic retry follows: close the logs. The saved switches stay,
+                        // and the next Connect opens the paths again.
+                        if matches!(status.state, ConnState::Failed(_) | ConnState::Disconnected) {
+                            v.stop_logs();
+                        }
                         v.status = status;
                         v.sched_connection(cx);
                         cx.notify();
@@ -2523,6 +2566,7 @@ impl Navigator {
         // "Cancel" while a Connect has no status yet: the net thread may not have read it.
         if self.gate.outstanding(self.status.generation) {
             self.net.disconnect();
+            self.stop_logs();
             self.sched_block(cx);
             self.gate.clear();
             self.status = Status::default();
@@ -2532,6 +2576,7 @@ impl Navigator {
         match self.status.state {
             ConnState::Connected | ConnState::Connecting | ConnState::Reconnecting { .. } => {
                 self.net.disconnect();
+                self.stop_logs();
                 self.sched_block(cx);
             }
             ConnState::Disconnecting => {}
@@ -2842,62 +2887,64 @@ impl Navigator {
             ConnState::Connecting | ConnState::Reconnecting { .. } => "Cancel",
             _ => "Connect",
         };
-        TitleBar::new().child(
-            h_flex()
-                .w_full()
-                .pr_2()
-                .gap_3()
-                .child(caption_control(menu_button))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .min_w_0()
-                        .child(div().size_2().flex_none().rounded_full().bg(dot))
-                        .child(
-                            div()
-                                .text_sm()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(self.state_text()),
-                        )
-                        .when_some(reason, |d, why| {
-                            d.child(
+        TitleBar::new()
+            .on_close_window(cx.listener(|v, _, _, cx| v.begin_quit(cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .pr_2()
+                    .gap_3()
+                    .child(caption_control(menu_button))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .child(div().size_2().flex_none().rounded_full().bg(dot))
+                            .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .max_w(ui(360.))
+                                    .text_sm()
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(why),
+                                    .child(self.state_text()),
                             )
-                        }),
-                )
-                .child(div().flex_1())
-                .children(self.render_update_badge(cx).map(caption_control))
-                .child(caption_control(self.render_settings_menu(cx)))
-                .when(self.profile.is_some(), |d| {
-                    d.child(caption_control(
-                        Button::new("connect")
-                            .debug_selector(|| "connect".into())
-                            .small()
-                            .primary()
-                            .label(if self.status.state == ConnState::Disconnecting {
-                                "Disconnecting…"
-                            } else {
-                                label
-                            })
-                            .tooltip(self.primary_tooltip(label))
-                            .track_focus(&self.connect_focus)
-                            .disabled(self.status.state == ConnState::Disconnecting)
-                            .on_click(
-                                cx.listener(|v, _, window, cx| v.toggle_connection(window, cx)),
-                            ),
-                    ))
-                }),
-        )
+                            .when_some(reason, |d, why| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .max_w(ui(360.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(why),
+                                )
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .children(self.render_update_badge(cx).map(caption_control))
+                    .child(caption_control(self.render_settings_menu(cx)))
+                    .when(self.profile.is_some(), |d| {
+                        d.child(caption_control(
+                            Button::new("connect")
+                                .debug_selector(|| "connect".into())
+                                .small()
+                                .primary()
+                                .label(if self.status.state == ConnState::Disconnecting {
+                                    "Disconnecting…"
+                                } else {
+                                    label
+                                })
+                                .tooltip(self.primary_tooltip(label))
+                                .track_focus(&self.connect_focus)
+                                .disabled(self.status.state == ConnState::Disconnecting)
+                                .on_click(
+                                    cx.listener(|v, _, window, cx| v.toggle_connection(window, cx)),
+                                ),
+                        ))
+                    }),
+            )
     }
 
     /// "Connect to lab (mqtt://localhost:18830)".
@@ -4250,7 +4297,7 @@ impl Navigator {
                             .font_family(mono.clone())
                             .text_xs()
                             .text_color(muted)
-                            .child(format_time(time, self.utc_offset, true)),
+                            .child(format_time(time, &self.tz, true)),
                     );
                 let content = v_flex()
                     .flex_1()
@@ -4293,10 +4340,7 @@ impl Navigator {
                 .border_color(theme.border)
                 .text_xs()
                 .text_color(muted)
-                .child(format!(
-                    "Reconnected {}",
-                    format_time(at, self.utc_offset, false)
-                ))
+                .child(format!("Reconnected {}", format_time(at, &self.tz, false)))
                 .into_any_element(),
             RowData::Removed(id) => h_flex()
                 .id(("msg", id.0 as usize))
@@ -4831,6 +4875,7 @@ impl Navigator {
                     )
                 })
                 .children(self.sched_status_button(cx))
+                .children(self.logs_button(cx))
                 .child(details_button),
         )
     }
@@ -5193,6 +5238,13 @@ fn sub_menu_items(
     let retry_remove = matches!(state, SubState::RemoveFailed(_) | SubState::NotRemoved(_));
     let mut menu =
         menu.item(item("Show only", |v, f, _, cx| v.toggle_show_only(f, cx)).checked(active));
+    menu = menu.item(item("Log to file…", |_, f, w, cx| {
+        let f = f.to_string();
+        // The menu closes first and gives the focus to the list. The dialog then gives it back.
+        cx.defer_in(w, move |v, w, cx| {
+            v.open_log_dialog(logdialog::LogForm::new(inner_filter(&f)), w, cx)
+        });
+    }));
     menu = menu.separator();
     menu = menu.item(
         item("QoS 0", |v, f, _, cx| v.set_sub_qos(f, Qos::AtMostOnce, cx))
@@ -5226,6 +5278,17 @@ fn sub_menu_items(
             .danger()
             .disabled(removing),
     )
+}
+
+/// The filter of a subscription row: the inner filter of `$share/<group>/<filter>`.
+fn inner_filter(filter: &str) -> String {
+    match filter
+        .strip_prefix("$share/")
+        .and_then(|r| r.split_once('/'))
+    {
+        Some((_, inner)) => inner.to_string(),
+        None => filter.to_string(),
+    }
 }
 
 /// A stable number for the element id of a tree row. `NodeId` keeps its fields private, and the

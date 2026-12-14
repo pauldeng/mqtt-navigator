@@ -89,7 +89,7 @@ jobs:
         env:
           LOAD_WARMUP_SECS: 10
           LOAD_SECS: 30
-        run: cargo test --release -p navigator-core --features broker-tests --test load_ci -- --ignored --nocapture
+        run: cargo test --release -p navigator-core --features broker-tests --test load_ci -- --ignored --nocapture ten_thousand_messages_per_second_through_net_and_store --exact
       - name: Stop the broker
         if: always()
         run: tests/broker/down.sh

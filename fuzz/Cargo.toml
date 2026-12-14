@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 navigator-core = { path = "../crates/navigator-core" }
+serde_json = "1"
 
 [workspace]
 
@@ -30,6 +31,13 @@ bench = false
 [[bin]]
 name = "topic_matches"
 path = "fuzz_targets/topic_matches.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_minify"
+path = "fuzz_targets/log_minify.rs"
 test = false
 doc = false
 bench = false

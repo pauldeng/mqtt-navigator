@@ -30,7 +30,7 @@ openssl = { version = "0.10.82", features = ["vendored"] }
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive"] }
 # preserve_order: the JSON view keeps the key order of the payload.
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.154", features = ["preserve_order", "raw_value"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros", "net"] }
 tracing = "0.1.44"

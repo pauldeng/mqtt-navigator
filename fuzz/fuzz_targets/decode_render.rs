@@ -24,7 +24,11 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let cancel = AtomicBool::new(false);
-    let endian = if sel & 0x80 == 0 { Endian::Little } else { Endian::Big };
+    let endian = if sel & 0x80 == 0 {
+        Endian::Little
+    } else {
+        Endian::Big
+    };
     let decoder = match sel % 17 {
         0 => Decoder::Text,
         1 => Decoder::Json,
@@ -35,7 +39,11 @@ fuzz_target!(|data: &[u8]| {
         6 => Decoder::Base64UrlToHex,
         n => Decoder::Number(KINDS[usize::from(n - 7)], endian),
     };
-    let limit = if sel & 0x40 == 0 { usize::MAX } else { payload.len() / 2 };
+    let limit = if sel & 0x40 == 0 {
+        usize::MAX
+    } else {
+        payload.len() / 2
+    };
     let r = render(decoder, payload, limit, &cancel);
     if let Some(n) = r.truncated_at {
         assert!(n <= payload.len().min(limit));

@@ -14,6 +14,7 @@ mod diagnostics;
 mod ingest;
 mod inspector;
 mod logging;
+mod logwriter;
 mod messages;
 mod palette;
 mod persist;
@@ -104,11 +105,20 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             ui::init(cx);
-            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &Quit, cx| ui::quit_app(cx));
             // The settings load in the background. The window opens when they are here, so that
             // the first frame has the saved theme and pane widths.
-            let path = persist::settings_path();
             let task = cx.background_executor().spawn(async move {
+                let path = persist::settings_path();
+                // A log must not write into these folders (the settings and the diagnostics).
+                let protected = path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(std::path::Path::to_path_buf)
+                    .into_iter()
+                    .chain(logging::log_dir())
+                    .collect();
+                let settings_path = path.clone();
                 let load = match path {
                     Some(path) => {
                         // Our own settings folder: only the owner may use it (Unix).
@@ -128,6 +138,10 @@ fn main() {
                 };
                 Prepared {
                     load,
+                    protected,
+                    settings_path,
+                    // Reads the zone file: it stays off the UI thread, before the window opens.
+                    tz: jiff::tz::TimeZone::system(),
                     // About 1 ms. It stays off the UI thread, before the window opens.
                     #[cfg(target_os = "linux")]
                     icon: desktop_entry::window_icon(),
@@ -144,6 +158,11 @@ fn main() {
 /// What the background task makes before the window opens.
 struct Prepared {
     load: Load,
+    /// The folders that a message log must not write into.
+    protected: Vec<std::path::PathBuf>,
+    /// The settings file (found once, here, off the UI thread).
+    settings_path: Option<std::path::PathBuf>,
+    tz: jiff::tz::TimeZone,
     /// X11 window icon. Wayland, Windows and macOS take the icon from the system (see
     /// `docs/release.md`).
     #[cfg(target_os = "linux")]
@@ -153,6 +172,9 @@ struct Prepared {
 fn open(cli: Option<ConnectConfig>, prepared: Prepared, cx: &mut App) {
     let Prepared {
         load,
+        protected,
+        settings_path,
+        tz,
         #[cfg(target_os = "linux")]
         icon,
     } = prepared;
@@ -180,7 +202,7 @@ fn open(cli: Option<ConnectConfig>, prepared: Prepared, cx: &mut App) {
                 .spawn(async { desktop_entry::ensure_user_entry() })
                 .detach();
         });
-        cx.new(|cx| ui::Navigator::new(cli, load, window, cx))
+        cx.new(|cx| ui::Navigator::new(cli, load, tz, protected, settings_path, window, cx))
     });
     cx.spawn(async move |cx| {
         if let Err(err) = opened.await {
