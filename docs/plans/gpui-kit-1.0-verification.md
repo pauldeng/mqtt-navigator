@@ -15,7 +15,7 @@ Branch `chore/gpui-kit-1.0`. Plan: [2026-12-14-gpui-kit-1.0.md](2026-12-14-gpui-
 
 | Tier | Result |
 |---|---|
-| CI tier (Mosquitto) | 275 app tests (with GUI round trips) and 238 core tests passed. This was before the guard test. With it: 276. |
+| CI tier (Mosquitto) | 275 app tests (with GUI round trips) and 238 core tests passed. This was before the guard test. With it: 276 (the run of commit ab14767 after the guard test was added: 276 passed, 2 ignored). |
 | Local tier (Mosquitto, EMQX, HiveMQ; AGENTS.md command with the three `--skip`) | app 278, core 242, broker_compat 24, broker_matrix 21, net_fake 54, net_fd_leak 1, net_keepalive_tasks 1, net_mosquitto 26, net_system_ca 2, navigator-update unit 10, contract 21, release_key 1, swap_compat 4, swap_protocol 14. No failures. |
 
 ## Load test
@@ -55,7 +55,7 @@ Xvfb, main against branch, dark and light, 100 % and 150 % (`GPUI_X11_SCALE_FACT
 
 - Large JSON (691 KB compact): Show all, then Show more 9 times. Highlighting works past 256 KiB. No visible freeze.
 - Composer: valid, then invalid, then valid JSON: ok.
-- Composer double scroll (gpui-kit #4759 focus reveal): none. Each Tab step scrolls one 28 px row. A guard test covers it.
+- Composer double scroll (gpui-kit #4759 focus reveal): none. Tab into a hidden middle row scrolls just far enough to show it; there is no second scroll. A guard test covers it.
 
 ## Accessibility (AT-SPI on Xvfb, branch against main)
 
