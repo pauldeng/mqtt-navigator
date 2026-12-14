@@ -33,7 +33,7 @@ The Message tab of the details pane highlights JSON too.
 
 - The editor gets the language `json` only when its text is the successful output of the JSON decoder: the decoder that ran is JSON, and the result has no error. A payload that is not valid JSON, a payload over the render limit (the start shows as plain text with a note), a JSON output cut at `JSON_OUT_MAX`, and all other decoders get `text`.
 - `render_done` sets the language only when it changes, before the new text goes into the editor. The new text and its language come in the same frame.
-- `set_highlighter` does not parse. The next update parses for at most 2 ms on the UI thread (gpui-kit `SYNC_PARSE_TIMEOUT`) and continues in the background. A language change on a large text therefore does not block a frame.
+- `set_highlighter` does not parse. The next update parses on the UI thread within a budget: 16 ms for the first (cold) parse and 2 ms for each later edit (gpui-kit `FIRST_PARSE_TIMEOUT` and `SYNC_PARSE_TIMEOUT`). A text over 256 KiB (`SYNC_PARSE_MAX_BYTES`) always parses in the background. A parse that misses its budget continues in the background. A language change on a large text therefore does not block a frame.
 - The editor still grows in timed steps (`grow_step`). Each step adapts its size to a target time of 6 ms. Measurement: a debug build of a temporary GUI test, with the `grow` metrics of `MQTT_NAVIGATOR_METRICS=1`. The payloads are 1 MiB JSON in three shapes. The pretty text is 2.5, 3.7 and 6.9 MB:
 
 | Text | Steps with highlighting | Steps without | Median step (with / without) | Longest step (with / without) |
