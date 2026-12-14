@@ -730,9 +730,9 @@ mod tests {
             );
         }
         // A hard link to a file of the app, outside the folder.
-        let link = dir.path().join("link.json");
         #[cfg(unix)]
         {
+            let link = dir.path().join("link.json");
             std::fs::hard_link(own.join("settings.json"), &link).expect("link");
             assert_eq!(open(&w, req(5, &link)), failed("The app uses this file."));
         }
