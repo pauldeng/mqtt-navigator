@@ -585,6 +585,25 @@ fn subs_empty(subs: &Subs) -> Option<SubsEmpty> {
     (all_rejected && has_hash).then_some(SubsEmpty::HashRejected)
 }
 
+/// True if a row can be a reason to show "Remove #": a filter that `#` covers. `#` does not
+/// match a topic that starts with `$`, so a `$SYS/#` row (also `$share/g/$SYS/#`) is not one.
+fn covered_by_hash(filter: &str) -> bool {
+    let rest = match filter.strip_prefix("$share/") {
+        Some(r) => r.split_once('/').map_or(r, |(_, f)| f),
+        None => filter,
+    };
+    !rest.starts_with('$')
+}
+
+/// The list shows the hint "Remove #" when `#` has company: another row that `#` covers.
+fn show_remove_hash_hint(subs: &Subs) -> bool {
+    subs.contains("#")
+        && subs
+            .rows
+            .iter()
+            .any(|s| &*s.filter != "#" && covered_by_hash(&s.filter))
+}
+
 /// The answer to a change of subscription QoS (see `Subs::check_qos_change`).
 #[derive(Debug, PartialEq, Eq)]
 enum QosChange {
@@ -3515,7 +3534,6 @@ impl Navigator {
                         ))
                     })
             });
-        let has_hash = self.subs.contains("#");
         // The side padding is on the parts, not on the pane: the list scrolls against the pane
         // edge, and its scrollbar sits there.
         v_flex()
@@ -3543,7 +3561,7 @@ impl Navigator {
                     )
                     .vertical_scrollbar(&self.subs_scroll),
             )
-            .when(has_hash && self.subs.rows.len() > 1, |d| {
+            .when(show_remove_hash_hint(&self.subs), |d| {
                 d.child(
                     h_flex()
                         .px_2()
@@ -5921,6 +5939,25 @@ mod tests {
         u.push("a", Qos::AtMostOnce);
         u.begin_remove("a");
         assert_eq!(subs_empty(&u), Some(SubsEmpty::NoSubscriptions));
+    }
+
+    #[test]
+    fn remove_hash_hint_ignores_sys_rows() {
+        use super::show_remove_hash_hint as hint;
+        let list = |f: &[&str]| {
+            let mut s = Subs::default();
+            for x in f {
+                s.push(x, Qos::AtMostOnce);
+            }
+            s
+        };
+        assert!(!hint(&list(&["#"])));
+        assert!(!hint(&list(&["#", "$SYS/#"])));
+        assert!(!hint(&list(&["#", "$share/g/$SYS/#"])));
+        assert!(hint(&list(&["#", "a/b"])));
+        assert!(hint(&list(&["#", "$share/g/a/b"])));
+        assert!(hint(&list(&["#", "$SYS/#", "a/b"])));
+        assert!(!hint(&list(&["a/b", "$SYS/#"])));
     }
 
     #[test]
