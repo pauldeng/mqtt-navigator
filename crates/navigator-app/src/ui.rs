@@ -14,7 +14,7 @@ use profiles::{choose_text, display_name, host_port};
 mod update;
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -1042,7 +1042,7 @@ pub struct Navigator {
     /// The last snapshot of the writer.
     log_snap: crate::logwriter::Snapshot,
     /// The opens that the writer has not answered yet, and the last ticket (see `logs.rs`).
-    log_pending: HashMap<Uuid, logs::LogPending>,
+    log_pending: HashSet<Uuid>,
     log_ticket: u64,
     /// The number of the last attempt of each rule (each time it is turned on). A failure counts
     /// only for the attempt that made it.
@@ -1405,7 +1405,7 @@ impl Navigator {
             tz,
             logs,
             log_snap: crate::logwriter::Snapshot::default(),
-            log_pending: HashMap::new(),
+            log_pending: HashSet::new(),
             log_ticket: 0,
             log_attempt: HashMap::new(),
             logs_open: false,
@@ -5242,7 +5242,11 @@ fn sub_menu_items(
         let f = f.to_string();
         // The menu closes first and gives the focus to the list. The dialog then gives it back.
         cx.defer_in(w, move |v, w, cx| {
-            v.open_log_dialog(logdialog::LogForm::new(inner_filter(&f)), w, cx)
+            v.open_log_dialog(
+                logdialog::LogForm::new(navigator_core::topic::inner(&f).unwrap_or(&f).to_string()),
+                w,
+                cx,
+            )
         });
     }));
     menu = menu.separator();
@@ -5278,17 +5282,6 @@ fn sub_menu_items(
             .danger()
             .disabled(removing),
     )
-}
-
-/// The filter of a subscription row: the inner filter of `$share/<group>/<filter>`.
-fn inner_filter(filter: &str) -> String {
-    match filter
-        .strip_prefix("$share/")
-        .and_then(|r| r.split_once('/'))
-    {
-        Some((_, inner)) => inner.to_string(),
-        None => filter.to_string(),
-    }
 }
 
 /// A stable number for the element id of a tree row. `NodeId` keeps its fields private, and the

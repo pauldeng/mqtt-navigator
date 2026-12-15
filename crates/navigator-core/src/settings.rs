@@ -157,16 +157,6 @@ impl Default for UiState {
     }
 }
 
-impl UiState {
-    /// The store budget in bytes, for [`crate::store::Limits::with_budget`].
-    pub fn store_budget_bytes(&self) -> usize {
-        (self
-            .store_budget_mib
-            .clamp(STORE_BUDGET_MIB_MIN, STORE_BUDGET_MIB_MAX) as usize)
-            << 20
-    }
-}
-
 /// Missing fields take their defaults, so an older file loads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -502,7 +492,6 @@ mod tests {
             fs::write(&path, text).expect("write");
             let ui = load(&path).settings.ui;
             assert_eq!(ui.store_budget_mib, want, "{text}");
-            assert_eq!(ui.store_budget_bytes(), (want as usize) << 20);
         }
         assert_eq!(UiState::default().store_budget_mib, 128);
     }

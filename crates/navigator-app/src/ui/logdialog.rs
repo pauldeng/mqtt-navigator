@@ -593,7 +593,7 @@ impl LogDialog {
         if self.edit.is_none() && self.others.len() >= MAX_LOGS {
             return Some("A connection can have 5 logs.".into());
         }
-        if self.fields.validate().is_err() {
+        if !self.fields.any() {
             return Some("Turn on at least one field.".into());
         }
         let folder = Self::text(&self.folder, cx);

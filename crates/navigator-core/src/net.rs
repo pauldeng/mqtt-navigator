@@ -23,7 +23,7 @@ mod dial;
 mod logfeed;
 mod wire;
 
-pub use logfeed::{LOG_QUEUE_BYTES, LOG_QUEUE_ENTRIES, LogEntry, LogFeed, LogRx};
+pub use logfeed::{LOG_QUEUE_BYTES, LogEntry, LogFeed, LogRx};
 
 use crate::topic::filter_error;
 use wire::{Connected, Params, UnsubFail, Wire};

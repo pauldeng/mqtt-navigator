@@ -16,7 +16,7 @@ use super::queue_cost;
 use crate::model::Incoming;
 
 /// Entries that the log queue holds.
-pub const LOG_QUEUE_ENTRIES: usize = 8192;
+const LOG_QUEUE_ENTRIES: usize = 8192;
 /// Bytes ([`queue_cost`]) that the log queue holds.
 pub const LOG_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -95,7 +95,7 @@ impl LogFeed {
         Self::with_limits(LOG_QUEUE_ENTRIES, LOG_QUEUE_BYTES)
     }
 
-    pub fn with_limits(max_entries: usize, max_bytes: usize) -> (LogFeed, LogRx) {
+    fn with_limits(max_entries: usize, max_bytes: usize) -> (LogFeed, LogRx) {
         let (tx, rx) = mpsc::channel(max_entries.max(1));
         let shared = Arc::new(Shared {
             on: AtomicBool::new(false),
@@ -126,12 +126,6 @@ impl LogFeed {
 
     pub fn is_on(&self) -> bool {
         self.shared.on.load(Ordering::Acquire)
-    }
-
-    /// The number of the last accepted entry. The UI reads it as the boundary of a writer command
-    /// (the same value as [`LogRx::admitted`]). An entry is readable only together with its number.
-    pub fn admitted(&self) -> u64 {
-        self.shared.lock().admitted
     }
 
     /// Runs `f` with the number of the last accepted entry while the feed lock is held, so no

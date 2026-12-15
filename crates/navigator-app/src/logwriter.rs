@@ -991,7 +991,7 @@ mod broker_tests {
 
         fn admitted(&self, n: u64) {
             until("the messages in the log queue", || {
-                self.feed.admitted() >= n
+                self.feed.at_boundary(|last| last) >= n
             });
         }
 
@@ -1187,7 +1187,7 @@ mod broker_tests {
         if let (Some(last), Some(first)) = (a.last().map(n), b.first().map(n)) {
             assert_eq!(last + 1, first);
         }
-        assert_eq!((a.len() + b.len()) as u64, r.feed.admitted());
+        assert_eq!((a.len() + b.len()) as u64, r.feed.at_boundary(|last| last));
     }
 
     #[test]
