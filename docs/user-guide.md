@@ -214,7 +214,7 @@ Mosquitto sends statistics under `$SYS`. The app shows the main ones as a short 
 
 Limits:
 
-- If you remove the `$SYS/#` row, the action does not run again until the broker has confirmed the removal. The app says "The $SYS/# subscription is being removed. Try again when it is gone."
+- While the removal of the `$SYS/#` row is pending, the action does not run. The app says "The $SYS/# subscription is being removed. Try again when it is gone." If the broker refused the removal, the row stays, and the action opens the summary.
 - Mosquitto sends `version` when you subscribe and `uptime` at each `sys_interval` (10 s by default). It sends many other values only when they change. After **Clear**, or after the memory limit removed a value, some lines stay empty until the broker sends that value again. A reconnect can restore retained values if the subscription options allow it.
 - A `$SYS/#` row does not trigger the "Remove #" hint: `#` does not match topics that start with `$`.
 

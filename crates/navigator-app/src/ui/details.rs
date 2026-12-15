@@ -519,26 +519,6 @@ impl Navigator {
             (false, self.selection).hash(&mut h);
             return h.finish();
         }
-        let node = self.selected_topic().and_then(|(_, n)| n);
-        let latest = node.and_then(|n| self.store.get(n)).map(|n| n.latest_seq);
-        // A message row can go with the memory limit.
-        let row = self
-            .sel_msg
-            .as_ref()
-            .filter(|_| self.detail_of == DetailOf::Message)
-            .map(|s| (s.id, self.store.row_evicted(s.id)));
-        (
-            self.selection,
-            self.detail_of as u8,
-            self.sel_topic,
-            row,
-            node,
-            latest,
-            node.map(|n| self.store.history(n).count()),
-            self.has_retained(),
-            self.sent_status(None).map(|s| status_text(&s)),
-        )
-            .hash(&mut h);
         // The summary: the latest value of each of its topics, the `$SYS/#` row and the pause.
         // A paused summary reads no value.
         if self.stats_shown() {
@@ -560,6 +540,27 @@ impl Navigator {
                 SubState::RemoveFailed(_) => (6, None),
             });
             (true, seqs, row, paused).hash(&mut h);
+        } else {
+            let node = self.selected_topic().and_then(|(_, n)| n);
+            let latest = node.and_then(|n| self.store.get(n)).map(|n| n.latest_seq);
+            // A message row can go with the memory limit.
+            let row = self
+                .sel_msg
+                .as_ref()
+                .filter(|_| self.detail_of == DetailOf::Message)
+                .map(|s| (s.id, self.store.row_evicted(s.id)));
+            (
+                self.selection,
+                self.detail_of as u8,
+                self.sel_topic,
+                row,
+                node,
+                latest,
+                node.map(|n| self.store.history(n).count()),
+                self.has_retained(),
+                self.sent_status(None).map(|s| status_text(&s)),
+            )
+                .hash(&mut h);
         }
         (
             self.details_visible(),

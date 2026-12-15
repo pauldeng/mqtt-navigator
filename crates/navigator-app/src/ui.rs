@@ -1669,6 +1669,11 @@ impl Navigator {
     /// Gives the store the subscription filters in row order (the colours follow the order). It
     /// runs at the start of a frame, not at each change: a burst of UNSUBACKs makes one copy.
     fn sync_subs(&mut self) {
+        // The `$SYS/#` row is gone (also a new list after a reconnect): the values would not
+        // update any more. This does not depend on the dirty flag.
+        if self.stats_open && !self.subs.contains(SYS_FILTER) {
+            self.stats_open = false;
+        }
         if self.subs.take_dirty() {
             let filters = self
                 .subs
@@ -1677,10 +1682,6 @@ impl Navigator {
                 .map(|s| s.filter.to_string())
                 .collect();
             self.store.set_subscriptions(filters);
-            // The `$SYS/#` row is gone: the values would not update any more.
-            if self.stats_open && !self.subs.contains(SYS_FILTER) {
-                self.stats_open = false;
-            }
         }
     }
 
@@ -5095,6 +5096,8 @@ impl Render for Navigator {
             cx.defer_in(window, |v, window, cx| v.open_details_sheet(window, cx));
         } else if !self.narrow && self.sheet_open {
             self.sheet_open = false;
+            // The sheet is gone, and the summary with it: Enter opens the selected row.
+            self.stats_open = false;
             // The hold of the sheet ends: an overdue step runs.
             self.step_arm(cx);
             cx.defer_in(window, |_, window, cx| {
