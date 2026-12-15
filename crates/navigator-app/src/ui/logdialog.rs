@@ -14,9 +14,8 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::tooltip::Tooltip;
 use navigator_core::Qos;
 use navigator_core::logfmt::{LogFields, encode_record};
-use navigator_core::logrule::{LogRule, LogSpec, MAX_LOGS};
+use navigator_core::logrule::{LogRule, LogSpec, MAX_LOGS, RuleField, RuleProblem, rule_problem};
 use navigator_core::net::Protocol;
-use navigator_core::topic;
 use navigator_core::{Incoming, MsgProps};
 
 use super::logs::Coverage;
@@ -576,42 +575,45 @@ impl LogDialog {
     }
 
     /// The first reason why Start cannot run. `None`: Start can run.
-    fn problem(&self, cx: &App) -> Option<String> {
+    fn problem(&self, cx: &App) -> Option<RuleProblem> {
+        use RuleField::{Filter, Folder, Name, Path as PathField};
         let filter = Self::text(&self.filter, cx);
         if filter.is_empty() {
-            return Some("Enter a topic filter.".into());
+            return Some(RuleProblem::new(Filter, "Enter a topic filter."));
         }
-        if topic::is_shared(&filter) {
-            return Some("Enter the topic filter without $share.".into());
-        }
-        if let Some(why) = topic::filter_error(&filter) {
-            return Some(format!("The topic filter is not valid ({why})."));
-        }
-        if self.others.iter().any(|(f, _)| *f == filter) {
-            return Some("A log of this connection has this filter already.".into());
-        }
-        if self.edit.is_none() && self.others.len() >= MAX_LOGS {
-            return Some("A connection can have 5 logs.".into());
-        }
-        if !self.fields.any() {
-            return Some("Turn on at least one field.".into());
+        let full = self.edit.is_none() && self.others.len() >= MAX_LOGS;
+        let check = |path| rule_problem(&self.others, full, &filter, self.fields, path);
+        // The checks before the path: the dialog has no path until the folder and name are right.
+        if let Some(p) = check(None) {
+            return Some(p);
         }
         let folder = Self::text(&self.folder, cx);
         if !Path::new(&folder).is_absolute() {
-            return Some("The folder path must be absolute.".into());
+            return Some(RuleProblem::new(
+                Folder,
+                "The folder path must be absolute.",
+            ));
         }
         if Path::new(&folder).to_str().is_none() {
-            return Some("The folder path is not valid text.".into());
+            return Some(RuleProblem::new(
+                PathField,
+                "The folder path is not valid text.",
+            ));
         }
         if let Some(why) = file_name_error(&Self::text(&self.name, cx)) {
-            return Some(why.into());
+            let field = if why == "Enter a file name." {
+                Name
+            } else {
+                PathField
+            };
+            return Some(RuleProblem::new(field, why));
         }
         let path = self.path(cx)?;
-        if self.others.iter().any(|(_, p)| *p == path) {
-            return Some("Another log of this connection writes to this file.".into());
+        if let Some(p) = check(Some(&path)) {
+            return Some(p);
         }
         match &self.check {
-            Check::Bad(why) => Some(why.clone()),
+            Check::Bad(why) => Some(RuleProblem::new(PathField, why.clone())),
             _ => None,
         }
     }
@@ -722,13 +724,8 @@ impl Render for LogDialog {
         // A problem of the filter shows under the filter. The others show in the footer.
         let filter_problem = problem
             .as_ref()
-            .filter(|_| {
-                !filter.is_empty()
-                    && (topic::filter_error(&filter).is_some()
-                        || topic::is_shared(&filter)
-                        || self.others.iter().any(|(f, _)| *f == filter))
-            })
-            .cloned();
+            .filter(|p| p.field == RuleField::Filter && !filter.is_empty())
+            .map(|p| p.text.clone());
         let hint = |t: String| div().text_xs().text_color(muted).child(t);
         let weak = cx.entity().downgrade();
         let f = self.fields;
@@ -921,17 +918,12 @@ impl Render for LogFooter {
             // The error of Start first; else the first reason that Start cannot run, except the
             // ones that the body shows next to their field.
             let problem = d.error.clone().or_else(|| {
-                let filter = LogDialog::text(&d.filter, cx);
-                d.problem(cx).filter(|p| {
-                    // An empty name or folder is clear from its field. The text would jump in
-                    // while the suggestion is on its way.
-                    !(p == "Enter a file name."
-                        || p == "The folder path must be absolute."
-                        || filter.is_empty()
-                        || p.starts_with("The topic filter")
-                        || p.starts_with("Enter the topic filter without")
-                        || p.starts_with("A log of this connection has"))
-                })
+                // The filter, the folder and the name show their problem next to their input. The
+                // text would jump in while the suggestion is on its way.
+                let own = [RuleField::Filter, RuleField::Folder, RuleField::Name];
+                d.problem(cx)
+                    .filter(|p| !own.contains(&p.field))
+                    .map(|p| p.text)
             });
             (d.valid(cx), d.edit.is_some(), problem)
         };
