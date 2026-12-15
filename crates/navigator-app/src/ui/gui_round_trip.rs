@@ -5938,52 +5938,73 @@ fn the_details_pane_fits_the_window_after_the_left_pane_is_dragged_wide(cx: &mut
     assert!(left + centre + right <= 1101., "{left} {centre} {right}");
 }
 
-/// Opens the window with a saved profile for the test Mosquitto that has one log rule (on) for
-/// `gl/<id>/#`, with a file in `dir`. It does not connect.
+/// A saved profile for the test Mosquitto. Each spec becomes a valid log rule.
 #[cfg(feature = "broker-tests")]
-fn open_logging(
+fn log_profile(
+    name: &str,
+    subscriptions: Vec<(String, navigator_core::model::Qos)>,
+    logs: Vec<navigator_core::logrule::LogSpec>,
+) -> Profile {
+    Profile {
+        name: name.into(),
+        host: "localhost".into(),
+        port: 18830,
+        transport: Transport::Tcp,
+        client_id: format!("nav-gui-{}", Uuid::new_v4()),
+        subscriptions,
+        logs: logs
+            .into_iter()
+            .map(navigator_core::logrule::LogRule::Valid)
+            .collect(),
+        ..Profile::default()
+    }
+}
+
+/// Opens the window with this profile as the saved one. It does not connect.
+#[cfg(feature = "broker-tests")]
+fn open_profile(
     cx: &mut TestAppContext,
-    id: &str,
-    dir: &std::path::Path,
-) -> (VisualTestContext, Entity<Navigator>, Uuid) {
-    use navigator_core::logrule::{LogRule, LogSpec};
+    profile: Profile,
+) -> (VisualTestContext, Entity<Navigator>) {
     cx.executor().allow_parking();
     keyring_core::set_default_store(keyring_core::mock::Store::new().expect("mock keyring"));
     cx.update(|cx| {
         gpui_kit::init(cx);
         super::init(cx);
     });
-    let rule = Uuid::new_v4();
-    let profile = Profile {
-        name: "gui log".into(),
-        host: "localhost".into(),
-        port: 18830,
-        transport: Transport::Tcp,
-        client_id: format!("nav-gui-{}", Uuid::new_v4()),
-        subscriptions: Vec::new(),
-        logs: vec![LogRule::Valid(LogSpec {
-            id: rule,
-            filter: format!("gl/{id}/#"),
-            path: dir.join("a.jsonl"),
-            fields: Default::default(),
-            on: true,
-        })],
-        ..Profile::default()
-    };
     let mut settings = Settings {
         last_profile_id: Some(profile.id),
         profiles: vec![profile],
         ..Settings::default()
     };
     settings.ui.check_updates = false;
-    let (cx, nav) = open_load(
+    open_load(
         cx,
         Load {
             settings,
             notice: None,
             read_only: false,
         },
-    );
+    )
+}
+
+/// Opens the window with a saved profile that has one log rule (on) for `gl/<id>/#`, with a
+/// file in `dir`. It does not connect.
+#[cfg(feature = "broker-tests")]
+fn open_logging(
+    cx: &mut TestAppContext,
+    id: &str,
+    dir: &std::path::Path,
+) -> (VisualTestContext, Entity<Navigator>, Uuid) {
+    let rule = Uuid::new_v4();
+    let spec = navigator_core::logrule::LogSpec {
+        id: rule,
+        filter: format!("gl/{id}/#"),
+        path: dir.join("a.jsonl"),
+        fields: Default::default(),
+        on: true,
+    };
+    let (cx, nav) = open_profile(cx, log_profile("gui log", Vec::new(), vec![spec]));
     (cx, nav, rule)
 }
 
@@ -5993,15 +6014,6 @@ fn received_count(v: &Navigator) -> usize {
         .iter()
         .filter(|(d, _, _)| *d == Direction::Received)
         .count()
-}
-
-#[cfg(feature = "broker-tests")]
-fn log_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(dir.join("a.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
 }
 
 /// A log of the profile writes the messages of the connection to its file with the same time
@@ -6019,8 +6031,10 @@ fn a_log_of_the_profile_writes_the_messages_and_off_stops_the_file(cx: &mut Test
     });
     subscribe(cx, &nav, &format!("gl/{id}/#"));
     publish(cx, &format!("gl/{id}/a"), r#"{ "n": 1 }"#, true);
-    wait(cx, "the record", |_| log_lines(dir.path()).len() == 1);
-    let line = log_lines(dir.path()).remove(0);
+    wait(cx, "the record", |_| {
+        records(&dir.path().join("a.jsonl")).len() == 1
+    });
+    let line = records(&dir.path().join("a.jsonl")).remove(0);
     assert_eq!(line["topic"], format!("gl/{id}/a"));
     assert_eq!(line["payload"], serde_json::json!({"n": 1}));
     let ts = line["ts"].as_str().expect("ts").to_string();
@@ -6039,7 +6053,7 @@ fn a_log_of_the_profile_writes_the_messages_and_off_stops_the_file(cx: &mut Test
     wait(cx, "the second message", |cx| {
         nav.read_with(cx, |v, _| received_count(v) >= 2)
     });
-    assert_eq!(log_lines(dir.path()).len(), 1);
+    assert_eq!(records(&dir.path().join("a.jsonl")).len(), 1);
 }
 
 /// The palette Quit, the Quit shortcut (the action of the app) and the native close all seal the
@@ -6082,7 +6096,7 @@ fn quit_and_the_native_close_seal_the_log(cx: &mut TestAppContext) {
                     .is_some_and(|s| s.state == crate::logwriter::LogState::Stopped)
             })
         });
-        assert_eq!(log_lines(dir.path()).len(), 3);
+        assert_eq!(records(&dir.path().join("a.jsonl")).len(), 3);
     }
 }
 
@@ -6091,7 +6105,7 @@ fn quit_and_the_native_close_seal_the_log(cx: &mut TestAppContext) {
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
 fn a_profile_switch_stops_the_old_logs_before_it_opens_the_new_ones(cx: &mut TestAppContext) {
-    use navigator_core::logrule::{LogRule, LogSpec};
+    use navigator_core::logrule::LogSpec;
     let dir = tempfile::tempdir().expect("dir");
     let id = rid();
     let filters: Vec<String> = (0..5).map(|i| format!("gs/{id}/a{i}")).collect();
@@ -6133,22 +6147,17 @@ fn a_profile_switch_stops_the_old_logs_before_it_opens_the_new_ones(cx: &mut Tes
     click(cx, "send");
     pass_time(cx, Duration::from_millis(300));
     let file = dir.path().join("b.jsonl");
-    let other = Profile {
-        name: "other".into(),
-        host: "localhost".into(),
-        port: 18830,
-        transport: Transport::Tcp,
-        client_id: format!("nav-gui-{}", Uuid::new_v4()),
-        subscriptions: vec![(topic.clone(), navigator_core::model::Qos::AtMostOnce)],
-        logs: vec![LogRule::Valid(LogSpec {
+    let other = log_profile(
+        "other",
+        vec![(topic.clone(), navigator_core::model::Qos::AtMostOnce)],
+        vec![LogSpec {
             id: Uuid::new_v4(),
             filter: topic,
             path: file.clone(),
             fields: Default::default(),
             on: true,
-        })],
-        ..Profile::default()
-    };
+        }],
+    );
     let other_id = other.id;
     nav.update(cx, |v, _| v.settings.profiles.push(other));
     cx.update(|w, cx| nav.update(cx, |v, cx| v.request_switch(other_id, true, w, cx)));
@@ -6242,7 +6251,9 @@ fn a_manual_disconnect_closes_the_log_and_connect_opens_the_path_again(cx: &mut 
     };
     connect(cx);
     publish(cx, &format!("gl/{id}/a"), "one", true);
-    wait(cx, "the first record", |_| log_lines(dir.path()).len() == 1);
+    wait(cx, "the first record", |_| {
+        records(&dir.path().join("a.jsonl")).len() == 1
+    });
     click(cx, "connect");
     wait(cx, "the disconnect", |cx| {
         nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
@@ -6252,7 +6263,7 @@ fn a_manual_disconnect_closes_the_log_and_connect_opens_the_path_again(cx: &mut 
     connect(cx);
     publish(cx, &format!("gl/{id}/a"), "two", false);
     wait(cx, "the record in the new file", |_| {
-        log_lines(dir.path()).len() == 1
+        records(&dir.path().join("a.jsonl")).len() == 1
     });
     let old = std::fs::read_to_string(&moved).expect("old file");
     assert_eq!(old.lines().count(), 1, "the moved file got a record");
@@ -6262,7 +6273,7 @@ fn a_manual_disconnect_closes_the_log_and_connect_opens_the_path_again(cx: &mut 
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
 fn a_command_line_profile_keeps_its_log_rule_across_a_reconnect(cx: &mut TestAppContext) {
-    use navigator_core::logrule::{LogRule, LogSpec};
+    use navigator_core::logrule::LogSpec;
     cx.executor().allow_parking();
     keyring_core::set_default_store(keyring_core::mock::Store::new().expect("mock keyring"));
     cx.update(|cx| {
@@ -6272,21 +6283,17 @@ fn a_command_line_profile_keeps_its_log_rule_across_a_reconnect(cx: &mut TestApp
     let dir = tempfile::tempdir().expect("dir");
     let id = rid();
     let rule = Uuid::new_v4();
-    let profile = Profile {
-        name: "cli".into(),
-        host: "localhost".into(),
-        port: 18830,
-        transport: Transport::Tcp,
-        client_id: format!("nav-gui-{}", Uuid::new_v4()),
-        logs: vec![LogRule::Valid(LogSpec {
+    let profile = log_profile(
+        "cli",
+        Vec::new(),
+        vec![LogSpec {
             id: rule,
             filter: format!("gl/{id}/#"),
             path: dir.path().join("a.jsonl"),
             fields: Default::default(),
             on: false,
-        })],
-        ..Profile::default()
-    };
+        }],
+    );
     let mut settings = Settings::default();
     settings.ui.check_updates = false;
     let load = Load {
@@ -6316,7 +6323,7 @@ fn a_command_line_profile_keeps_its_log_rule_across_a_reconnect(cx: &mut TestApp
     subscribe(cx, &nav, &format!("gl/{id}/#"));
     publish(cx, &format!("gl/{id}/a"), "kept", true);
     wait(cx, "the record of the second connection", |_| {
-        !log_lines(dir.path()).is_empty()
+        !records(&dir.path().join("a.jsonl")).is_empty()
     });
 }
 
@@ -6474,56 +6481,25 @@ fn type_into(cx: &mut VisualTestContext, selector: &'static str, text: &str) {
     draw_twice(cx);
 }
 
-/// `open` with these log rules in the saved profile (a path that is not `.../a.jsonl` for each).
+/// `open_profile` with a log rule (off) for each filter, in `dir/r<i>.jsonl`.
 #[cfg(feature = "broker-tests")]
 fn open_with_rules(
     cx: &mut TestAppContext,
     filters: &[String],
     dir: &std::path::Path,
 ) -> (VisualTestContext, Entity<Navigator>) {
-    use navigator_core::logrule::{LogRule, LogSpec};
-    cx.executor().allow_parking();
-    keyring_core::set_default_store(keyring_core::mock::Store::new().expect("mock keyring"));
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        super::init(cx);
-    });
-    let profile = Profile {
-        name: "gui log".into(),
-        host: "localhost".into(),
-        port: 18830,
-        transport: Transport::Tcp,
-        client_id: format!("nav-gui-{}", Uuid::new_v4()),
-        subscriptions: Vec::new(),
-        logs: filters
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                LogRule::Valid(LogSpec {
-                    id: Uuid::new_v4(),
-                    filter: f.clone(),
-                    path: dir.join(format!("r{i}.jsonl")),
-                    fields: Default::default(),
-                    on: false,
-                })
-            })
-            .collect(),
-        ..Profile::default()
-    };
-    let mut settings = Settings {
-        last_profile_id: Some(profile.id),
-        profiles: vec![profile],
-        ..Settings::default()
-    };
-    settings.ui.check_updates = false;
-    open_load(
-        cx,
-        Load {
-            settings,
-            notice: None,
-            read_only: false,
-        },
-    )
+    let logs = filters
+        .iter()
+        .enumerate()
+        .map(|(i, f)| navigator_core::logrule::LogSpec {
+            id: Uuid::new_v4(),
+            filter: f.clone(),
+            path: dir.join(format!("r{i}.jsonl")),
+            fields: Default::default(),
+            on: false,
+        })
+        .collect();
+    open_profile(cx, log_profile("gui log", Vec::new(), logs))
 }
 
 /// An existing file needs the "Add the records at the end of this file" box. The popover of five
