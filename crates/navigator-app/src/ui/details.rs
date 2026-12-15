@@ -1558,13 +1558,7 @@ impl DetailsPane {
                                         .text_color(theme.muted_foreground)
                                         .child(*label),
                                 )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_right()
-                                        .child(value.clone()),
-                                )
+                                .child(div().min_w_0().text_right().child(value.clone()))
                         })),
                 )
                 .child(muted(format!(
