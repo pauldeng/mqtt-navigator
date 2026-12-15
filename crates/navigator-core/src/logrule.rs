@@ -3,7 +3,7 @@
 //! `logs` list. A rule that is not valid stays in the list as raw JSON with its error, so the
 //! settings file never fails because of one bad rule and no data is lost on save.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -30,98 +30,25 @@ pub struct LogSpec {
     pub on: bool,
 }
 
-/// The part of a log rule that a problem is about. The dialog shows `Filter`, `Folder` and
-/// `Name` next to their input, and the others in its footer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RuleField {
-    Filter,
-    /// The connection has the most logs.
-    Limit,
-    Fields,
-    Path,
-    /// The dialog builds the path from a folder and a file name.
-    Folder,
-    Name,
-}
-
-/// What is wrong with a log rule: the part and the text for the user.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RuleProblem {
-    pub field: RuleField,
-    pub text: String,
-}
-
-impl RuleProblem {
-    pub fn new(field: RuleField, text: impl Into<String>) -> Self {
-        Self {
-            field,
-            text: text.into(),
-        }
-    }
-}
-
-/// The first problem of a log rule, or `None`. `others` are the filter and path of the other
-/// valid rules of the connection. `full`: the connection has the most logs, and this rule would
-/// be one more. `path` is `None` while the dialog has no path yet: its checks are skipped.
-pub fn rule_problem(
-    others: &[(String, PathBuf)],
-    full: bool,
-    filter: &str,
-    fields: LogFields,
-    path: Option<&Path>,
-) -> Option<RuleProblem> {
-    use RuleField::{Fields, Filter, Limit, Path as PathField};
-    if topic::is_shared(filter) {
-        return Some(RuleProblem::new(
-            Filter,
-            "Enter the topic filter without $share.",
-        ));
-    }
-    if let Some(why) = topic::filter_error(filter) {
-        return Some(RuleProblem::new(
-            Filter,
-            format!("The topic filter is not valid ({why})."),
-        ));
-    }
-    if others.iter().any(|(f, _)| f == filter) {
-        return Some(RuleProblem::new(
-            Filter,
-            "A log of this connection has this filter already.",
-        ));
-    }
-    if full {
-        return Some(RuleProblem::new(Limit, "A connection can have 5 logs."));
-    }
-    if !fields.any() {
-        return Some(RuleProblem::new(Fields, "Turn on at least one field."));
-    }
-    let path = path?;
-    if !path.is_absolute() {
-        return Some(RuleProblem::new(
-            PathField,
-            "The file path must be absolute.",
-        ));
-    }
-    if path.to_str().is_none() {
-        return Some(RuleProblem::new(
-            PathField,
-            "The file path is not valid text.",
-        ));
-    }
-    if others.iter().any(|(_, p)| p == path) {
-        return Some(RuleProblem::new(
-            PathField,
-            "Another log of this connection writes to this file.",
-        ));
-    }
-    None
-}
-
 impl LogSpec {
     /// The checks of Load, Add and Edit. `Err` is the text for the user.
     pub fn check(&self) -> Result<(), String> {
-        let p = rule_problem(&[], false, &self.filter, self.fields, Some(&self.path));
-        p.map_or(Ok(()), |p| Err(p.text))
+        if topic::is_shared(&self.filter) {
+            return Err("Enter the topic filter without $share.".into());
+        }
+        if let Some(why) = topic::filter_error(&self.filter) {
+            return Err(format!("The topic filter is not valid ({why})."));
+        }
+        if !self.fields.any() {
+            return Err("Turn on at least one field.".into());
+        }
+        if !self.path.is_absolute() {
+            return Err("The file path must be absolute.".into());
+        }
+        if self.path.to_str().is_none() {
+            return Err("The file path is not valid text.".into());
+        }
+        Ok(())
     }
 }
 
@@ -256,35 +183,6 @@ pub fn split_logs(text: &str) -> (String, Vec<(usize, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_problem_names_the_part_and_follows_one_order() {
-        let others = vec![("a/#".to_string(), abs("a.jsonl"))];
-        let p = |filter: &str, full, fields, path: Option<&Path>| {
-            rule_problem(&others, full, filter, fields, path).map(|p| p.field)
-        };
-        let f = LogFields::default();
-        let none = LogFields {
-            ts: false,
-            topic: false,
-            payload: false,
-            ..f
-        };
-        let ok = abs("b.jsonl");
-        assert_eq!(
-            p("$share/g/a", false, f, Some(&ok)),
-            Some(RuleField::Filter)
-        );
-        assert_eq!(p("a/#", true, f, Some(&ok)), Some(RuleField::Filter));
-        assert_eq!(p("b/#", true, none, Some(&ok)), Some(RuleField::Limit));
-        assert_eq!(p("b/#", false, none, None), Some(RuleField::Fields));
-        assert_eq!(p("b/#", false, f, None), None);
-        let rel = Path::new("b.jsonl");
-        assert_eq!(p("b/#", false, f, Some(rel)), Some(RuleField::Path));
-        let same = abs("a.jsonl");
-        assert_eq!(p("b/#", false, f, Some(&same)), Some(RuleField::Path));
-        assert_eq!(p("b/#", false, f, Some(&ok)), None);
-    }
 
     /// An absolute path on every system, as JSON text.
     fn abs(name: &str) -> PathBuf {
