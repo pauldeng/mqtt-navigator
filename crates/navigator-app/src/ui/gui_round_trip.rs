@@ -3235,6 +3235,26 @@ fn broker_statistics_show_from_the_palette_and_the_popover_and_the_sheet_closes_
         "Enter did not open the selected topic"
     );
     assert_eq!(sys_rows(cx).len(), 1);
+
+    // The summary in the wide pane, then a narrow window: Enter opens the selected topic.
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+    cx.simulate_resize(size(px(1400.), px(900.)));
+    draw_twice(cx);
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Broker: Show statistics");
+    cx.simulate_keystrokes("enter");
+    settle_dialog(cx);
+    assert!(nav.read_with(cx, |v, _| v.stats_open && v.details_open));
+    cx.simulate_resize(size(px(800.), px(600.)));
+    draw_twice(cx);
+    cx.update(|w, cx| list.focus(w, cx));
+    cx.simulate_keystrokes("enter");
+    settle_dialog(cx);
+    assert!(
+        nav.read_with(cx, |v, _| v.sheet_open && !v.stats_open),
+        "Enter opened the summary, not the selected topic"
+    );
 }
 
 /// The broker summary draws again for a second value of `uptime`, not only for the first
