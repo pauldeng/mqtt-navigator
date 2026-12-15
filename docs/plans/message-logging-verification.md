@@ -51,4 +51,4 @@ The popover, the dialog and the status bar button were judged by hand and by the
 
 ## Documented limits
 
-See "Log messages to files" in [the user guide](../user-guide.md): 5 logs for each connection; a new destination that exists needs the tick box, and a saved log reuses its path without a new question; a file that another program creates after the check is appended to; stop a log before you move its file; records in the queue can be lost at a force quit; quit from the macOS Dock or an OS logout is best effort; no replay of older or retained messages unless you subscribe again; a full queue drops messages and counts them.
+The limits are in "Log messages to files" in [the user guide](../user-guide.md).

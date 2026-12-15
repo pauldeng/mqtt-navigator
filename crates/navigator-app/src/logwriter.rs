@@ -790,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn five_logs_open_and_a_sixth_waits_for_a_stop() {
+    fn five_logs_open_and_a_sixth_fails_until_a_stop() {
         let dir = tempfile::tempdir().expect("dir");
         let w = bare(cfg());
         for n in 1..=5u128 {

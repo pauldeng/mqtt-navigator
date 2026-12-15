@@ -403,7 +403,7 @@ Start a log in one of these ways:
 - Details pane **⋯**, then **Log to file…** (the topic, or `topic/#` for a topic that has subtopics).
 - Command palette, **Log to file…** (you type the filter).
 
-The dialog suggests a folder and a file name. Choose the fields and select **Start logging**. When you choose the destination and the file exists, the dialog asks you to tick a box before the app appends to it. A saved log reuses its path at the next **Connect** and appends to it. Tick **Also subscribe to this filter** if the filter is not covered by a subscription.
+The dialog suggests a folder and a file name. Choose the fields and select **Start logging**. Tick **Also subscribe to this filter** if the filter is not covered by a subscription.
 
 The **Logs** button in the status bar opens the **Logs** popover. A switch for each log turns it on and off. The **⋯** menu of a log has **Open file**, **Show in folder**, **Copy path**, **Edit…** (only while the log is off) and **Remove** (the file stays on disk). **Add log…** and **Turn all off** are at the bottom. The button shows "Logs: 1 problem" when a log has an error or lost messages. A log that fails turns off, and a notification shows the reason. The button shows "Log queue nearly full" when the queue is almost full.
 
