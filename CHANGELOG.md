@@ -4,6 +4,10 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, a full disk quota stops a log with "The disk is full.", as on Linux and macOS.
+
 ## [0.2.13] - 2026-12-15
 
 ### Added
