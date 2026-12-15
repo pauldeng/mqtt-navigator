@@ -5,6 +5,7 @@
 //! command line output (`--help`, a usage error) the app attaches to the console of its parent.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod brokerstats;
 mod composer;
 mod connections;
 mod cron;
