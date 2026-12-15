@@ -183,7 +183,7 @@ impl LogFeed {
         self.shared.lock().drops()
     }
 
-    /// True from 80 % full until the writer sees the queue below 50 % (see [`LogRx::nearly_full`]).
+    /// True from 80 % full until the writer sees the queue below 50 % (the writer takes entries with [`LogRx::recv_async`]).
     pub fn nearly_full(&self) -> bool {
         self.shared.lock().pressure
     }
@@ -209,26 +209,29 @@ impl LogRx {
     /// std thread, not from async code.
     pub fn recv(&mut self) -> Option<LogEntry> {
         let entry = self.rx.blocking_recv()?;
-        Some(self.took(entry))
+        Some(self.took_entry(entry).0)
     }
 
-    /// Like [`LogRx::recv`], for a writer that waits on more than one source.
-    pub async fn recv_async(&mut self) -> Option<LogEntry> {
+    /// Like [`LogRx::recv`], for a writer that waits on more than one source. The flag is true
+    /// when this entry took the queue below 50 % and so cleared the "nearly full" state: the
+    /// writer must wake the UI then.
+    pub async fn recv_async(&mut self) -> Option<(LogEntry, bool)> {
         let entry = self.rx.recv().await?;
-        Some(self.took(entry))
+        Some(self.took_entry(entry))
     }
 
-    fn took(&self, entry: LogEntry) -> LogEntry {
+    fn took_entry(&self, entry: LogEntry) -> (LogEntry, bool) {
         let s = &*self.shared;
         let cost = queue_cost(&entry.msg);
         let mut st = s.lock();
         st.entries -= 1;
         st.bytes -= cost;
         // Below 50 % on both limits.
-        if st.pressure && !s.over(st.entries, st.bytes, 5) {
+        let cleared = st.pressure && !s.over(st.entries, st.bytes, 5);
+        if cleared {
             st.pressure = false;
         }
-        entry
+        (entry, cleared)
     }
 
     /// Entries and bytes in the queue now.
@@ -240,16 +243,6 @@ impl LogRx {
     /// The number of the last accepted entry. A command boundary.
     pub fn admitted(&self) -> u64 {
         self.shared.lock().admitted
-    }
-
-    /// Entries that the net thread refused because the queue was full. Re-arms the drop wake-up.
-    pub fn drops(&self) -> u64 {
-        self.shared.lock().drops()
-    }
-
-    /// True from 80 % full until the writer takes the queue below 50 %.
-    pub fn nearly_full(&self) -> bool {
-        self.shared.lock().pressure
     }
 }
 
@@ -289,7 +282,7 @@ mod tests {
         for _ in 0..5 {
             offer(&feed, &m);
         }
-        assert_eq!((rx.drops(), rx.admitted(), rx.level().0), (2, 3, 3));
+        assert_eq!((feed.drops(), rx.admitted(), rx.level().0), (2, 3, 3));
         let numbers: Vec<u64> = (0..3).filter_map(|_| rx.recv()).map(|e| e.number).collect();
         assert_eq!(numbers, [1, 2, 3]);
         assert_eq!(rx.level(), (0, 0));
@@ -308,7 +301,7 @@ mod tests {
         offer(&feed, &small);
         offer(&feed, &big);
         offer(&feed, &small); // over the byte limit
-        assert_eq!((rx.drops(), rx.admitted()), (1, 2));
+        assert_eq!((feed.drops(), rx.admitted()), (1, 2));
         assert_eq!(rx.level().1, queue_cost(&small) + queue_cost(&big));
     }
 
@@ -319,28 +312,28 @@ mod tests {
         for _ in 0..7 {
             offer(&feed, &m);
         }
-        assert!(!rx.nearly_full());
+        assert!(!feed.nearly_full());
         offer(&feed, &m); // 8 of 10
-        assert!(rx.nearly_full());
+        assert!(feed.nearly_full());
         for _ in 0..3 {
             rx.recv(); // 5 left: not below 50 %
         }
-        assert!(rx.nearly_full());
+        assert!(feed.nearly_full());
         rx.recv(); // 4 left
-        assert!(!rx.nearly_full());
+        assert!(!feed.nearly_full());
     }
 
     #[test]
     fn nearly_full_by_bytes() {
         let m = msg(100);
         let cost = queue_cost(&m);
-        let (feed, rx) = LogFeed::with_limits(1000, cost * 5);
+        let (feed, _rx) = LogFeed::with_limits(1000, cost * 5);
         for _ in 0..3 {
             offer(&feed, &m);
         }
-        assert!(!rx.nearly_full());
+        assert!(!feed.nearly_full());
         offer(&feed, &m); // 4 of 5 costs
-        assert!(rx.nearly_full());
+        assert!(feed.nearly_full());
     }
 
     #[test]
@@ -373,6 +366,6 @@ mod tests {
         assert!(!feed.is_on());
         feed.set_on(true);
         assert!(feed.is_on());
-        assert_eq!((rx.admitted(), rx.drops(), rx.level()), (0, 0, (0, 0)));
+        assert_eq!((rx.admitted(), feed.drops(), rx.level()), (0, 0, (0, 0)));
     }
 }
