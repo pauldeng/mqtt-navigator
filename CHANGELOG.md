@@ -4,6 +4,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.14] - 2026-12-15
+
 ### Added
 
 - Broker statistics (Mosquitto): **Broker: Show statistics** in the command palette, and a link in the **Details** popover, subscribe to `$SYS/#` if needed and show a summary of the broker values (version, uptime, clients, subscriptions, retained messages, message and data rates, drops, heap) in the details pane.
@@ -368,7 +370,8 @@ First version.
 - The `ms-mqtt-client` library has no limit for the packet size. The app uses a local patch.
 - Software rendering is only partly tested. On Linux the app starts with the Mesa lavapipe driver. Windows WARP, virtual machines and remote desktops are not tested.
 
-[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.13...HEAD
+[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.14...HEAD
+[0.2.14]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.13...v0.2.14
 [0.2.13]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.12...v0.2.13
 [0.2.12]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.11...v0.2.12
 [0.2.11]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.10...v0.2.11
