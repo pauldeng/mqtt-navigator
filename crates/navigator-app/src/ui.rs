@@ -3450,6 +3450,7 @@ impl Navigator {
             .anchor(gpui_kit::Anchor::BottomRight)
             .trigger(
                 Button::new("status-details-button")
+                    .debug_selector(|| "status-details-button".into())
                     .xsmall()
                     .ghost()
                     .label("Details"),
