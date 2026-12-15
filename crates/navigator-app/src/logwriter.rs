@@ -86,10 +86,6 @@ pub struct LogStat {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub logs: HashMap<Uuid, LogStat>,
-    /// Messages that the net thread could not queue for the writer (the queue was full).
-    pub drops: u64,
-    /// The log queue is at 80 % or more (until it is below 50 %).
-    pub nearly_full: bool,
     /// The writer thread is gone. Every log is off.
     pub dead: bool,
 }
@@ -219,8 +215,6 @@ struct Core {
     /// The number of the last entry that was handled.
     last: u64,
     buf: Vec<u8>,
-    drops: u64,
-    nearly_full: bool,
     last_publish: Instant,
     counts_dirty: bool,
     done: bool,
@@ -242,8 +236,6 @@ fn run(
         pending: VecDeque::new(),
         last: 0,
         buf: Vec::new(),
-        drops: 0,
-        nearly_full: false,
         last_publish: Instant::now(),
         counts_dirty: false,
         done: false,
@@ -293,7 +285,7 @@ impl Core {
                     None => break,
                 },
                 entry = rx.recv_async() => match entry {
-                    Some(entry) => {
+                    Some((entry, cleared)) => {
                         // A command whose boundary is below this entry is in the channel already.
                         while self.pending.len() < PENDING_MAX {
                             let Ok(item) = ctl.try_recv() else { break };
@@ -304,7 +296,10 @@ impl Core {
                             break;
                         }
                         self.entry(&entry);
-                        self.watch_queue(rx);
+                        if cleared {
+                            // The UI removes the warning when it reads the queue after a wake-up.
+                            let _ = self.wake.try_send(());
+                        }
                         self.apply_ready();
                     }
                     None => break,
@@ -336,16 +331,6 @@ impl Core {
                     return;
                 }
             }
-        }
-    }
-
-    /// The drops and the 80 % flag show at once. The writer sees them on its next entry: with a
-    /// full queue it always has entries.
-    fn watch_queue(&mut self, rx: &LogRx) {
-        let (drops, full) = (rx.drops(), rx.nearly_full());
-        if (drops, full) != (self.drops, self.nearly_full) {
-            (self.drops, self.nearly_full) = (drops, full);
-            self.publish();
         }
     }
 
@@ -488,7 +473,6 @@ impl Core {
         {
             let mut s = lock(&self.shared);
             s.logs.clone_from(&self.stats);
-            (s.drops, s.nearly_full) = (self.drops, self.nearly_full);
         }
         self.last_publish = Instant::now();
         self.counts_dirty = false;

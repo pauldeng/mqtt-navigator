@@ -47,8 +47,8 @@ pub(super) fn start_writer(
                     // The queue level and the drops come from the queue, also when the writer is
                     // stuck. The drops count from the start of the current connection.
                     let (drops, full) = v.logs.queue_state();
-                    v.log_snap.drops = drops.saturating_sub(v.log_drops_base);
-                    v.log_snap.nearly_full = full;
+                    v.log_drops = drops.saturating_sub(v.log_drops_base);
+                    v.log_full = full;
                     if v.log_snap.dead {
                         v.logs.set_feed(false);
                     }
@@ -566,7 +566,7 @@ impl Navigator {
                 }
             }
         }
-        (writing, bad + usize::from(self.log_snap.drops > 0))
+        (writing, bad + usize::from(self.log_drops > 0))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -828,7 +828,7 @@ impl Navigator {
         }
         let (writing, problems) = self.log_summary();
         let rows = self.logs_open.then(|| Rc::new(self.log_row_data()));
-        let (drops, full) = (self.log_snap.drops, self.log_snap.nearly_full);
+        let (drops, full) = (self.log_drops, self.log_full);
         let full_rules = self.log_rules().len() >= MAX_LOGS;
         let any_on = self.any_log_on();
         let weak = cx.entity().downgrade();
