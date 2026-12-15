@@ -504,27 +504,13 @@ struct Opened {
 
 /// The text for the user of an I/O error. It has no path and no payload.
 fn io_text(e: &io::Error) -> String {
-    if disk_full(e) {
-        return "The disk is full.".into();
-    }
     match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => "The disk is full.".into(),
         io::ErrorKind::PermissionDenied => "The app has no permission for this file.".into(),
         io::ErrorKind::AlreadyExists => "The file exists now.".into(),
         io::ErrorKind::NotFound => "The folder does not exist.".into(),
         _ => format!("The file cannot be written ({e})."),
     }
-}
-
-/// ENOSPC and EDQUOT (Unix), ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL (Windows).
-fn disk_full(e: &io::Error) -> bool {
-    const CODES: &[i32] = if cfg!(windows) {
-        &[112, 39]
-    } else if cfg!(target_os = "macos") {
-        &[28, 69]
-    } else {
-        &[28, 122]
-    };
-    e.kind() == io::ErrorKind::StorageFull || e.raw_os_error().is_some_and(|c| CODES.contains(&c))
 }
 
 /// `path` with the links of its existing part resolved.
