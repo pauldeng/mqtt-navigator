@@ -39,7 +39,9 @@ impl LogSpec {
         if let Some(why) = topic::filter_error(&self.filter) {
             return Err(format!("The topic filter is not valid ({why})."));
         }
-        self.fields.validate().map_err(|e| e.to_string())?;
+        if !self.fields.any() {
+            return Err("Turn on at least one field.".into());
+        }
         if !self.path.is_absolute() {
             return Err("The file path must be absolute.".into());
         }

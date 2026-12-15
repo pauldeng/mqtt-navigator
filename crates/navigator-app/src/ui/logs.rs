@@ -99,12 +99,6 @@ fn spec_mut(rules: &mut [LogRule], id: Uuid) -> Option<&mut LogSpec> {
     })
 }
 
-/// An open that the writer has not answered yet.
-pub(super) struct LogPending {
-    /// Subscribe to the filter when the log is open.
-    subscribe: bool,
-}
-
 impl Navigator {
     /// Opens the logs of the profile that are on, for the connect `generation`. It turns the
     /// feed on before the connect goes out, so the first message of the session is in the file.
@@ -140,7 +134,12 @@ impl Navigator {
         };
         match self.logs.open(req) {
             Ok(()) => {
-                self.log_pending.insert(spec.id, LogPending { subscribe });
+                // Only a log with "also subscribe" waits for the answer of the writer.
+                if subscribe {
+                    self.log_pending.insert(spec.id);
+                } else {
+                    self.log_pending.remove(&spec.id);
+                }
             }
             Err(why) => tracing::warn!(why, "A log did not start"),
         }
@@ -169,17 +168,17 @@ impl Navigator {
         }
         let answered: Vec<Uuid> = self
             .log_pending
-            .keys()
+            .iter()
             .filter(|id| self.log_stat(id).is_some())
             .copied()
             .collect();
         for id in answered {
-            let pending = self.log_pending.remove(&id);
+            self.log_pending.remove(&id);
             let failed = self
                 .log_stat(&id)
                 .is_some_and(|s| matches!(s.state, LogState::Failed(_)));
-            if let (false, Some(p)) = (failed, pending) {
-                self.log_opened(id, p.subscribe, cx);
+            if !failed {
+                self.log_opened(id, cx);
             }
         }
         // A failure of an old attempt does not count (`log_stat`). A rule that is off already
@@ -222,17 +221,12 @@ impl Navigator {
             .then_some(stat)
     }
 
-    fn log_opened(&mut self, id: Uuid, subscribe: bool, cx: &mut Context<Self>) {
-        let Some(spec) = self
-            .log_rules()
-            .iter()
-            .filter_map(LogRule::spec)
-            .find(|s| s.id == id)
-        else {
+    fn log_opened(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(spec) = self.log_spec(id) else {
             return;
         };
         let filter = spec.filter.clone();
-        if subscribe && self.is_live() && self.coverage_of(&filter).offers_subscribe() {
+        if self.is_live() && self.coverage_of(&filter).offers_subscribe() {
             self.subscribe_for_log(&filter, cx);
         }
     }
@@ -241,13 +235,7 @@ impl Navigator {
     /// profile keeps it for the session only). A live connection starts the log at once. A stop
     /// goes to the writer in any state, so no row stays at "Stopping…".
     pub(super) fn set_log_on(&mut self, id: Uuid, on: bool, cx: &mut Context<Self>) {
-        let Some(spec) = self
-            .log_rules()
-            .iter()
-            .filter_map(LogRule::spec)
-            .find(|s| s.id == id)
-            .cloned()
-        else {
+        let Some(spec) = self.log_spec(id).cloned() else {
             return;
         };
         self.change_rules(|r| {
@@ -491,6 +479,14 @@ impl Navigator {
     /// The rules of the active profile.
     fn log_rules(&self) -> &[LogRule] {
         self.profile.as_ref().map_or(&[], |p| p.logs.as_slice())
+    }
+
+    /// The valid log rule of the active profile with this id.
+    fn log_spec(&self, id: Uuid) -> Option<&LogSpec> {
+        self.log_rules()
+            .iter()
+            .filter_map(LogRule::spec)
+            .find(|s| s.id == id)
     }
 
     /// Computes the coverage of a filter again from the subscription rows (a handful of rows).
@@ -751,13 +747,7 @@ impl Navigator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let spec = id.and_then(|id| {
-            self.log_rules()
-                .iter()
-                .filter_map(LogRule::spec)
-                .find(|s| s.id == id)
-                .cloned()
-        });
+        let spec = id.and_then(|id| self.log_spec(id).cloned());
         let form = match spec {
             Some(s) => super::logdialog::LogForm {
                 edit: Some(s.id),

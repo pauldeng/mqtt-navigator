@@ -116,24 +116,10 @@ impl Default for LogFields {
     }
 }
 
-/// A field set that no record can use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum LogFieldsError {
-    #[error("Turn on at least one field.")]
-    NoField,
-}
-
 impl LogFields {
-    /// At least one field must be on.
-    pub fn validate(&self) -> Result<(), LogFieldsError> {
-        let any = self.ts
-            || self.topic
-            || self.payload
-            || self.qos
-            || self.retain
-            || self.size
-            || self.props;
-        any.then_some(()).ok_or(LogFieldsError::NoField)
+    /// True if at least one field is on. A set with no field gives no record.
+    pub fn any(&self) -> bool {
+        self.ts || self.topic || self.payload || self.qos || self.retain || self.size || self.props
     }
 }
 
@@ -377,18 +363,18 @@ mod tests {
     }
 
     #[test]
-    fn fields_default_and_validate() {
+    fn fields_default_and_any() {
         let d = LogFields::default();
         assert!(d.ts && d.topic && d.payload && !d.qos && !d.retain && !d.size && !d.props);
-        assert_eq!(d.validate(), Ok(()));
+        assert!(d.any());
         let none = LogFields {
             ts: false,
             topic: false,
             payload: false,
             ..d
         };
-        assert_eq!(none.validate(), Err(LogFieldsError::NoField));
-        assert_eq!(LogFields { qos: true, ..none }.validate(), Ok(()));
+        assert!(!none.any());
+        assert!(LogFields { qos: true, ..none }.any());
         // The saved form: a missing key takes the default.
         let f: LogFields = serde_json::from_str(r#"{"size":true}"#).expect("parse");
         assert_eq!(f, LogFields { size: true, ..d });
