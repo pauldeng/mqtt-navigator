@@ -910,6 +910,7 @@ mod broker_tests {
         net: Net,
         publisher: Net,
         writer: LogWriter,
+        wake: mpsc::Receiver<()>,
         feed: LogFeed,
         dir: tempfile::TempDir,
         topic: String,
@@ -917,10 +918,14 @@ mod broker_tests {
     }
 
     fn rig(cfg: Config) -> Rig {
-        let mut net = Net::start(NetLimits::default());
+        rig_with(cfg, NetLimits::default())
+    }
+
+    fn rig_with(cfg: Config, limits: NetLimits) -> Rig {
+        let mut net = Net::start(limits);
         let rx = net.log_rx.take().expect("log queue");
         let feed = net.log_feed();
-        let (writer, _wake) = LogWriter::start(feed.clone(), rx, cfg);
+        let (writer, wake) = LogWriter::start(feed.clone(), rx, cfg);
         let publisher = Net::start(NetLimits::default());
         let g = publisher.connect(config(&[])).expect("connect");
         until("the publisher", || {
@@ -931,6 +936,7 @@ mod broker_tests {
             net,
             publisher,
             writer,
+            wake,
             feed,
             dir: tempfile::tempdir().expect("dir"),
             topic: format!("lw/{}", rid()),
@@ -1152,6 +1158,55 @@ mod broker_tests {
         for i in from..to {
             r.send("b", format!("m{i}").as_bytes(), Qos::AtMostOnce, false);
         }
+    }
+
+    /// The UI shows "Log queue nearly full" from the last wake-up. The warning must go away
+    /// soon after the writer takes the queue below 50 %, not at the next count update (once a
+    /// second). Big messages fill the byte limit with a few entries.
+    #[test]
+    fn the_nearly_full_warning_clears_at_once_when_the_queue_drains_below_half() {
+        let limits = NetLimits {
+            queue_bytes: 256 * 1024 * 1024,
+            ..NetLimits::default()
+        };
+        let slow_writer = Config {
+            tz: TimeZone::UTC,
+            protected: Vec::new(),
+            wrap: Some(Arc::new(|f| {
+                Box::new(Fault {
+                    delay: Duration::from_millis(20),
+                    ..Fault::new(f)
+                })
+            })),
+        };
+        let mut r = rig_with(slow_writer, limits);
+        let a = r.req(1, "a.jsonl", 0);
+        r.connect(vec![a]);
+        let big = vec![b'x'; 512 * 1024];
+        for _ in 0..70 {
+            r.send("b", &big, Qos::AtMostOnce, false);
+        }
+        // What the UI does on each wake-up: read the queue state.
+        let mut shown = false;
+        let mut read = |r: &mut Rig| {
+            if r.wake.try_recv().is_ok() {
+                shown = r.writer.queue_state().1;
+            }
+            shown
+        };
+        until("the warning", || read(&mut r));
+        let mut below = None;
+        until("the warning to clear", || {
+            if below.is_none() && !r.writer.queue_state().1 {
+                below = Some(Instant::now());
+            }
+            !read(&mut r)
+        });
+        let late = below.expect("the queue went below 50 %").elapsed();
+        assert!(
+            late < Duration::from_millis(150),
+            "the warning stayed {late:?}"
+        );
     }
 
     #[test]
