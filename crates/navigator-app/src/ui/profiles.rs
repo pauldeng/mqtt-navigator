@@ -485,6 +485,7 @@ impl Navigator {
         self.sel_msg = None;
         self.sel_topic = None;
         self.detail_of = DetailOf::Nothing;
+        self.stats_open = false;
         self.anchor = None;
         // Ids repeat across stores: the Tree anchor and reveal of the old store end here.
         self.tree_paint = None;
