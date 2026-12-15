@@ -5248,11 +5248,7 @@ fn sub_menu_items(
         let f = f.to_string();
         // The menu closes first and gives the focus to the list. The dialog then gives it back.
         cx.defer_in(w, move |v, w, cx| {
-            v.open_log_dialog(
-                logdialog::LogForm::new(navigator_core::topic::inner(&f).unwrap_or(&f).to_string()),
-                w,
-                cx,
-            )
+            v.open_log_dialog(logdialog::LogForm::new(inner_filter(&f)), w, cx)
         });
     }));
     menu = menu.separator();
@@ -5288,6 +5284,17 @@ fn sub_menu_items(
             .danger()
             .disabled(removing),
     )
+}
+
+/// The filter of a subscription row: the inner filter of `$share/<group>/<filter>`.
+fn inner_filter(filter: &str) -> String {
+    match filter
+        .strip_prefix("$share/")
+        .and_then(|r| r.split_once('/'))
+    {
+        Some((_, inner)) => inner.to_string(),
+        None => filter.to_string(),
+    }
 }
 
 /// A stable number for the element id of a tree row. `NodeId` keeps its fields private, and the
@@ -5603,6 +5610,12 @@ pub(crate) fn row_look(theme: &Theme, selected: bool, list_focused: bool) -> Row
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_share_prefix_is_cut_also_when_the_group_is_odd() {
+        assert_eq!(super::inner_filter("$share/g\u{1}/plant/#"), "plant/#");
+        assert_eq!(super::inner_filter("plant/#"), "plant/#");
+    }
+
     // Not `use super::*`: the gpui glob import brings its own `test` macro.
     use super::{
         COALESCE, Caller, ConnState, ConnectionDetails, DetailsCache, GenGate, Protocol,

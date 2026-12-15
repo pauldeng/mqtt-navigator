@@ -187,7 +187,7 @@ impl Filter {
 }
 
 /// The filter without a `$share/<group>/` prefix. `None` if the filter is not valid.
-pub fn inner(filter: &str) -> Option<&str> {
+fn inner(filter: &str) -> Option<&str> {
     check_filter(filter)
         .is_ok()
         .then(|| shared_inner(filter).flatten().unwrap_or(filter))
