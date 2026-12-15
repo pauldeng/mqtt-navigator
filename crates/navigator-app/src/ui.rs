@@ -2714,6 +2714,8 @@ impl Navigator {
         if self.detail_of == DetailOf::Nothing {
             return;
         }
+        // The row is the subject, also when the broker summary was open.
+        self.stats_open = false;
         if self.narrow {
             self.open_details_sheet(window, cx);
         } else {
