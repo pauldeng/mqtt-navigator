@@ -24,39 +24,23 @@ fn local(at: SystemTime, tz: &TimeZone) -> jiff::ZonedDateTime {
     ts.to_zoned_datetime(tz.clone())
 }
 
-/// `hh:mm:ss.mmm` of a zoned time. Milliseconds are cut, not rounded.
-fn clock(z: &jiff::ZonedDateTime, millis: bool) -> String {
-    let (h, m, s) = (z.hour(), z.minute(), z.second());
-    if millis {
-        format!(
-            "{h:02}:{m:02}:{s:02}.{:03}",
-            z.subsec_nanosecond() / 1_000_000
-        )
-    } else {
-        format!("{h:02}:{m:02}:{s:02}")
-    }
-}
-
-/// Local time as `hh:mm:ss.mmm`, or `hh:mm:ss` without `millis`.
+/// Local time as `hh:mm:ss.mmm`, or `hh:mm:ss` without `millis`. Milliseconds are cut, not
+/// rounded.
 pub fn format_time(at: SystemTime, tz: &TimeZone, millis: bool) -> String {
-    clock(&local(at, tz), millis)
+    let z = local(at, tz);
+    if millis {
+        z.strftime("%H:%M:%S%.3f").to_string()
+    } else {
+        z.strftime("%H:%M:%S").to_string()
+    }
 }
 
 /// The `ts` of a log record: RFC 3339 local time with 3 fraction digits and the offset, for
 /// example `2026-12-14T21:47:38.123+12:00`. The time part is the text that [`format_time`] gives.
 pub fn log_ts(at: SystemTime, tz: &TimeZone) -> String {
-    let z = local(at, tz);
-    let off = z.offset().seconds();
-    let (sign, off) = if off < 0 { ('-', -off) } else { ('+', off) };
-    format!(
-        "{:04}-{:02}-{:02}T{}{sign}{:02}:{:02}",
-        z.year(),
-        z.month(),
-        z.day(),
-        clock(&z, true),
-        off / 3600,
-        off / 60 % 60
-    )
+    local(at, tz)
+        .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        .to_string()
 }
 
 /// A number with a space between each group of three digits, for example `1 240`.
