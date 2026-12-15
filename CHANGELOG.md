@@ -4,8 +4,13 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- Broker statistics (Mosquitto): **Broker: Show statistics** in the command palette, and a link in the **Details** popover, subscribe to `$SYS/#` if needed and show a summary of the broker values (version, uptime, clients, subscriptions, retained messages, message and data rates, drops, heap) in the details pane.
+
 ### Fixed
 
+- A `$SYS/#` row no longer causes the hint "Remove # to receive only your filters?".
 - On Windows, a full disk quota stops a log with "The disk is full.", as on Linux and macOS.
 
 ## [0.2.13] - 2026-12-15
