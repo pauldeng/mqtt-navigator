@@ -38,9 +38,12 @@ pub fn format_time(at: SystemTime, tz: &TimeZone, millis: bool) -> String {
 /// The `ts` of a log record: RFC 3339 local time with 3 fraction digits and the offset, for
 /// example `2026-12-14T21:47:38.123+12:00`. The time part is the text that [`format_time`] gives.
 pub fn log_ts(at: SystemTime, tz: &TimeZone) -> String {
-    local(at, tz)
-        .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
-        .to_string()
+    let z = local(at, tz);
+    // The offset has no seconds, also for a zone like LMT -0:19:32.
+    let off = z.offset().seconds();
+    let (sign, off) = if off < 0 { ('-', -off) } else { ('+', off) };
+    let date_time = z.strftime("%Y-%m-%dT%H:%M:%S%.3f");
+    format!("{date_time}{sign}{:02}:{:02}", off / 3600, off / 60 % 60)
 }
 
 /// A number with a space between each group of three digits, for example `1 240`.
@@ -209,6 +212,11 @@ mod tests {
             assert_eq!(ts, format!("{date}T{ui}{tail}"));
         }
         assert_eq!(log_ts(at, &zone(0)), "2026-11-11T12:04:01.120+00:00");
+        // An offset with seconds (LMT) gives hours and minutes only.
+        let lmt = TimeZone::fixed(jiff::tz::Offset::from_seconds(19 * 60 + 32).expect("offset"));
+        assert!(log_ts(at, &lmt).ends_with("+00:19"));
+        let lmt = TimeZone::fixed(jiff::tz::Offset::from_seconds(-(19 * 60 + 32)).expect("offset"));
+        assert!(log_ts(at, &lmt).ends_with("-00:19"));
     }
 
     #[test]
