@@ -1962,13 +1962,13 @@ async fn log_feed_queues_messages_only_when_on() {
         let e = tokio::time::timeout(WAIT, rx.recv_async())
             .await
             .expect("no entry");
-        let (e, _) = e.expect("entry");
+        let e = e.expect("entry");
         assert_eq!((e.number, e.msg.generation), (want, gen1));
         assert_eq!(&*e.msg.topic, format!("{p}/on{}", want - 1));
         assert_eq!(&e.msg.payload[..], [(want - 1) as u8]);
     }
     assert_eq!(
-        (rx.level(), feed.drops(), feed.nearly_full()),
+        (rx.level(), rx.drops(), rx.nearly_full()),
         ((0, 0), 0, false)
     );
 
@@ -2011,7 +2011,7 @@ async fn a_full_ui_queue_does_not_starve_the_log() {
         queue_len: 4,
         ..NetLimits::default()
     };
-    let (net, feed, rx) = logging_client(limits, &p).await;
+    let (net, _feed, rx) = logging_client(limits, &p).await;
     let mut publisher = Publisher::connect("127.0.0.1", 18830)
         .await
         .expect("publisher");
@@ -2030,11 +2030,7 @@ async fn a_full_ui_queue_does_not_starve_the_log() {
     while rx.admitted() < N && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(
-        (rx.admitted(), feed.drops()),
-        (N, 0),
-        "the log lost messages"
-    );
+    assert_eq!((rx.admitted(), rx.drops()), (N, 0), "the log lost messages");
     assert!(
         net.stats.drops.load(Ordering::Relaxed) > 0,
         "the UI queue was not full"
@@ -2078,8 +2074,8 @@ async fn a_full_log_queue_counts_drops_and_the_ui_gets_every_message() {
     }
     let cap = (navigator_core::net::LOG_QUEUE_BYTES / cost) as u64;
     assert!(cap < N, "the burst does not fill the log queue");
-    assert_eq!((rx.admitted(), feed.drops()), (cap, N - cap));
-    assert!(feed.nearly_full());
+    assert_eq!((rx.admitted(), rx.drops()), (cap, N - cap));
+    assert!(rx.nearly_full());
     tokio::time::timeout(WAIT, wake_rx.recv())
         .await
         .expect("no wake-up")
