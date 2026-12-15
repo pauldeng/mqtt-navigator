@@ -305,6 +305,25 @@ struct Inputs {
     stats: Option<Body>,
 }
 
+/// What "Broker: Show statistics" does with the state of the `$SYS/#` row.
+#[derive(Debug, PartialEq, Eq)]
+enum StatsAction {
+    /// No row: subscribe, then open.
+    Add,
+    /// A row exists (also a failed one or a failed removal): change nothing, open.
+    Open,
+    /// The UNSUBSCRIBE is pending: tell the user, do not open.
+    Refuse,
+}
+
+fn stats_action(row: Option<&SubState>) -> StatsAction {
+    match row {
+        None => StatsAction::Add,
+        Some(SubState::Removing) => StatsAction::Refuse,
+        Some(_) => StatsAction::Open,
+    }
+}
+
 impl Navigator {
     /// The broker summary is on screen.
     pub(super) fn stats_shown(&self) -> bool {
@@ -1126,8 +1145,8 @@ impl Navigator {
         if !self.connected() {
             return;
         }
-        match self.subs.get(SYS_FILTER).map(|s| &s.state) {
-            Some(st) if st.removal_accepted() => {
+        match stats_action(self.subs.get(SYS_FILTER).map(|s| &s.state)) {
+            StatsAction::Refuse => {
                 window.push_notification(
                     Notification::warning(
                         "The $SYS/# subscription is being removed. Try again when it is gone.",
@@ -1136,9 +1155,8 @@ impl Navigator {
                 );
                 return;
             }
-            // Pending, active or failed: the row stays as it is.
-            Some(_) => {}
-            None => {
+            StatsAction::Open => {}
+            StatsAction::Add => {
                 let req = self.subs.new_req();
                 if let Err(e) =
                     self.send_subscribe(SYS_FILTER, Qos::AtMostOnce, SubOptions::default(), req)
@@ -1559,15 +1577,23 @@ impl DetailsPane {
                                         .child(*label),
                                 )
                                 .child(div().min_w_0().text_right().child(value.clone()))
-                        })),
+                        }))
+                        // Under the last row, and it scrolls with the rows.
+                        .child(
+                            muted(format!(
+                                "Last received {}",
+                                crate::messages::format_time(*last, &inputs.tz, false)
+                            ))
+                            .pt_2(),
+                        )
+                        .when(*disconnected, |d| {
+                            d.child(
+                                div()
+                                    .pt_1()
+                                    .child(Tag::secondary().xsmall().child("Disconnected")),
+                            )
+                        }),
                 )
-                .child(muted(format!(
-                    "Last received {}",
-                    crate::messages::format_time(*last, &inputs.tz, false)
-                )))
-                .when(*disconnected, |d| {
-                    d.child(Tag::secondary().xsmall().child("Disconnected"))
-                })
                 .into_any_element(),
         };
         v_flex()
@@ -2237,6 +2263,24 @@ impl Render for DetailsPane {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_second_run_of_broker_statistics_follows_the_row_state() {
+        use super::{StatsAction::*, stats_action};
+        use crate::ui::SubState;
+        use navigator_core::Qos;
+        assert_eq!(stats_action(None), Add);
+        for s in [
+            SubState::Pending,
+            SubState::Active(Qos::AtMostOnce),
+            SubState::Failed("no".into()),
+            SubState::NotRemoved("full".into()),
+            SubState::RemoveFailed("no".into()),
+        ] {
+            assert_eq!(stats_action(Some(&s)), Open, "{s:?}");
+        }
+        assert_eq!(stats_action(Some(&SubState::Removing)), Refuse);
+    }
+
     use super::{Decoder, decode, highlights_json};
     use std::sync::atomic::AtomicBool;
 
