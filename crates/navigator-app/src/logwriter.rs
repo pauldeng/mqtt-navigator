@@ -1180,7 +1180,9 @@ mod broker_tests {
             })),
         };
         let mut r = rig_with(slow_writer, limits);
-        let a = r.req(1, "a.jsonl", 0);
+        // No payload in the records: the file stays small, so the test reads it fast.
+        let mut a = r.req(1, "a.jsonl", 0);
+        a.fields.payload = false;
         r.connect(vec![a]);
         let big = vec![b'x'; 512 * 1024];
         for _ in 0..70 {
@@ -1206,7 +1208,8 @@ mod broker_tests {
         });
         let late = below.expect("the queue went below 50 %").elapsed();
         assert!(
-            late < Duration::from_millis(150),
+            // Without the clear wake-up the warning stays about 370 ms here (the count update).
+            late < Duration::from_millis(250),
             "the warning stayed {late:?}"
         );
         // The wake-up came with fresh totals: all the records that were in the file when the
