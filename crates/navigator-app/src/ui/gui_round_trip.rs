@@ -3108,6 +3108,135 @@ fn the_pane_draws_for_its_topic_and_not_for_other_topics(cx: &mut TestAppContext
     assert_eq!(cx.update(|_, cx| editor.read(cx).value().to_string()), "bb");
 }
 
+/// "Broker: Show statistics" from the palette and from the Details popover, with Mosquitto and
+/// its shipped `sys_interval`: the broker sends `version` when the subscription starts, so the
+/// test needs no 10 s tick. The second run keeps the one `$SYS/#` row. In a narrow window the
+/// sheet closes with the focus on the list, and Enter opens the selected topic, not the summary.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn broker_statistics_show_from_the_palette_and_the_popover_and_the_sheet_closes_with_the_list_focus(
+    cx: &mut TestAppContext,
+) {
+    use crate::brokerstats::{Body, SYS_FILTER};
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let topic = format!("bs{}", rid());
+    subscribe(cx, &nav, &topic);
+    publish(cx, &topic, "x", true);
+    wait(cx, "the message", |cx| {
+        nav.read_with(cx, |v, _| v.store.find(&topic).is_some())
+    });
+    click_at(cx, "view-switch", 0.75);
+    draw_twice(cx);
+    let at = row_center(cx, &nav, &topic);
+    cx.simulate_click(at, Modifiers::none());
+    draw_twice(cx);
+    let state = |cx: &mut VisualTestContext| {
+        nav.read_with(cx, |v, _| {
+            (v.sel_topic, v.selection, v.view, v.show_only.clone())
+        })
+    };
+    let before = state(cx);
+    assert!(before.0.is_some());
+    let sys_rows = |cx: &mut VisualTestContext| {
+        nav.read_with(cx, |v, _| {
+            v.subs
+                .rows
+                .iter()
+                .filter(|s| &*s.filter == SYS_FILTER)
+                .map(|s| (s.req, s.state.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    assert!(sys_rows(cx).is_empty());
+
+    // The palette.
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Broker: Show statistics");
+    cx.simulate_keystrokes("enter");
+    wait(cx, "the Version row", |cx| {
+        nav.read_with(cx, |v, _| {
+            matches!(v.stats_body(), Body::Rows { rows, .. }
+                if rows.iter().any(|r| r.0 == "Version" && r.1.contains("mosquitto version")))
+        })
+    });
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("bstats-title").is_some(),
+        "no summary header"
+    );
+    assert!(
+        cx.debug_bounds("bstats-Version").is_some(),
+        "no Version row"
+    );
+    let rows = sys_rows(cx);
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].1, SubState::Active(_) | SubState::Pending));
+    assert_eq!(
+        state(cx),
+        before,
+        "the action changed the selection or the view"
+    );
+    let req = rows[0].0;
+
+    // The popover, a second run: the same row.
+    click(cx, "close-details");
+    draw_twice(cx);
+    assert!(!nav.read_with(cx, |v, _| v.stats_open || v.details_open));
+    click(cx, "status-details-button");
+    cx.run_until_parked();
+    draw_twice(cx);
+    click(cx, "show-broker-stats");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| v.stats_open && v.details_open));
+    let rows = sys_rows(cx);
+    assert_eq!(rows.len(), 1, "a second $SYS/# row");
+    assert_eq!(rows[0].0, req, "a new request for the same row");
+    assert_eq!(state(cx), before);
+
+    // A narrow window: select the topic, open the summary, close the sheet.
+    click(cx, "close-details");
+    cx.simulate_resize(size(px(800.), px(600.)));
+    draw_twice(cx);
+    let at = row_center(cx, &nav, &topic);
+    cx.simulate_click(at, Modifiers::none());
+    draw_twice(cx);
+    cx.run_until_parked();
+    assert!(
+        nav.read_with(cx, |v, _| v.sheet_open),
+        "no sheet for the topic"
+    );
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+    assert!(!nav.read_with(cx, |v, _| v.sheet_open));
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_input("Broker: Show statistics");
+    cx.simulate_keystrokes("enter");
+    settle_dialog(cx);
+    assert!(
+        nav.read_with(cx, |v, _| v.sheet_open && v.stats_open),
+        "no summary sheet"
+    );
+    cx.simulate_keystrokes("escape");
+    settle_dialog(cx);
+    let list = nav.read_with(cx, |v, _| v.list_focus.clone());
+    assert!(!nav.read_with(cx, |v, _| v.sheet_open || v.stats_open));
+    assert!(
+        cx.update(|w, _| list.is_focused(w)),
+        "the list has no focus"
+    );
+    cx.simulate_keystrokes("enter");
+    settle_dialog(cx);
+    assert!(nav.read_with(cx, |v, _| v.sheet_open && !v.stats_open));
+    assert_eq!(
+        nav.read_with(cx, |v, _| v.selected_topic().map(|t| t.0)),
+        Some(topic.clone()),
+        "Enter did not open the selected topic"
+    );
+    assert_eq!(sys_rows(cx).len(), 1);
+}
+
 /// The broker summary draws again for a second value of `uptime`, not only for the first
 /// `version`. It needs no broker.
 #[gpui_kit::test]
