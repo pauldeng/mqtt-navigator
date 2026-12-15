@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use navigator_core::logrule::{LogRule, LogSpec, MAX_LOGS};
+use navigator_core::logrule::{LogRule, LogSpec, MAX_LOGS, rule_problem};
 use navigator_core::net::Net;
 use uuid::Uuid;
 
@@ -600,19 +600,19 @@ impl Navigator {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let spec = save.spec;
-        spec.check()?;
         let rules = self.log_rules();
-        let others = rules
+        let others: Vec<(String, std::path::PathBuf)> = rules
             .iter()
             .filter_map(LogRule::spec)
-            .filter(|s| s.id != spec.id);
-        if others.clone().any(|s| s.filter == spec.filter) {
-            return Err("A log of this connection has this filter already.".into());
-        }
-        if others.clone().any(|s| s.path == spec.path) {
-            return Err("Another log of this connection writes to this file.".into());
-        }
+            .filter(|s| s.id != spec.id)
+            .map(|s| (s.filter.clone(), s.path.clone()))
+            .collect();
         let replaced = save.replaces.is_some();
+        let full = !save.edit && rules.len() - usize::from(replaced) >= MAX_LOGS;
+        let path = Some(spec.path.as_path());
+        if let Some(p) = rule_problem(&others, full, &spec.filter, spec.fields, path) {
+            return Err(p.text);
+        }
         if save.edit {
             let off = rules
                 .iter()
@@ -621,8 +621,6 @@ impl Navigator {
             if !off {
                 return Err("Turn off the log to edit it.".into());
             }
-        } else if rules.len() - usize::from(replaced) >= MAX_LOGS {
-            return Err("A connection can have 5 logs.".into());
         }
         if save.subscribe
             && self
