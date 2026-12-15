@@ -202,6 +202,22 @@ The status bar has a **Details** button. While you are connected, its popover st
 
 If a broker refuses the connection or closes it with a server reference, the error text ends with "Server reference: …". The reference names another server. The app does not connect to it by itself.
 
+## Broker statistics
+
+Mosquitto sends statistics under `$SYS`. The app shows the main ones as a short list. Use **Broker: Show statistics** in the command palette, or the **Show broker statistics** link next to **Connection details**. Both are available only while you are connected.
+
+- The action adds the subscription `$SYS/#` (QoS 0) if the list has no such row. The row shows in the subscription list. You can remove it, and a saved connection keeps it, like any other row. If the row exists, the action changes nothing in it. The action does not change the tree, the list, the filters, Show only or your selection.
+- The details pane (or the sheet in a narrow window) shows **Broker statistics**: Version, Uptime, Clients connected, Subscriptions, Retained messages, MQTT packets in and out (for each minute), Data in and out (for each minute), Dropped publishes since start and Heap in use. A line shows only when the broker sent a value for it. A muted line under the list shows "Last received" with the arrival time of the newest value.
+- A selection in the tree or the list shows that topic again. The close button closes the summary, and the focus returns to the list. **Enter** on the list then opens the selected row, not the summary. The summary also closes when the `$SYS/#` row goes away.
+- Paused: "Resume to see broker statistics." Not connected: the lines stay and show the tag "Disconnected". If the `$SYS/#` subscription failed, the pane shows the reason and "Select Retry in the subscription menu."
+- Only Mosquitto is supported. EMQX refuses `$SYS/#` in its default setup. HiveMQ CE sends no `$SYS` topics. For other brokers, the pane says "No broker statistics to show." The tree shows the raw `$SYS` topics, if the broker sends them.
+
+Limits:
+
+- If you remove the `$SYS/#` row, the action does not run again until the broker has confirmed the removal. The app says "The $SYS/# subscription is being removed. Try again when it is gone."
+- Mosquitto sends `version` when you subscribe and `uptime` at each `sys_interval` (10 s by default). It sends many other values only when they change. After **Clear**, or after the memory limit removed a value, some lines stay empty until the broker sends that value again. A reconnect can restore retained values if the subscription options allow it.
+- A `$SYS/#` row does not trigger the "Remove #" hint: `#` does not match topics that start with `$`.
+
 ## View messages
 
 The centre pane has two views. Switch with **Messages | Tree**, `Ctrl/Cmd+1` or `Ctrl/Cmd+2`. The app remembers your choice.
