@@ -297,8 +297,9 @@ impl Core {
                         }
                         self.entry(&entry);
                         if cleared {
-                            // The UI removes the warning when it reads the queue after a wake-up.
-                            let _ = self.wake.try_send(());
+                            // The UI removes the warning when it reads the queue after this
+                            // wake-up. It gets fresh totals with it.
+                            self.publish();
                         }
                         self.apply_ready();
                     }
@@ -670,7 +671,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
-            Ok(())
+            self.file.sync_data()
         }
     }
 
@@ -1180,9 +1181,11 @@ mod broker_tests {
         };
         until("the warning", || read(&mut r));
         let mut below = None;
+        let mut lines_below = 0;
         until("the warning to clear", || {
             if below.is_none() && !r.writer.queue_state().1 {
                 below = Some(Instant::now());
+                lines_below = r.lines("a.jsonl").len() as u64;
             }
             !read(&mut r)
         });
@@ -1190,6 +1193,13 @@ mod broker_tests {
         assert!(
             late < Duration::from_millis(150),
             "the warning stayed {late:?}"
+        );
+        // The wake-up came with fresh totals: all the records that were in the file when the
+        // queue went below 50 % are in the snapshot. A count update that came earlier has less.
+        let records = r.writer.snapshot().logs[&Uuid::from_u128(1)].records;
+        assert!(
+            records >= lines_below,
+            "{records} records in the snapshot, {lines_below} in the file"
         );
     }
 
