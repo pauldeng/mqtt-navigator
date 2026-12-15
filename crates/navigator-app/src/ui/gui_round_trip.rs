@@ -3289,6 +3289,56 @@ fn the_broker_summary_draws_again_for_a_new_uptime(cx: &mut TestAppContext) {
     assert!(!nav.read_with(cx, |v, _| v.stats_open));
 }
 
+/// The summary ends when the `$SYS/#` row goes with a new subscription list that is not dirty
+/// (a profile switch or a reconnect), and when a wider window closes the sheet. No broker.
+#[gpui_kit::test]
+fn the_broker_summary_ends_with_its_row_and_with_the_sheet(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    let open_stats = |cx: &mut VisualTestContext| {
+        nav.update(cx, |v, cx| {
+            v.subs.push(
+                crate::brokerstats::SYS_FILTER,
+                navigator_core::Qos::AtMostOnce,
+            );
+            v.stats_open = true;
+            v.details_open = true;
+            cx.notify();
+        });
+        draw_twice(cx);
+        assert!(nav.read_with(cx, |v, _| v.stats_open));
+    };
+    open_stats(cx);
+    nav.update(cx, |v, cx| {
+        v.subs = Default::default();
+        cx.notify();
+    });
+    draw_twice(cx);
+    assert!(
+        !nav.read_with(cx, |v, _| v.stats_open),
+        "the old values stay"
+    );
+    // A narrow window: the sheet shows the summary. A wider window closes the sheet and the
+    // summary.
+    cx.simulate_resize(size(px(800.), px(600.)));
+    draw_twice(cx);
+    nav.update(cx, |v, cx| {
+        v.subs.push(
+            crate::brokerstats::SYS_FILTER,
+            navigator_core::Qos::AtMostOnce,
+        );
+        v.stats_open = true;
+        cx.notify();
+    });
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.open_details_sheet(w, cx)));
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| v.sheet_open && v.stats_open));
+    cx.simulate_resize(size(px(1400.), px(900.)));
+    draw_twice(cx);
+    settle_dialog(cx);
+    assert!(nav.read_with(cx, |v, _| !v.sheet_open && !v.stats_open));
+}
+
 /// A selection that changes while the window is too narrow for the pane: the pane has it in the
 /// frame where a wider window shows it again. It needs no broker.
 #[gpui_kit::test]
