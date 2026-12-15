@@ -51,6 +51,7 @@ impl Navigator {
             Cmd::RowHeight2 => self.set_row_height(true, cx),
             Cmd::ToggleDetails => self.toggle_details(window, cx),
             Cmd::DetailsOpen => self.open_details(window, cx),
+            Cmd::BrokerStats => self.show_broker_stats(window, cx),
             Cmd::ToggleExpand => self.set_expanded(!self.expanded, window, cx),
             Cmd::Decoder(pick) => {
                 self.in_pane(window, cx, move |p, w, cx| p.set_decoder(pick, w, cx))

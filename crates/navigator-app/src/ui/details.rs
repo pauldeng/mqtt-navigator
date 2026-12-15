@@ -11,6 +11,7 @@ use gpui_kit::component::{IndexPath, Placement};
 use navigator_core::decode::{self, DEFAULT_LIMIT, Decoder, Endian, NumberKind, Rendered};
 
 use super::*;
+use crate::brokerstats::{self, Body, SYS_FILTER, Value};
 use crate::composer::{self, Draft};
 use crate::inspector::{
     AUTO_BYTES, DecoderChoice, DecoderPick, FIRST_BYTES, Jobs, MORE_BYTES, NUMBER_KINDS,
@@ -300,9 +301,41 @@ struct Inputs {
     base_seq: u64,
     base_len: usize,
     base_at: Option<SystemTime>,
+    /// The broker summary shows and not the selection.
+    stats: Option<Body>,
 }
 
 impl Navigator {
+    /// The broker summary is on screen.
+    pub(super) fn stats_shown(&self) -> bool {
+        self.stats_open && self.details_visible()
+    }
+
+    /// The reason of the `$SYS/#` row, if it failed.
+    fn sys_failed(&self) -> Option<&str> {
+        match self.subs.get(SYS_FILTER).map(|s| &s.state) {
+            Some(SubState::Failed(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// What the summary shows now. While paused it reads no value.
+    pub(super) fn stats_body(&self) -> Body {
+        brokerstats::body(
+            self.sys_failed(),
+            self.store.is_paused(),
+            !self.connected(),
+            |topic| {
+                let m = self.store.get(self.store.find(topic)?)?.latest?;
+                Some(Value {
+                    payload: &m.payload,
+                    truncated: m.truncated,
+                    at: m.received_at,
+                })
+            },
+        )
+    }
+
     /// What the Message tab shows now. `pick`: the History row that the user chose.
     pub(super) fn shown_with(&self, pick: Option<&(u64, Msg)>) -> Option<Shown> {
         let hist = |node: Option<NodeId>, topic: String, direction: Direction| {
@@ -452,6 +485,7 @@ impl Navigator {
             base_seq,
             base_len,
             base_at: self.base_received_at(),
+            stats: self.stats_shown().then(|| self.stats_body()),
         }
     }
 
@@ -486,6 +520,28 @@ impl Navigator {
             self.sent_status(None).map(|s| status_text(&s)),
         )
             .hash(&mut h);
+        // The summary: the latest value of each of its topics, the `$SYS/#` row and the pause.
+        // A paused summary reads no value.
+        if self.stats_shown() {
+            let paused = self.store.is_paused();
+            let seqs: Vec<Option<u64>> = brokerstats::topics()
+                .map(|t| {
+                    if paused {
+                        return None;
+                    }
+                    self.store.get(self.store.find(t)?).map(|n| n.latest_seq)
+                })
+                .collect();
+            let row = self.subs.get(SYS_FILTER).map(|s| match &s.state {
+                SubState::Failed(e) => (1u8, Some(e.as_str())),
+                SubState::Pending => (2, None),
+                SubState::Active(_) => (3, None),
+                SubState::NotRemoved(_) => (4, None),
+                SubState::Removing => (5, None),
+                SubState::RemoveFailed(_) => (6, None),
+            });
+            (true, seqs, row, paused).hash(&mut h);
+        }
         (
             self.details_visible(),
             self.connected(),
@@ -501,8 +557,12 @@ impl Navigator {
     /// The facts that the registry needs.
     pub(super) fn facts(&self, cx: &App) -> crate::palette::Facts {
         let pane = self.pane.read(cx);
-        let shown = self.shown_with(pane.insp.hist_pick.as_ref());
-        let topic = self.selected_topic();
+        // The summary is the subject: the actions for a value find none.
+        let stats = self.stats_shown();
+        let shown = self
+            .shown_with(pane.insp.hist_pick.as_ref())
+            .filter(|_| !stats);
+        let topic = self.selected_topic().filter(|_| !stats);
         let can_edit = shown
             .as_ref()
             .is_some_and(|s| composer::edit_unavailable(&s.msg, s.evicted).is_none());
@@ -532,7 +592,7 @@ impl Navigator {
                     .as_deref()
                     .is_some_and(|t| !t.is_empty())
             }),
-            has_retained: self.has_retained(),
+            has_retained: self.has_retained() && !stats,
             can_copy: pane.can_copy(shown.as_ref()),
             wrap: pane.insp.wrap,
             number: (pane.insp.choice.pick == DecoderPick::Number)
@@ -1049,6 +1109,7 @@ impl Navigator {
 
     /// The one close for the pane and the sheet. The focus returns to the list.
     fn close_details_area(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stats_open = false;
         if self.narrow {
             // `close_sheet` does not call the callback of the sheet: clear the flag here.
             self.close_details_sheet(window, cx);
@@ -1057,6 +1118,43 @@ impl Navigator {
         } else {
             self.close_details(window, cx);
         }
+    }
+
+    /// "Broker: Show statistics": makes sure that the `$SYS/#` row exists, and shows the broker
+    /// summary in the details. It changes no filter, the tree or the selection.
+    pub(super) fn show_broker_stats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected() {
+            return;
+        }
+        match self.subs.get(SYS_FILTER).map(|s| &s.state) {
+            Some(st) if st.removal_accepted() => {
+                window.push_notification(
+                    Notification::warning(
+                        "The $SYS/# subscription is being removed. Try again when it is gone.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            // Pending, active or failed: the row stays as it is.
+            Some(_) => {}
+            None => {
+                let req = self.subs.new_req();
+                if let Err(e) =
+                    self.send_subscribe(SYS_FILTER, Qos::AtMostOnce, SubOptions::default(), req)
+                {
+                    window.push_notification(Notification::error(super::send_error_text(e)), cx);
+                    return;
+                }
+                self.subs.push(SYS_FILTER, Qos::AtMostOnce);
+                if let Some(s) = self.subs.row(SYS_FILTER) {
+                    s.req = req;
+                }
+                self.persist_subs();
+            }
+        }
+        self.stats_open = true;
+        self.open_details(window, cx);
     }
 
     /// "Details: Open": the pane in a wide window, the sheet in a narrow one.
@@ -1072,6 +1170,7 @@ impl Navigator {
 
     /// The close button and `Esc` in the pane. The focus moves to the list.
     pub(super) fn close_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stats_open = false;
         if self.details_open {
             self.details_open = false;
             self.list_focus.focus(window, cx);
@@ -1099,6 +1198,7 @@ impl Navigator {
                     // The focus returns to the list, so it never stays on a closed sheet.
                     weak.update(cx, |v, cx| {
                         v.sheet_open = false;
+                        v.stats_open = false;
                         v.step_arm(cx);
                         v.list_focus.focus(window, cx);
                     })
@@ -1110,6 +1210,7 @@ impl Navigator {
 
     /// The sheet closes before an action fills the composer.
     fn close_details_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stats_open = false;
         if self.sheet_open {
             self.sheet_open = false;
             self.step_arm(cx);
@@ -1251,6 +1352,9 @@ impl DetailsPane {
             return div().into_any_element();
         };
         let sheet = inputs.sheet;
+        if let Some(body) = &inputs.stats {
+            return self.render_stats(body, &inputs, cx);
+        }
         let shown = &inputs.shown;
         let nav = self.nav.clone();
         let theme = cx.theme().clone();
@@ -1383,6 +1487,116 @@ impl DetailsPane {
             .child(tabs)
             .child(div().flex_1().min_h_0().child(body))
             .children(actions)
+            .into_any_element()
+    }
+
+    /// The broker summary: a header and one scrollable column of rows. The header stays in view.
+    fn render_stats(&mut self, body: &Body, inputs: &Inputs, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let nav = self.nav.clone();
+        let head = h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(|| "bstats-title".into())
+                    .text_sm()
+                    .child("Broker statistics"),
+            )
+            .when(!inputs.sheet, |d| {
+                d.child(
+                    Button::new("close-details")
+                        .debug_selector(|| "close-details".into())
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Close the details")
+                        .on_click(move |_, window, cx| {
+                            nav.update(cx, |v, cx| v.close_details(window, cx)).ok();
+                        }),
+                )
+            });
+        let muted = |t: String| div().text_xs().text_color(theme.muted_foreground).child(t);
+        let content = match body {
+            Body::Empty => empty_state("No broker statistics to show.", "", []),
+            Body::Paused => empty_state("Resume to see broker statistics.", "", []),
+            Body::Failed(reason) => empty_state(
+                "The $SYS/# subscription failed.",
+                &format!("{reason} Select Retry in the subscription menu."),
+                [],
+            ),
+            Body::Rows {
+                rows,
+                last,
+                disconnected,
+            } => v_flex()
+                .size_full()
+                .min_h_0()
+                .gap_1()
+                .child(
+                    div()
+                        .id("bstats-rows")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .children(rows.iter().map(|(label, value)| {
+                            h_flex()
+                                .id(SharedString::from(format!("bstats-{label}")))
+                                .debug_selector({
+                                    let label = (*label).to_owned();
+                                    move || format!("bstats-{label}")
+                                })
+                                .gap_3()
+                                .py_1()
+                                .text_sm()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(theme.muted_foreground)
+                                        .child(*label),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_right()
+                                        .child(value.clone()),
+                                )
+                        })),
+                )
+                .child(muted(format!(
+                    "Last received {}",
+                    crate::messages::format_time(*last, &inputs.tz, false)
+                )))
+                .when(*disconnected, |d| {
+                    d.child(Tag::secondary().xsmall().child("Disconnected"))
+                })
+                .into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .debug_selector(|| "details-pane".into())
+            .track_focus(&self.insp.pane_focus)
+            .when(!inputs.sheet, |d| {
+                let nav = self.nav.clone();
+                d.key_context("DetailsPane")
+                    .on_action(move |_: &CloseDetails, window, cx| {
+                        nav.update(cx, |v, cx| v.close_details(window, cx)).ok();
+                    })
+            })
+            .p_3()
+            .gap_2()
+            .child(head)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .debug_selector(|| "bstats-body".into())
+                    .child(content),
+            )
             .into_any_element()
     }
 

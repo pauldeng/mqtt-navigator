@@ -3108,6 +3108,58 @@ fn the_pane_draws_for_its_topic_and_not_for_other_topics(cx: &mut TestAppContext
     assert_eq!(cx.update(|_, cx| editor.read(cx).value().to_string()), "bb");
 }
 
+/// The broker summary draws again for a second value of `uptime`, not only for the first
+/// `version`. It needs no broker.
+#[gpui_kit::test]
+fn the_broker_summary_draws_again_for_a_new_uptime(cx: &mut TestAppContext) {
+    use crate::brokerstats::Body;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    let uptime = |cx: &mut VisualTestContext| {
+        nav.read_with(cx, |v, _| match v.stats_body() {
+            Body::Rows { rows, .. } => rows
+                .into_iter()
+                .find(|r| r.0 == "Uptime")
+                .map(|r| r.1)
+                .unwrap_or_default(),
+            other => format!("{other:?}"),
+        })
+    };
+    insert_msg(cx, &nav, "$SYS/broker/version", "mosquitto version 2.1.2");
+    insert_msg(cx, &nav, "$SYS/broker/uptime", "45 seconds");
+    nav.update(cx, |v, cx| {
+        v.subs.push(
+            crate::brokerstats::SYS_FILTER,
+            navigator_core::Qos::AtMostOnce,
+        );
+        v.stats_open = true;
+        v.details_open = true;
+        cx.notify();
+    });
+    draw_twice(cx);
+    assert_eq!(uptime(cx), "45 s");
+    let before = pane_renders(cx, &nav);
+    insert_msg(cx, &nav, "$SYS/broker/uptime", "55 seconds");
+    draw_twice(cx);
+    assert_eq!(uptime(cx), "55 s");
+    assert!(
+        pane_renders(cx, &nav) > before,
+        "the summary did not draw for the new uptime"
+    );
+    // A message for another topic does not draw it.
+    let before = pane_renders(cx, &nav);
+    insert_msg(cx, &nav, "t/other", "zz");
+    draw_twice(cx);
+    assert_eq!(pane_renders(cx, &nav), before);
+    // The row goes away: the summary ends and the pane shows the selection again.
+    nav.update(cx, |v, cx| {
+        v.subs.remove(crate::brokerstats::SYS_FILTER);
+        cx.notify();
+    });
+    draw_twice(cx);
+    assert!(!nav.read_with(cx, |v, _| v.stats_open));
+}
+
 /// A selection that changes while the window is too narrow for the pane: the pane has it in the
 /// frame where a wider window shows it again. It needs no broker.
 #[gpui_kit::test]

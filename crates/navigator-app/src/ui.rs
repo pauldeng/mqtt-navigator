@@ -56,6 +56,7 @@ use navigator_core::store::{
 use navigator_core::text::display_safe;
 use uuid::Uuid;
 
+use crate::brokerstats::SYS_FILTER;
 use crate::connections::{ConnectionSheet, SheetEvent, protocol_text};
 use crate::messages::{
     colour_slot, details_lines, format_time, granted_text, group_digits, options_text, row_result,
@@ -1081,6 +1082,9 @@ pub struct Navigator {
     dialog_open: bool,
     root_focus_task: Option<Task<()>>,
     list_focus: FocusHandle,
+    /// The details show the broker summary (`brokerstats`) and not the selected row. The
+    /// selection stays as it was.
+    stats_open: bool,
     /// The fresh colours of the theme, with the inputs that made them (see `fresh_colours`).
     fresh_cache: Option<(
         [crate::themes::Surface; 4],
@@ -1442,6 +1446,7 @@ impl Navigator {
                 cx.new(|cx| details::DetailsPane::new(nav, window, cx))
             },
             selection: 0,
+            stats_open: false,
             details_sig: 0,
             window_handle: window.window_handle(),
             sheet_open: false,
@@ -1672,6 +1677,10 @@ impl Navigator {
                 .map(|s| s.filter.to_string())
                 .collect();
             self.store.set_subscriptions(filters);
+            // The `$SYS/#` row is gone: the values would not update any more.
+            if self.stats_open && !self.subs.contains(SYS_FILTER) {
+                self.stats_open = false;
+            }
         }
     }
 
@@ -2214,6 +2223,7 @@ impl Navigator {
                         self.detail_of = DetailOf::Topic;
                         self.details_open = true;
                         self.selection += 1;
+                        self.stats_open = false;
                         self.autoselected = true;
                     }
                 }
@@ -2628,7 +2638,7 @@ impl Navigator {
         self.sel_topic = Some(id);
         self.sel_msg = None;
         self.detail_of = DetailOf::Topic;
-        self.selection += 1;
+        self.new_selection();
         // The pane opens at the right of a wide window. The tree rows keep their place, so the
         // second press of a double click lands on the same row. A narrow window opens no sheet
         // for a topic with subtopics (see the row click): the sheet covers the tree.
@@ -2667,13 +2677,19 @@ impl Navigator {
                 seq,
             });
             self.detail_of = DetailOf::Message;
-            self.selection += 1;
+            self.new_selection();
             self.reveal_details();
             self.leave_follow();
             self.list_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
             self.sync_details(cx);
             cx.notify();
         }
+    }
+
+    /// A new selection shows its topic again: it ends the broker summary.
+    fn new_selection(&mut self) {
+        self.selection += 1;
+        self.stats_open = false;
     }
 
     /// A selection opens the details pane in a wide window, with the mouse or the keyboard. It
@@ -2747,7 +2763,7 @@ impl Navigator {
                     self.sel_topic = Some(id);
                     self.sel_msg = None;
                     self.detail_of = DetailOf::Topic;
-                    self.selection += 1;
+                    self.new_selection();
                     self.reveal_details();
                     self.tree_reveal = Some(TreeReveal {
                         epoch: self.store.epoch(),
@@ -3422,6 +3438,7 @@ impl Navigator {
         let stats = self.store.stats();
         let (topics, used, current) = (stats.topics, stats.used_bytes, self.memory_mib());
         let weak = cx.entity().downgrade();
+        let connected = self.connected();
         let theme = cx.theme();
         let (muted, mono, danger, ui_font) = (
             theme.muted_foreground,
@@ -3437,7 +3454,8 @@ impl Navigator {
                     .ghost()
                     .label("Details"),
             )
-            .content(move |_, _, _| {
+            .content(move |_, _, pop_cx| {
+                let pop = pop_cx.entity();
                 let fact = |label: &'static str, value: String| {
                     h_flex()
                         .gap_3()
@@ -3451,6 +3469,7 @@ impl Navigator {
                                 .child(value),
                         )
                 };
+                let stats_weak = weak.clone();
                 let weak = weak.clone();
                 let budget = DropdownButton::new("memory-limit")
                     .button(
@@ -3480,9 +3499,33 @@ impl Navigator {
                     .p_1()
                     .w(ui(380.))
                     .font_family(ui_font.clone())
-                    .when(!lines.is_empty(), |d| {
-                        d.child(div().text_sm().child("Connection details"))
-                            .children(lines.iter().map(|(l, v)| fact(l, v.clone())))
+                    .when(!lines.is_empty() || connected, |d| {
+                        // The link is next to the heading, so a long list does not push it down.
+                        d.child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_sm().child("Connection details"))
+                                .when(connected, |d| {
+                                    let (weak, pop) = (stats_weak.clone(), pop.clone());
+                                    d.child(
+                                        Button::new("show-broker-stats")
+                                            .debug_selector(|| "show-broker-stats".into())
+                                            .link()
+                                            .xsmall()
+                                            .label("Show broker statistics")
+                                            .on_click(move |_, window, cx| {
+                                                // The popover closes first.
+                                                pop.update(cx, |p, cx| p.dismiss(window, cx));
+                                                weak.update(cx, |v, cx| {
+                                                    v.show_broker_stats(window, cx)
+                                                })
+                                                .ok();
+                                            }),
+                                    )
+                                }),
+                        )
+                        .children(lines.iter().map(|(l, v)| fact(l, v.clone())))
                     })
                     .child(div().text_sm().child("Store"))
                     .child(fact("Topics", group_digits(topics as u64)))

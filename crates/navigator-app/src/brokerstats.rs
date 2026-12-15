@@ -1,8 +1,6 @@
 //! The broker summary: the label and value rows that the details pane shows from the `$SYS`
 //! topics of Mosquitto. The code is free of gpui types and of the store, so tests can run it.
 
-#![allow(dead_code)] // used in the next commit
-
 use std::time::SystemTime;
 
 use crate::messages::group_digits;

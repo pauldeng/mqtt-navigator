@@ -36,6 +36,8 @@ pub enum Cmd {
     ToggleDetails,
     /// Opens the details pane (a wide window) or sheet (a narrow one) for the selection.
     DetailsOpen,
+    /// Subscribes to `$SYS/#` if needed, and shows the broker summary.
+    BrokerStats,
     ToggleExpand,
     Decoder(DecoderPick),
     /// The width of the Number decoder.
@@ -437,6 +439,12 @@ pub static COMMANDS: &[Entry] = &[
     e("details-open", "Details: Open", Cmd::DetailsOpen, |f| {
         !f.details_open
     }),
+    e(
+        "broker-stats",
+        "Broker: Show statistics",
+        Cmd::BrokerStats,
+        |f| f.connected,
+    ),
     e(
         "toggle-expand",
         "Expand or restore the details",
@@ -974,6 +982,16 @@ mod tests {
 
     fn ids(f: &Facts) -> Vec<&'static str> {
         available(f).into_iter().map(|e| e.id).collect()
+    }
+
+    #[test]
+    fn broker_statistics_need_a_connection() {
+        assert!(!ids(&Facts::default()).contains(&"broker-stats"));
+        let up = Facts {
+            connected: true,
+            ..Facts::default()
+        };
+        assert!(ids(&up).contains(&"broker-stats"));
     }
 
     #[test]
