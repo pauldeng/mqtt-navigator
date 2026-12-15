@@ -635,7 +635,62 @@ mod tests {
         LogWriter::start(feed, rx, cfg).0
     }
 
-    fn until(what: &str, mut f: impl FnMut() -> bool) {
+    /// A sink that fails in a chosen way. The default writes to the file and never fails.
+    pub(super) struct Fault {
+        pub(super) file: File,
+        /// Wait before each write: the writer falls behind a burst.
+        pub(super) delay: Duration,
+        /// `StorageFull` after this many bytes.
+        pub(super) fail_after: Option<usize>,
+        pub(super) panic: bool,
+        /// The sync waits until this is true.
+        pub(super) gate: Option<Arc<AtomicBool>>,
+    }
+
+    impl Fault {
+        pub(super) fn new(file: File) -> Self {
+            Self {
+                file,
+                delay: Duration::ZERO,
+                fail_after: None,
+                panic: false,
+                gate: None,
+            }
+        }
+    }
+
+    impl Write for Fault {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            assert!(!self.panic, "test panic in the log writer");
+            std::thread::sleep(self.delay);
+            let n = match &mut self.fail_after {
+                Some(0) => return Err(io::ErrorKind::StorageFull.into()),
+                Some(left) => {
+                    let n = b.len().min(*left);
+                    *left -= n;
+                    n
+                }
+                None => b.len(),
+            };
+            self.file.write(&b[..n])
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sink for Fault {
+        fn sync(&mut self) -> io::Result<()> {
+            if let Some(gate) = &self.gate {
+                while !gate.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn until(what: &str, mut f: impl FnMut() -> bool) {
         let end = Instant::now() + Duration::from_secs(10);
         while !f() {
             assert!(Instant::now() < end, "no {what} after 10 s");
@@ -794,27 +849,14 @@ mod tests {
     fn a_stuck_writer_makes_the_seal_wait_and_never_blocks_the_caller() {
         let dir = tempfile::tempdir().expect("dir");
         let gate = Arc::new(AtomicBool::new(false));
-        struct Stuck(File, Arc<AtomicBool>);
-        impl Write for Stuck {
-            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                self.0.write(b)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        impl Sink for Stuck {
-            fn sync(&mut self) -> io::Result<()> {
-                // The sync of the close waits for the gate.
-                while !self.1.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Ok(())
-            }
-        }
         let g = gate.clone();
         let w = bare(Config {
-            wrap: Some(Arc::new(move |f| Box::new(Stuck(f, g.clone())))),
+            wrap: Some(Arc::new(move |f| {
+                Box::new(Fault {
+                    gate: Some(g.clone()),
+                    ..Fault::new(f)
+                })
+            })),
             ..cfg()
         });
         let path = dir.path().join("a.jsonl");
@@ -841,18 +883,8 @@ mod broker_tests {
     };
     use navigator_core::profile::Profile;
 
+    use super::tests::{Fault, until};
     use super::*;
-
-    fn until(what: &str, mut f: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(10);
-        while !f() {
-            assert!(
-                Instant::now() < end,
-                "no {what} after 10 s. Is the broker on localhost:18830 (tests/broker/up.sh mosquitto)?"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
 
     fn rid() -> String {
         Uuid::new_v4().simple().to_string()[..8].to_owned()
@@ -1103,28 +1135,16 @@ mod broker_tests {
         assert!(open.starts_with("damaged\n{"), "{open}");
     }
 
-    /// A sink that waits before each write: the writer falls behind the burst.
-    struct Slow(File);
-    impl Write for Slow {
-        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-            std::thread::sleep(Duration::from_millis(3));
-            self.0.write(b)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    impl Sink for Slow {
-        fn sync(&mut self) -> io::Result<()> {
-            self.0.sync_data()
-        }
-    }
-
     fn slow() -> Config {
         Config {
             tz: TimeZone::UTC,
             protected: Vec::new(),
-            wrap: Some(Arc::new(|f| Box::new(Slow(f)))),
+            wrap: Some(Arc::new(|f| {
+                Box::new(Fault {
+                    delay: Duration::from_millis(3),
+                    ..Fault::new(f)
+                })
+            })),
         }
     }
 
@@ -1240,29 +1260,13 @@ mod broker_tests {
     fn disk_full_stops_one_log_and_the_other_goes_on() {
         // The first file that opens fails after 100 bytes with StorageFull (after a partial
         // write).
-        struct Full(File, usize);
-        impl Write for Full {
-            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                if self.1 == 0 {
-                    return Err(io::ErrorKind::StorageFull.into());
-                }
-                let n = b.len().min(self.1);
-                self.1 -= n;
-                self.0.write(&b[..n])
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        impl Sink for Full {
-            fn sync(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
         let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let wrap: Wrap = Arc::new(move |f| {
             if first.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                Box::new(Full(f, 100))
+                Box::new(Fault {
+                    fail_after: Some(100),
+                    ..Fault::new(f)
+                })
             } else {
                 Box::new(f)
             }
@@ -1301,24 +1305,15 @@ mod broker_tests {
 
     #[test]
     fn a_panic_in_the_writer_turns_every_log_off_and_the_app_goes_on() {
-        struct Boom;
-        impl Write for Boom {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                panic!("test panic in the log writer");
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        impl Sink for Boom {
-            fn sync(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
         let mut r = rig(Config {
             tz: TimeZone::UTC,
             protected: Vec::new(),
-            wrap: Some(Arc::new(|_| Box::new(Boom))),
+            wrap: Some(Arc::new(|f| {
+                Box::new(Fault {
+                    panic: true,
+                    ..Fault::new(f)
+                })
+            })),
         });
         let a = r.req(1, "a.jsonl", 0);
         r.connect(vec![a]);
