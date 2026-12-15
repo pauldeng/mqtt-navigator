@@ -1041,10 +1041,6 @@ pub struct Navigator {
     logs: crate::logwriter::LogWriter,
     /// The last snapshot of the writer.
     log_snap: crate::logwriter::Snapshot,
-    /// Messages that the log queue refused in this connection, and the "nearly full" flag. Both
-    /// come from the queue at each wake-up.
-    log_drops: u64,
-    log_full: bool,
     /// The opens that the writer has not answered yet, and the last ticket (see `logs.rs`).
     log_pending: HashSet<Uuid>,
     log_ticket: u64,
@@ -1409,8 +1405,6 @@ impl Navigator {
             tz,
             logs,
             log_snap: crate::logwriter::Snapshot::default(),
-            log_drops: 0,
-            log_full: false,
             log_pending: HashSet::new(),
             log_ticket: 0,
             log_attempt: HashMap::new(),
@@ -1594,7 +1588,7 @@ impl Navigator {
         // of the session is in the file. The generation binds them to this connection.
         let generation = self.net.new_generation();
         self.log_drops_base = self.logs.queue_state().0;
-        self.log_drops = 0;
+        self.log_snap.drops = 0;
         self.start_logs(&logs, generation);
         match self.net.connect_as(config, generation) {
             Ok(()) => {
