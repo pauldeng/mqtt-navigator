@@ -1394,12 +1394,12 @@ dependencies = [
 
 [[package]]
 name = "croner"
-version = "5.0.1"
+version = "5.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecc2cf2521b1ad228da5c87b135855eb146b4aed7a2da389afc682c540e5d515"
+checksum = "6b31650150973fc52943712f572527a0f2ae876d33730e2971d3b78ba4dec181"
 dependencies = [
  "chrono",
- "jiff 1.1.0",
+ "jiff 1.1.1",
  "serde",
 ]
 
@@ -2556,7 +2556,7 @@ dependencies = [
  "gpui_sum_tree",
  "html5ever",
  "itertools 0.14.0",
- "jiff 1.1.0",
+ "jiff 1.1.1",
  "lsp-types",
  "markdown",
  "markup5ever_rcdom",
@@ -2597,7 +2597,7 @@ dependencies = [
  "gpui-pre-macros",
  "gpui_sum_tree",
  "itertools 0.14.0",
- "jiff 1.1.0",
+ "jiff 1.1.1",
  "log",
  "lsp-types",
  "markdown",
@@ -2672,7 +2672,7 @@ dependencies = [
  "image",
  "inventory",
  "itertools 0.14.0",
- "jiff 1.1.0",
+ "jiff 1.1.1",
  "libc",
  "log",
  "lyon_path",
@@ -4097,12 +4097,12 @@ dependencies = [
 
 [[package]]
 name = "jiff"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core 1.1.1",
- "jiff-static 1.1.0",
+ "jiff-static 1.1.1",
  "jiff-tzdb-platform 1.0.0",
  "js-sys",
  "log",
@@ -4145,9 +4145,9 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
 dependencies = [
  "jiff-core 1.1.1",
  "proc-macro2",
@@ -4643,9 +4643,9 @@ dependencies = [
 
 [[package]]
 name = "minisign-verify"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "871285dc19d8d0ebe0eef3d0e99a205f2a71363b122632cbbfa4a6c370a960ce"
+checksum = "beec7eed7f5c4e28fcd0d431e33deda1cc005573e05cf652d00039e7a8877075"
 
 [[package]]
 name = "miniz_oxide"
@@ -4811,7 +4811,7 @@ dependencies = [
  "gpui-kit",
  "gpui_platform",
  "image",
- "jiff 1.1.0",
+ "jiff 1.1.1",
  "keyring-core",
  "libc",
  "navigator-core",
@@ -5015,9 +5015,9 @@ dependencies = [
 
 [[package]]
 name = "ntex"
-version = "4.10.0"
+version = "4.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a62fc5f9c67a63ba26dbb8d47aefee7337c5e032896ee65c9fadb24510dad553"
+checksum = "e7c7c42d35cc84b49821df12e2f84887a41f0b607906ac1fa7b00940a3d30e4a"
 dependencies = [
  "atoi_simd",
  "base64 0.23.1",
@@ -5029,6 +5029,7 @@ dependencies = [
  "httparse",
  "httpdate",
  "log",
+ "memchr",
  "mime",
  "ntex-bytes",
  "ntex-codec",
@@ -5052,6 +5053,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "simdutf8",
+ "slab",
  "sonic-rs",
  "thiserror 2.0.21",
  "urly",
@@ -5081,9 +5083,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-dispatcher"
-version = "4.5.0"
+version = "4.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7935537f0976378641da25069cfe2f8fdc5e604800c68b38669ed7847bec148"
+checksum = "5ab4a0be6b1d82b8ccdc35e066be6146f08cf85ba0b3c48dd269d7dbed04d0da"
 dependencies = [
  "log",
  "ntex-codec",
@@ -5218,9 +5220,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-net"
-version = "4.14.1"
+version = "4.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "856471306f051085923c7547fc5bd6fb8fa40adc579be693557c22c833f6a0e7"
+checksum = "5966ec339e0333e385e6fbbcf57778a6faac775078993fabb96d32a707e36046"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -5300,9 +5302,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-server"
-version = "4.6.2"
+version = "4.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd14afabb015192704ff79dc2bcaf50e1deb35e0cf6ccc2482662d18302560a1"
+checksum = "5e740d52771824f33636905cb7f574432b20e9fa0770388a5bbf4384af8f6a5a"
 dependencies = [
  "async-channel",
  "event-listener",
@@ -5324,9 +5326,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-service"
-version = "5.10.1"
+version = "5.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ae0df0ba0ec6d8103d2219412b185f61bab510f84e64d759376730f400209f8"
+checksum = "207a8932504926905365d5d8e87591a9d6b12be3e2e85ceb129f1f402572776c"
 dependencies = [
  "foldhash",
  "log",
@@ -5336,9 +5338,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-tls"
-version = "4.10.1"
+version = "4.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9437c22066b3904edf4bc02c9bdfb2b5552c22168b80c3a202e8d24c19414bc7"
+checksum = "b899dc705ecb4dade72bcf638c41be25ec128453376153d59c599bccbba5ff6e"
 dependencies = [
  "base64 0.23.1",
  "foreign-types-shared 0.1.1",
@@ -8327,9 +8329,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",
