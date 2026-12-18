@@ -102,7 +102,10 @@ depends = [
 
 [target."cfg(windows)".dependencies]
 windows-native-keyring-store = "1.1.0"
-windows-sys = { version = "0.101.0", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Registry"] }  # AttachConsole: command line output of the windowed exe. Registry (+ Foundation, Security for its types): fix DisplayVersion in Installed apps after a self-update
+windows-sys = { version = "0.101.0", default-features = false, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Registry"] }  # AttachConsole: command line output of the windowed exe. Registry (+ Foundation for its types): fix DisplayVersion in Installed apps after a self-update
+
+[target."cfg(windows)".dev-dependencies]
+windows-sys = { version = "0.101.0", default-features = false, features = ["Win32_Security"] }  # RegCreateKeyExW in the winver test
 
 [target."cfg(windows)".build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
