@@ -23,6 +23,7 @@ mod schedule;
 mod secrets;
 mod themes;
 mod ui;
+mod winver;
 
 use gpui_kit::*;
 use navigator_core::Qos;

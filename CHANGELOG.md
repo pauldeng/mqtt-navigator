@@ -4,6 +4,10 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows:** after a self-update, Settings > Apps > Installed apps showed the old version. The app now writes the running version there at each start. It does this only for the install that it runs from.
+
 ## [0.2.15] - 2026-12-18
 
 ### Changed

@@ -70,6 +70,7 @@ Each platform ships one program: `mqtt-navigator` (`mqtt-navigator.exe` on Windo
 - **Development builds never update.** `Install::locate` finds no install when a folder above the exe has a `CACHEDIR.TAG` file. Cargo writes this file into `target/`. The notice says "This is a development build. It does not update itself." An AppImage is never a development build.
 - **Restart to update.** The app starts itself again (the AppImage file, the program in the `.app`, or the exe) and quits. The new process applies the staged update at its start. Windows allows a rename of a running exe, so the new process moves the old exe to `.prev` while the old process still closes. A test proves this (`windows_rename.rs`).
 - **Windows.** The exe uses the GUI subsystem in release builds, so it opens no console. For `--help` and for errors, the app attaches to the console of its parent (`AttachConsole`).
+- **Installed apps (Windows).** The NSIS installer writes `DisplayVersion` once, and a self-update swaps only the exe. So at each start the app sets `DisplayVersion` in the per-user Uninstall key to the running version. It does this only when `InstallLocation` is the folder of the running exe (`winver.rs`).
 - **Packaging.** The main binary is `mqtt-navigator`. The zip, the tar.gz and the installer have one program.
 
 ### New state word
