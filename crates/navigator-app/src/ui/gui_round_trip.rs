@@ -7049,3 +7049,116 @@ fn log_to_file_from_the_details_menu_of_a_parent_topic_logs_the_topic_and_its_ch
         nav.read_with(cx, |v, _| !v.any_log_on())
     });
 }
+
+/// Pause freezes the details pane and the tree counts. The broker sends more messages while the
+/// view is paused: the Value, the History count and the counts of the tree stay as they were at
+/// Pause, also after the user collapses and expands a parent. Resume shows the new values. The
+/// same holds for a History of a message row that the user chose in the list.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn pause_keeps_the_details_and_the_tree_counts_until_resume(cx: &mut TestAppContext) {
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let (u, b) = parent_tree(cx, &nav, "pf");
+    let leaf = format!("{b}/c");
+    publish(cx, &leaf, "two", false);
+    let counts = |cx: &mut VisualTestContext| {
+        nav.read_with(cx, |v, _| {
+            let get = |t: &str| v.store.get(v.store.find(t).expect("topic")).expect("node");
+            let (p, l) = (get(&u), get(&leaf));
+            let hist = v.store.history(v.store.find(&leaf).expect("leaf")).count();
+            (p.subtree_msgs, l.msg_count, hist)
+        })
+    };
+    wait(cx, "two messages", |cx| counts(cx) == (2, 2, 2));
+    let row = |cx: &mut VisualTestContext, t: &str| -> &'static str {
+        let id = nav.read_with(cx, |v, _| v.store.find(t).expect("topic"));
+        format!("tree-{}", super::node_key(id)).leak()
+    };
+    for t in [&u, &b] {
+        let r = row(cx, t);
+        double_click(cx, r);
+        draw_twice(cx);
+    }
+    nav.update(cx, |v, cx| {
+        let id = v.store.find(&leaf).expect("leaf");
+        v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
+    });
+    draw_twice(cx);
+    wait(cx, "the value in the pane", |cx| {
+        nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full == "two")
+    });
+    let value =
+        |cx: &mut VisualTestContext| nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full.clone());
+
+    click(cx, "pause");
+    draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| v.store.is_paused()));
+    let seen = nav.read_with(cx, |v, _| v.store.stats().messages);
+    publish(cx, &leaf, "three", false);
+    publish(cx, &leaf, "four", false);
+    wait(cx, "two messages while paused", |cx| {
+        nav.read_with(cx, |v, _| v.store.stats().messages >= seen + 2)
+    });
+    draw_twice(cx);
+    pass_time(cx, Duration::from_millis(300));
+    draw_twice(cx);
+    assert_eq!(value(cx), "two", "the Value stays");
+    assert_eq!(counts(cx), (2, 2, 2), "the counts and the History stay");
+    // A collapse and an expand take a new snapshot. It has the values of the pause.
+    for _ in 0..2 {
+        let r = row(cx, &u);
+        double_click(cx, r);
+        pass_time(cx, Duration::from_millis(200));
+        draw_twice(cx);
+    }
+    assert_eq!(counts(cx), (2, 2, 2), "the counts stay after an expand");
+    // A new click on the leaf shows the value of the pause, too.
+    wait(cx, "the leaf row", |cx| {
+        draw_twice(cx);
+        let r = row(cx, &leaf);
+        cx.debug_bounds(r).is_some()
+    });
+    let r = row(cx, &leaf);
+    click(cx, r);
+    draw_twice(cx);
+    assert_eq!(value(cx), "two");
+
+    click(cx, "pause");
+    wait(cx, "the new value after Resume", |cx| {
+        draw_twice(cx);
+        value(cx) == "four"
+    });
+    assert_eq!(counts(cx), (4, 4, 4), "Resume shows the new values");
+
+    // A row of the message list: its History does not grow while paused.
+    let row_id = nav.read_with(cx, |v, _| {
+        (0..v.store.list_len())
+            .find_map(|i| match v.store.list_row(i)? {
+                RowView::Message {
+                    id,
+                    node: Some(_),
+                    direction: Direction::Received,
+                    ..
+                } => Some(id),
+                _ => None,
+            })
+            .expect("a received row")
+    });
+    nav.update(cx, |v, cx| v.select_row(row_id, cx));
+    show_history_tab(cx, &nav);
+    draw_twice(cx);
+    click(cx, "pause");
+    draw_twice(cx);
+    let seen = nav.read_with(cx, |v, _| v.store.stats().messages);
+    publish(cx, &leaf, "five", false);
+    wait(cx, "a message while paused", |cx| {
+        nav.read_with(cx, |v, _| v.store.stats().messages > seen)
+    });
+    pass_time(cx, Duration::from_millis(300));
+    draw_twice(cx);
+    assert_eq!(counts(cx).2, 4, "the History of a row stays");
+    assert_eq!(value(cx), "four");
+    click(cx, "pause");
+    wait(cx, "the History after Resume", |cx| counts(cx).2 == 5);
+}
