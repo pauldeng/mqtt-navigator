@@ -195,10 +195,10 @@ impl Iterator for Children<'_> {
 /// No node: the end of a sibling list.
 const NIL: u32 = u32::MAX;
 
-/// Bytes that the sibling lists and `born` add to a node (`born`, and `prev`, `next`, `head`,
-/// `tail` for the arrival list and for the recency list). The store charges them for each arena
-/// slot that has no live node.
-const NODE_NEW_BYTES: usize = size_of::<u64>() + 2 * 4 * size_of::<u32>();
+/// Bytes that the sibling lists, `born` and `rseq` add to a node (`born`, `rseq`, and `prev`,
+/// `next`, `head`, `tail` for the arrival list and for the recency list). The store charges them
+/// for each arena slot that has no live node.
+const NODE_NEW_BYTES: usize = 2 * size_of::<u64>() + 2 * 4 * size_of::<u32>();
 
 /// Identity of one row of the message list. Never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -450,6 +450,9 @@ struct Node {
     touch: u64,
     /// Tick of the last message on this topic or below it (see `NodeView::fresh`).
     fresh: u32,
+    /// Receive sequence of the last message on this topic or below it. It is the key of the
+    /// recency order, and the frozen tree sorts by its pause-time value. 0: none.
+    rseq: u64,
     /// Receive sequence of the message that made this node. An inner level gets the sequence of
     /// the message that made it. Siblings never share it.
     born: u64,
@@ -824,6 +827,7 @@ struct Frozen {
     subtree_msgs: u64,
     subtree_topics: u32,
     seq: u64,
+    rseq: u64,
     latest: Option<Msg>,
 }
 
@@ -837,6 +841,7 @@ struct Vals<'a> {
     subtree_msgs: u64,
     subtree_topics: u32,
     seq: u64,
+    rseq: u64,
     latest: Option<&'a Msg>,
 }
 
@@ -1375,6 +1380,7 @@ impl TopicStore {
                 live: true,
                 touch: 0,
                 fresh: 0,
+                rseq: 0,
                 born: self.seq + 1,
                 prev: NIL,
                 next: NIL,
@@ -1524,11 +1530,13 @@ impl TopicStore {
         let leaf = &mut self.nodes[id.ix()];
         leaf.subtree_msgs += 1;
         leaf.fresh = leaf.fresh.max(fresh_tick);
+        leaf.rseq = self.seq;
         let mut up = leaf.parent;
         while let Some(p) = up {
             let n = &mut self.nodes[p.ix()];
             n.subtree_msgs += 1;
             n.fresh = n.fresh.max(fresh_tick);
+            n.rseq = self.seq;
             if first {
                 n.subtree_topics += 1;
             }
@@ -3236,6 +3244,7 @@ impl TopicStore {
                 live: false,
                 touch: 0,
                 fresh: 0,
+                rseq: 0,
                 born: 0,
                 prev: NIL,
                 next: NIL,
@@ -3345,6 +3354,7 @@ impl TopicStore {
                 subtree_msgs: n.subtree_msgs,
                 subtree_topics: n.subtree_topics,
                 seq: n.seq,
+                rseq: n.rseq,
                 latest: n.latest.clone(),
             }
         });
@@ -3366,6 +3376,7 @@ impl TopicStore {
                 subtree_msgs: f.subtree_msgs,
                 subtree_topics: f.subtree_topics,
                 seq: f.seq,
+                rseq: f.rseq,
                 latest: f.latest.as_ref(),
             },
             None => Vals {
@@ -3374,6 +3385,7 @@ impl TopicStore {
                 subtree_msgs: n.subtree_msgs,
                 subtree_topics: n.subtree_topics,
                 seq: n.seq,
+                rseq: n.rseq,
                 latest: n.latest.as_ref(),
             },
         }
@@ -3522,6 +3534,39 @@ impl TopicStore {
         start..(start + SNAPSHOT_MAX_ROWS).min(len)
     }
 
+    /// The siblings of one level for the frozen tree. A static order is the live order. A recency
+    /// order sorts the siblings of the pause by their pause-time key (`Vals::rseq`), so a topic
+    /// with a message after the pause keeps its place. One pass over the level, and a partial
+    /// selection (O(n)) when the level has more than `cap` siblings: at most `cap` rows show.
+    fn snap_children(
+        &self,
+        parent: Option<NodeId>,
+        cap: usize,
+    ) -> Box<dyn Iterator<Item = NodeId> + '_> {
+        if !self.sort.is_recent() {
+            return Box::new(self.children_in(self.sort, parent));
+        }
+        let newest_first = self.sort == TreeSort::RecentFirst;
+        let mut v: Vec<(u64, NodeId)> = self
+            .children_in(self.sort, parent)
+            .filter(|id| self.nodes[id.ix()].born <= self.born_cutoff)
+            .map(|id| (self.vals(id).rseq, id))
+            .collect();
+        let cmp = |a: &(u64, NodeId), b: &(u64, NodeId)| {
+            if newest_first {
+                b.0.cmp(&a.0)
+            } else {
+                a.0.cmp(&b.0)
+            }
+        };
+        if v.len() > cap {
+            v.select_nth_unstable_by(cap, cmp);
+            v.truncate(cap);
+        }
+        v.sort_by(cmp);
+        Box::new(v.into_iter().map(|(_, id)| id))
+    }
+
     /// The rows of the snapshot from one walk of the live lists, in the active (recency) order,
     /// with the rules of `snap_step` (the `born` cutoff, the snapshot flags).
     // ponytail: one walk in one call, as the rebuild of the rows is. Slice it if a paused
@@ -3539,7 +3584,7 @@ impl TopicStore {
             &self.tree_flags
         };
         let mut ids = Vec::with_capacity(cap);
-        let mut stack = vec![self.children_in(self.sort, None)];
+        let mut stack = vec![self.snap_children(None, cap)];
         while let Some(it) = stack.last_mut() {
             let Some(id) = it.next() else {
                 stack.pop();
@@ -3559,7 +3604,7 @@ impl TopicStore {
             } else {
                 n.expanded
             } {
-                stack.push(self.children_in(self.sort, Some(id)));
+                stack.push(self.snap_children(Some(id), cap));
             }
         }
         ids
@@ -8362,6 +8407,8 @@ mod tests {
             s.insert(msg("a", b"2"));
             s.insert(msg("b", b"2"));
             s.set_paused(true);
+            // The order of the pause: the live order, before the first message after it.
+            let at_pause = child_paths(&s, order, None);
             s.insert(msg("c", b"2"));
             s.insert(msg("new", b"1"));
             drain(&mut s);
@@ -8370,15 +8417,17 @@ mod tests {
             // The counts are the ones of the pause.
             let c = s.find("c").expect("c");
             assert_eq!(s.get(c).expect("c").msg_count, 1);
-            // An expansion while paused walks the live lists once: the order changes then.
+            // An expansion while paused takes the order of the pause. "c" got a message after
+            // the pause, and it keeps its place. "new" does not show.
             let a = s.find("a").expect("a");
             s.set_expanded(a, false);
             drain(&mut s);
-            let live: Vec<_> = child_paths(&s, order, None)
-                .into_iter()
-                .filter(|p| p != "new")
-                .collect();
-            assert_eq!(row_paths(&mut s), live, "{order:?}");
+            assert_eq!(row_paths(&mut s), at_pause, "{order:?}");
+            assert_ne!(
+                child_paths(&s, order, None).first(),
+                at_pause.first(),
+                "the live order moved, so the test means something"
+            );
             // An eviction while the snapshot builds leaves no dead id in it.
             s.set_paused(false);
             s.shown();
@@ -8466,8 +8515,8 @@ mod tests {
 
     #[test]
     fn the_recency_fields_are_part_of_the_charge() {
-        // Two lists: born, and prev, next, head, tail for each list.
-        assert_eq!(NODE_NEW_BYTES, 8 + 8 * 4);
+        // Two lists: born and rseq, and prev, next, head, tail for each list.
+        assert_eq!(NODE_NEW_BYTES, 2 * 8 + 8 * 4);
         let mut s = TopicStore::new(big());
         for i in 0..50 {
             s.insert(msg(&format!("t{i}/x"), b"1"));
