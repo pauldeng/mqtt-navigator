@@ -3552,9 +3552,11 @@ impl TopicStore {
     /// (`visible`), sorted by their pause-time key (`Vals::rseq`), so a topic with a message
     /// after the pause keeps its place. One pass over the level, and a partial selection (O(n))
     /// when more than `cap` siblings show: at most `cap` rows show.
-    // ponytail: one level of 100 000 siblings takes about 1.3 ms (release, best of 5, see
-    // `a_recency_snapshot_level_costs_one_frame_for_100k_siblings`). The cost grows with the
-    // level, so slice the collect if a level of a million siblings must stay in a frame.
+    // ponytail: one level of 100 000 siblings takes about 1.2 ms, and about 4.2 ms when 50 000
+    // of them changed after the pause (release, best of 5, see
+    // `a_recency_snapshot_level_costs_one_frame_for_100k_siblings`). This is one rebuild after
+    // an expand or a filter change while paused, not a cost in each frame. Slice the collect if
+    // such a level must stay in one frame.
     fn snap_children(
         &self,
         parent: Option<NodeId>,
@@ -3623,6 +3625,9 @@ impl TopicStore {
                 break;
             }
             ids.push(id);
+            if ids.len() >= cap {
+                break;
+            }
             if if filtered {
                 f & T_SNAP_OPEN != 0
             } else {

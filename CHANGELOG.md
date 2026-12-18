@@ -6,7 +6,7 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Fixed
 
-- **Pause** now freezes the details pane (Value, time, History) and the counts and previews of the topic tree. Before, they kept changing while the view was paused, also after you expanded a topic.
+- **Pause** now freezes the details pane (Value, time, History) and the counts, previews and "Recently updated" order of the topic tree. Before, they kept changing while the view was paused, also after you expanded a topic.
 
 ## [0.2.14] - 2026-12-15
 
