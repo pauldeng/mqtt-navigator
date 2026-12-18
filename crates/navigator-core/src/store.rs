@@ -1309,12 +1309,16 @@ impl TopicStore {
         let keeps = |id: NodeId| self.paused && self.nodes[id.ix()].born <= self.born_cutoff;
         // The copy holds the old latest value (and charges it) from the first replacement. Until
         // then the node and the copy share it (the same `seq`).
+        // A node with `rseq` above the cutoff has an entry (see `vals`), and a node without one
+        // has not changed.
+        let unchanged = |id: NodeId| self.nodes[id.ix()].rseq <= self.born_cutoff;
         let holds = |id: NodeId| {
             keeps(id)
-                && self
-                    .frozen
-                    .get(&id)
-                    .is_none_or(|f| f.seq == self.nodes[id.ix()].seq)
+                && (unchanged(id)
+                    || self
+                        .frozen
+                        .get(&id)
+                        .is_none_or(|f| f.seq == self.nodes[id.ix()].seq))
         };
         let own = existing.filter(|&id| !holds(id)).map_or(0, |id| {
             self.nodes[id.ix()].latest.as_ref().map_or(0, msg_cost)
@@ -1323,7 +1327,7 @@ impl TopicStore {
         if self.paused {
             let mut up = parent;
             while let Some(u) = up {
-                if keeps(u) && !self.frozen.contains_key(&u) {
+                if keeps(u) && unchanged(u) {
                     used_delta += FROZEN_OVERHEAD;
                 }
                 up = self.nodes[u.ix()].parent;
@@ -3342,7 +3346,10 @@ impl TopicStore {
     /// memory eviction does not: while paused it takes only values newer than the pause.
     fn cow(&mut self, id: NodeId, latest_goes: bool) {
         let n = &self.nodes[id.ix()];
-        if !self.paused || n.born > self.born_cutoff {
+        // An entry exists when `rseq` is above the cutoff. Only a change of `latest` can still
+        // need work then.
+        if !self.paused || n.born > self.born_cutoff || (!latest_goes && n.rseq > self.born_cutoff)
+        {
             return;
         }
         let bytes = &mut self.frozen_bytes;
@@ -3367,9 +3374,16 @@ impl TopicStore {
     }
 
     /// The values of a node that a reader sees: the pause-time values while paused.
+    ///
+    /// Invariant: while paused, a node with `born <= born_cutoff` has an entry exactly when its
+    /// `rseq` is above `born_cutoff` (`cow` runs in `insert` before it sets `rseq`, and no other
+    /// write to these values makes a copy). So an unchanged node needs no lookup.
     fn vals(&self, id: NodeId) -> Vals<'_> {
         let n = &self.nodes[id.ix()];
-        match self.paused.then(|| self.frozen.get(&id)).flatten() {
+        let entry = (self.paused && n.rseq > self.born_cutoff)
+            .then(|| self.frozen.get(&id))
+            .flatten();
+        match entry {
             Some(f) => Vals {
                 fresh: f.fresh,
                 msg_count: f.msg_count,
@@ -3593,6 +3607,7 @@ impl TopicStore {
             self.nodes[id.ix()].born <= self.born_cutoff && !(filtered && f & T_SNAP_VISIBLE == 0)
         };
         let mut ids = Vec::with_capacity(cap);
+        // Each level needs at most the rows that remain.
         let mut stack = vec![self.snap_children(None, cap, &visible)];
         while let Some(it) = stack.last_mut() {
             let Some(id) = it.next() else {
@@ -3613,7 +3628,7 @@ impl TopicStore {
             } else {
                 n.expanded
             } {
-                stack.push(self.snap_children(Some(id), cap, &visible));
+                stack.push(self.snap_children(Some(id), cap - ids.len(), &visible));
             }
         }
         ids
@@ -4430,6 +4445,22 @@ mod tests {
             .sum();
         assert_eq!(s.frozen_bytes, held);
         assert!(s.paused || s.frozen.is_empty());
+        if s.paused {
+            for (i, n) in s.nodes.iter().enumerate().filter(|(_, n)| n.live) {
+                let id = NodeId {
+                    idx: i as u32,
+                    generation: n.generation,
+                };
+                if n.born <= s.born_cutoff {
+                    assert_eq!(
+                        s.frozen.contains_key(&id),
+                        n.rseq > s.born_cutoff,
+                        "{}",
+                        n.topic
+                    );
+                }
+            }
+        }
         let new: usize = s
             .new_snap
             .values()
@@ -8482,14 +8513,29 @@ mod tests {
             s.insert(msg(&format!("t{i}"), b"1"));
         }
         s.set_paused(true);
-        let mut best = Duration::MAX;
-        for _ in 0..5 {
-            let t = Instant::now();
-            let ids = s.snap_order(SNAPSHOT_MAX_ROWS);
-            best = best.min(t.elapsed());
-            assert_eq!(ids.len(), SNAPSHOT_MAX_ROWS);
+        let best_of_5 = |s: &TopicStore| {
+            let mut best = Duration::MAX;
+            for _ in 0..5 {
+                let t = Instant::now();
+                let ids = s.snap_order(SNAPSHOT_MAX_ROWS);
+                best = best.min(t.elapsed());
+                assert_eq!(ids.len(), SNAPSHOT_MAX_ROWS);
+            }
+            best
+        };
+        eprintln!(
+            "snap_order, 100000 siblings, no change: best of 5 = {:?}",
+            best_of_5(&s)
+        );
+        // Half of the siblings get a message after the pause: each has a frozen entry.
+        for i in (0..100_000).step_by(2) {
+            s.insert(msg(&format!("t{i}"), b"2"));
         }
-        eprintln!("snap_order of 100000 siblings: best of 5 = {best:?}");
+        assert_eq!(s.frozen.len(), 50_000);
+        eprintln!(
+            "snap_order, 50000 with entries: best of 5 = {:?}",
+            best_of_5(&s)
+        );
     }
 
     #[test]
