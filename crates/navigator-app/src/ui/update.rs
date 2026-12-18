@@ -116,6 +116,8 @@ impl Navigator {
         }
         cx.background_executor()
             .spawn(async {
+                // Windows: a self-update leaves the old version in "Installed apps".
+                crate::winver::sync_uninstall_entry();
                 let Some(dir) = swap::update_dir() else {
                     return;
                 };
