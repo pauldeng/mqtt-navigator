@@ -3534,22 +3534,23 @@ impl TopicStore {
         start..(start + SNAPSHOT_MAX_ROWS).min(len)
     }
 
-    /// The siblings of one level for the frozen tree. A static order is the live order. A recency
-    /// order sorts the siblings of the pause by their pause-time key (`Vals::rseq`), so a topic
-    /// with a message after the pause keeps its place. One pass over the level, and a partial
-    /// selection (O(n)) when the level has more than `cap` siblings: at most `cap` rows show.
+    /// The siblings of one level for the frozen tree in a recency order: the siblings that show
+    /// (`visible`), sorted by their pause-time key (`Vals::rseq`), so a topic with a message
+    /// after the pause keeps its place. One pass over the level, and a partial selection (O(n))
+    /// when more than `cap` siblings show: at most `cap` rows show.
+    // ponytail: one level of 100 000 siblings takes about 1.3 ms (release, best of 5, see
+    // `a_recency_snapshot_level_costs_one_frame_for_100k_siblings`). The cost grows with the
+    // level, so slice the collect if a level of a million siblings must stay in a frame.
     fn snap_children(
         &self,
         parent: Option<NodeId>,
         cap: usize,
-    ) -> Box<dyn Iterator<Item = NodeId> + '_> {
-        if !self.sort.is_recent() {
-            return Box::new(self.children_in(self.sort, parent));
-        }
+        visible: &dyn Fn(NodeId) -> bool,
+    ) -> std::vec::IntoIter<NodeId> {
         let newest_first = self.sort == TreeSort::RecentFirst;
         let mut v: Vec<(u64, NodeId)> = self
             .children_in(self.sort, parent)
-            .filter(|id| self.nodes[id.ix()].born <= self.born_cutoff)
+            .filter(|&id| visible(id))
             .map(|id| (self.vals(id).rseq, id))
             .collect();
         let cmp = |a: &(u64, NodeId), b: &(u64, NodeId)| {
@@ -3564,7 +3565,11 @@ impl TopicStore {
             v.truncate(cap);
         }
         v.sort_by(cmp);
-        Box::new(v.into_iter().map(|(_, id)| id))
+        // The level can be far longer than `cap`: the ids go to a new, small buffer.
+        v.into_iter()
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     /// The rows of the snapshot from one walk of the live lists, in the active (recency) order,
@@ -3583,8 +3588,12 @@ impl TopicStore {
         } else {
             &self.tree_flags
         };
+        let visible = |id: NodeId| {
+            let f = flags.get(id.ix()).copied().unwrap_or(0);
+            self.nodes[id.ix()].born <= self.born_cutoff && !(filtered && f & T_SNAP_VISIBLE == 0)
+        };
         let mut ids = Vec::with_capacity(cap);
-        let mut stack = vec![self.snap_children(None, cap)];
+        let mut stack = vec![self.snap_children(None, cap, &visible)];
         while let Some(it) = stack.last_mut() {
             let Some(id) = it.next() else {
                 stack.pop();
@@ -3604,7 +3613,7 @@ impl TopicStore {
             } else {
                 n.expanded
             } {
-                stack.push(self.snap_children(Some(id), cap));
+                stack.push(self.snap_children(Some(id), cap, &visible));
             }
         }
         ids
@@ -8433,6 +8442,54 @@ mod tests {
             s.shown();
             audit(&s);
         }
+    }
+
+    /// The filter decides before the cap: a match beyond the cap of its level shows.
+    #[test]
+    fn a_paused_recency_level_applies_the_filter_before_the_cap() {
+        for (order, match_first) in [(TreeSort::RecentFirst, true), (TreeSort::RecentLast, false)] {
+            let mut s = TopicStore::new(big());
+            s.set_tree_sort(order);
+            let mut names: Vec<String> = (0..30).map(|i| format!("n{i}")).collect();
+            // RecentFirst cuts the oldest, RecentLast cuts the newest.
+            names.insert(if match_first { 0 } else { 30 }, "match".into());
+            for t in &names {
+                s.insert(msg(t, b"1"));
+            }
+            s.set_tree_filter(TreeFilter {
+                text: "match".into(),
+                show_only: None,
+            });
+            drain(&mut s);
+            s.shown();
+            s.set_paused(true);
+            drain(&mut s);
+            let ids = s.snap_order(5);
+            let paths: Vec<_> = ids.iter().map(|id| s.path(*id)).collect();
+            assert_eq!(paths, ["match"], "{order:?}");
+            assert_eq!(row_paths(&mut s), ["match"], "{order:?}");
+        }
+    }
+
+    /// Time of one snapshot order of a level with 100 000 siblings (release build:
+    /// `cargo test --release -p navigator-core --lib -- --ignored --nocapture a_recency_snapshot`).
+    #[test]
+    #[ignore = "local tier: a timing measure"]
+    fn a_recency_snapshot_level_costs_one_frame_for_100k_siblings() {
+        let mut s = TopicStore::new(many_nodes());
+        s.set_tree_sort(TreeSort::RecentFirst);
+        for i in 0..100_000 {
+            s.insert(msg(&format!("t{i}"), b"1"));
+        }
+        s.set_paused(true);
+        let mut best = Duration::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            let ids = s.snap_order(SNAPSHOT_MAX_ROWS);
+            best = best.min(t.elapsed());
+            assert_eq!(ids.len(), SNAPSHOT_MAX_ROWS);
+        }
+        eprintln!("snap_order of 100000 siblings: best of 5 = {best:?}");
     }
 
     #[test]
