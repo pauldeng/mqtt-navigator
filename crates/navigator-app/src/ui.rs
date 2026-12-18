@@ -4375,6 +4375,7 @@ impl Navigator {
                     .when(self.two_lines(), |d| d.child(preview_el().w_full()));
                 h_flex()
                     .id(("msg", id.0 as usize))
+                    .debug_selector(move || format!("msg-{}", id.0))
                     .h(height)
                     .w_full()
                     .child(

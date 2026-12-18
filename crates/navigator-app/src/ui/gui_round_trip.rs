@@ -7080,16 +7080,24 @@ fn pause_keeps_the_details_and_the_tree_counts_until_resume(cx: &mut TestAppCont
         double_click(cx, r);
         draw_twice(cx);
     }
-    nav.update(cx, |v, cx| {
-        let id = v.store.find(&leaf).expect("leaf");
-        v.select(id, v.gate.generation(), v.store.epoch(), false, cx);
-    });
+    let r = row(cx, &leaf);
+    click(cx, r);
     draw_twice(cx);
     wait(cx, "the value in the pane", |cx| {
         nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full == "two")
     });
     let value =
         |cx: &mut VisualTestContext| nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full.clone());
+    // The History entries that the pane draws now (it draws the entries of the store).
+    let drawn = |cx: &mut VisualTestContext| {
+        let seqs: Vec<u64> = nav.read_with(cx, |v, _| {
+            let id = v.store.find(&leaf).expect("leaf");
+            v.store.history_seq(id).map(|(q, _)| q).collect()
+        });
+        seqs.into_iter()
+            .filter(|q| cx.debug_bounds(format!("hist-{q}").leak()).is_some())
+            .count()
+    };
 
     click(cx, "pause");
     draw_twice(cx);
@@ -7105,6 +7113,15 @@ fn pause_keeps_the_details_and_the_tree_counts_until_resume(cx: &mut TestAppCont
     draw_twice(cx);
     assert_eq!(value(cx), "two", "the Value stays");
     assert_eq!(counts(cx), (2, 2, 2), "the counts and the History stay");
+    click(cx, "tab-history");
+    draw_twice(cx);
+    assert_eq!(
+        drawn(cx),
+        2,
+        "the History tab draws the entries of the pause"
+    );
+    click(cx, "tab-message");
+    draw_twice(cx);
     // A collapse and an expand take a new snapshot. It has the values of the pause.
     for _ in 0..2 {
         let r = row(cx, &u);
@@ -7132,6 +7149,8 @@ fn pause_keeps_the_details_and_the_tree_counts_until_resume(cx: &mut TestAppCont
     assert_eq!(counts(cx), (4, 4, 4), "Resume shows the new values");
 
     // A row of the message list: its History does not grow while paused.
+    click_at(cx, "view-switch", 0.25);
+    draw_twice(cx);
     let row_id = nav.read_with(cx, |v, _| {
         (0..v.store.list_len())
             .find_map(|i| match v.store.list_row(i)? {
@@ -7145,9 +7164,11 @@ fn pause_keeps_the_details_and_the_tree_counts_until_resume(cx: &mut TestAppCont
             })
             .expect("a received row")
     });
-    nav.update(cx, |v, cx| v.select_row(row_id, cx));
-    show_history_tab(cx, &nav);
+    click(cx, format!("msg-{}", row_id.0).leak());
     draw_twice(cx);
+    click(cx, "tab-history");
+    draw_twice(cx);
+    assert_eq!(drawn(cx), 4);
     click(cx, "pause");
     draw_twice(cx);
     let seen = nav.read_with(cx, |v, _| v.store.stats().messages);
@@ -7158,7 +7179,10 @@ fn pause_keeps_the_details_and_the_tree_counts_until_resume(cx: &mut TestAppCont
     pass_time(cx, Duration::from_millis(300));
     draw_twice(cx);
     assert_eq!(counts(cx).2, 4, "the History of a row stays");
-    assert_eq!(value(cx), "four");
+    assert_eq!(drawn(cx), 4, "the pane draws the same entries");
     click(cx, "pause");
-    wait(cx, "the History after Resume", |cx| counts(cx).2 == 5);
+    wait(cx, "the History after Resume", |cx| {
+        draw_twice(cx);
+        counts(cx).2 == 5 && drawn(cx) == 5
+    });
 }

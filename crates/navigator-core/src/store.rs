@@ -825,9 +825,6 @@ struct Frozen {
     subtree_topics: u32,
     seq: u64,
     latest: Option<Msg>,
-    /// Bytes of `latest` that this entry alone keeps alive (charged in `frozen_bytes`). 0 while
-    /// the node still holds the same message.
-    held: usize,
 }
 
 /// Charge of one `Frozen` entry, without the payload.
@@ -1305,8 +1302,15 @@ impl TopicStore {
         // Paused: the pause-time copy keeps the old latest value, so it is not free. The copies
         // of the nodes on the path are charged now.
         let keeps = |id: NodeId| self.paused && self.nodes[id.ix()].born <= self.born_cutoff;
-        // The copy holds the old latest value only once: at the first replacement.
-        let holds = |id: NodeId| keeps(id) && self.frozen.get(&id).is_none_or(|f| f.held == 0);
+        // The copy holds the old latest value (and charges it) from the first replacement. Until
+        // then the node and the copy share it (the same `seq`).
+        let holds = |id: NodeId| {
+            keeps(id)
+                && self
+                    .frozen
+                    .get(&id)
+                    .is_none_or(|f| f.seq == self.nodes[id.ix()].seq)
+        };
         let own = existing.filter(|&id| !holds(id)).map_or(0, |id| {
             self.nodes[id.ix()].latest.as_ref().map_or(0, msg_cost)
         });
@@ -3198,11 +3202,6 @@ impl TopicStore {
                 scan_visible = self.scan_flags[id.ix()] & T_VISIBLE != 0;
                 self.scan_flags[id.ix()] = 0;
             }
-            // The slot can be reused: a copy of the old node must not stay. (Idle removal does
-            // not run while paused.)
-            if let Some(f) = self.frozen.remove(&id) {
-                self.frozen_bytes -= FROZEN_OVERHEAD + f.held;
-            }
             let n = &mut self.nodes[id.ix()];
             let name = std::mem::take(&mut n.name);
             let topic = std::mem::replace(&mut n.topic, Arc::clone(&self.empty));
@@ -3328,8 +3327,10 @@ impl TopicStore {
 
     /// Paused: keeps the values of a node before the first change after the pause. Only a node
     /// that existed at the pause needs a copy. `latest_goes`: the change replaces or empties the
-    /// latest value, so the copy keeps the message alive and holds its charge from now on.
-    /// Every write to the counts, `fresh`, `latest` or `seq` of a node calls this first.
+    /// latest value, so the copy keeps the message alive and charges it from now on (a copy
+    /// holds a charge of its own exactly when its `seq` differs from the `seq` of the node).
+    /// Every write to the counts, `fresh`, `latest` or `seq` of a node calls this first. The
+    /// memory eviction does not: while paused it takes only values newer than the pause.
     fn cow(&mut self, id: NodeId, latest_goes: bool) {
         let n = &self.nodes[id.ix()];
         if !self.paused || n.born > self.born_cutoff {
@@ -3345,15 +3346,13 @@ impl TopicStore {
                 subtree_topics: n.subtree_topics,
                 seq: n.seq,
                 latest: n.latest.clone(),
-                held: 0,
             }
         });
         if latest_goes
-            && e.held == 0
+            && e.seq == n.seq
             && let Some(m) = &e.latest
         {
-            e.held = msg_cost(m);
-            *bytes += e.held;
+            *bytes += msg_cost(m);
         }
     }
 
@@ -3381,11 +3380,20 @@ impl TopicStore {
     }
 
     /// Empties the oldest non-empty latest value. Returns false if there is nothing to evict.
+    /// Paused: only a value newer than the pause goes. A value of the pause stays, because a
+    /// copy of it would cost more memory, not less.
     fn evict_latest(&mut self) -> bool {
-        let Some((_, id)) = self.order.pop_first() else {
+        let first = if self.paused {
+            self.order
+                .range(self.born_cutoff + 1..)
+                .next()
+                .map(|(&k, _)| k)
+        } else {
+            self.order.keys().next().copied()
+        };
+        let Some(id) = first.and_then(|k| self.order.remove(&k)) else {
             return false;
         };
-        self.cow(id, true);
         self.seq += 1;
         self.nodes[id.ix()].seq = self.seq;
         if let Some(m) = self.nodes[id.ix()].latest.as_mut() {
@@ -4357,7 +4365,15 @@ mod tests {
             .map(|e| SNAP_OVERHEAD + e.preview.len())
             .sum();
         assert_eq!(s.snap_bytes, snap);
-        let held: usize = s.frozen.values().map(|f| FROZEN_OVERHEAD + f.held).sum();
+        // A copy holds a charge of its own when its message is not the one of the node.
+        let held: usize = s
+            .frozen
+            .iter()
+            .map(|(id, f)| {
+                let own = f.seq != s.nodes[id.ix()].seq;
+                FROZEN_OVERHEAD + f.latest.as_ref().filter(|_| own).map_or(0, msg_cost)
+            })
+            .sum();
         assert_eq!(s.frozen_bytes, held);
         assert!(s.paused || s.frozen.is_empty());
         let new: usize = s
@@ -6217,9 +6233,18 @@ mod tests {
         s.insert(msg("t", b"payload"));
         s.set_paused(true);
         s.insert(msg("other", b"x"));
-        assert!(s.evict_latest() && s.evict_latest());
+        let used = s.used();
+        // Only the value after the pause goes. The eviction lowers the memory.
+        assert!(s.evict_latest());
+        assert!(s.used() < used);
+        assert!(!s.evict_latest(), "the value of the pause stays");
         assert_eq!(seen(&s, "t").1, b"payload");
         assert_eq!(seen(&s, "t").0.0, 1);
+        audit(&s);
+        // A replaced value is held by its copy, and is not evictable.
+        s.insert(msg("t", b"newer"));
+        assert!(s.evict_latest());
+        assert_eq!(seen(&s, "t").1, b"payload");
         audit(&s);
         s.set_paused(false);
         assert_eq!(seen(&s, "t").1, b"");
