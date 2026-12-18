@@ -380,9 +380,9 @@ pub struct NodeView<'a> {
     pub subtree_msgs: u64,
     /// Topics with a message below this node (not counting this node). Paused: as `msg_count`.
     pub subtree_topics: u32,
-    /// The latest message. It is always live.
+    /// The latest message. Paused: the message at the time of the pause.
     pub latest: Option<&'a Msg>,
-    /// Identity of the latest value. It is unique in the store and changes when the node gets a
+    /// Identity of the latest value (paused: at the pause). It is unique in the store and changes when the node gets a
     /// new latest value, or when the store empties it (memory limit). 0: no message yet.
     pub latest_seq: u64,
     /// Paused: the start (64 bytes, lossy UTF-8) of the latest payload at the time of the
@@ -813,11 +813,34 @@ struct SnapEntry {
     /// The node has children in the frozen tree, and it is open there.
     has_children: bool,
     expanded: bool,
+    preview: Box<str>,
+}
+
+/// The values of one node at the moment of the pause. The store copies them before the first
+/// change after the pause (see `TopicStore::cow`), so every reader sees the pause-time values.
+struct Frozen {
     fresh: u32,
     msg_count: u64,
     subtree_msgs: u64,
     subtree_topics: u32,
-    preview: Box<str>,
+    seq: u64,
+    latest: Option<Msg>,
+    /// Bytes of `latest` that this entry alone keeps alive (charged in `frozen_bytes`). 0 while
+    /// the node still holds the same message.
+    held: usize,
+}
+
+/// Charge of one `Frozen` entry, without the payload.
+const FROZEN_OVERHEAD: usize = size_of::<Frozen>() + size_of::<NodeId>() + 32;
+
+/// The values that a reader sees for one node (see `TopicStore::vals`).
+struct Vals<'a> {
+    fresh: u32,
+    msg_count: u64,
+    subtree_msgs: u64,
+    subtree_topics: u32,
+    seq: u64,
+    latest: Option<&'a Msg>,
 }
 
 /// Charge of one entry of the frozen tree: the row id, the map entry and the entry itself.
@@ -986,6 +1009,10 @@ pub struct TopicStore {
 
     // Pause.
     paused: bool,
+    /// Paused: the values of the nodes that changed after the pause (copy on write).
+    frozen: HashMap<NodeId, Frozen>,
+    /// Charged bytes of `frozen`.
+    frozen_bytes: usize,
     /// Paused: ids below this one are in the frozen list.
     cutoff: u64,
     /// Paused: nodes with a `born` above this one were made after the pause. The snapshot does
@@ -1105,6 +1132,8 @@ impl TopicStore {
             tree_rev: 0,
             tree_cursor: 0,
             paused: false,
+            frozen: HashMap::new(),
+            frozen_bytes: 0,
             cutoff: 0,
             born_cutoff: 0,
             paused_new: 0,
@@ -1273,9 +1302,24 @@ impl TopicStore {
         }
         // The old latest value of this topic is replaced at once, so it counts as free space.
         let existing = if new_nodes == 0 { parent } else { None };
-        let own = existing.map_or(0, |id| {
+        // Paused: the pause-time copy keeps the old latest value, so it is not free. The copies
+        // of the nodes on the path are charged now.
+        let keeps = |id: NodeId| self.paused && self.nodes[id.ix()].born <= self.born_cutoff;
+        // The copy holds the old latest value only once: at the first replacement.
+        let holds = |id: NodeId| keeps(id) && self.frozen.get(&id).is_none_or(|f| f.held == 0);
+        let own = existing.filter(|&id| !holds(id)).map_or(0, |id| {
             self.nodes[id.ix()].latest.as_ref().map_or(0, msg_cost)
         });
+        let mut used_delta = used_delta;
+        if self.paused {
+            let mut up = parent;
+            while let Some(u) = up {
+                if keeps(u) && !self.frozen.contains_key(&u) {
+                    used_delta += FROZEN_OVERHEAD;
+                }
+                up = self.nodes[u.ix()].parent;
+            }
+        }
         if self.used() + used_delta + cost > self.hard_limit() + own {
             self.drops += 1;
             return Insert::Dropped;
@@ -1383,6 +1427,15 @@ impl TopicStore {
             // A topic has at least one level, so this cannot happen.
             return Insert::Dropped;
         };
+
+        // Paused: keep the values of the path before the counts and the latest value change.
+        if self.paused {
+            let mut up = Some(id);
+            while let Some(u) = up {
+                self.cow(u, u == id);
+                up = self.nodes[u.ix()].parent;
+            }
+        }
 
         // Build the stored copies. A truncated payload is copied so it does not keep the big
         // buffer. Otherwise all copies share one buffer.
@@ -2421,6 +2474,7 @@ impl TopicStore {
         let n = self.live(id)?;
         let frozen = self.paused && self.snap_pub;
         let snap = if frozen { self.snap.get(&id) } else { None };
+        let v = self.vals(id);
         let (has_children, expanded) = if self.pub_filtered {
             // The frozen tree reads the flags of the snapshot (see `T_SNAP_OPEN`).
             let bit = if frozen { T_SNAP_OPEN } else { T_OPEN };
@@ -2444,12 +2498,12 @@ impl TopicStore {
             depth: n.depth,
             has_children,
             expanded,
-            fresh: snap.map_or(n.fresh, |s| s.fresh),
-            msg_count: snap.map_or(n.msg_count, |s| s.msg_count),
-            subtree_msgs: snap.map_or(n.subtree_msgs, |s| s.subtree_msgs),
-            subtree_topics: snap.map_or(n.subtree_topics, |s| s.subtree_topics),
-            latest: n.latest.as_ref(),
-            latest_seq: n.seq,
+            fresh: v.fresh,
+            msg_count: v.msg_count,
+            subtree_msgs: v.subtree_msgs,
+            subtree_topics: v.subtree_topics,
+            latest: v.latest,
+            latest_seq: v.seq,
             preview: snap.map(|s| &*s.preview),
         })
     }
@@ -2476,7 +2530,7 @@ impl TopicStore {
 
     /// Expands or collapses a node. An unknown id is ignored.
     /// A tree filter ignores the flag until the filter is cleared. While paused, this starts a
-    /// new snapshot (built by `work`), so the counts of the tree refresh once.
+    /// new snapshot (built by `work`). It shows the values of the pause.
     pub fn set_expanded(&mut self, id: NodeId, expanded: bool) {
         if let Some(n) = self.live_mut(id)
             && n.expanded != expanded
@@ -2506,9 +2560,20 @@ impl TopicStore {
     /// As [`TopicStore::history`], with the identity of each entry. The identity is unique in
     /// the store: two messages can have the same time and size, but not the same identity.
     pub fn history_seq(&self, id: NodeId) -> impl DoubleEndedIterator<Item = (u64, &Msg)> + '_ {
-        self.live(id)
-            .into_iter()
-            .flat_map(|n| n.history.iter().rev().map(|h| (h.seq, &h.msg)))
+        // Paused: the entries of the pause only. A ring that overflows after the pause loses
+        // its oldest entries (see `set_paused`).
+        let cut = if self.paused {
+            self.born_cutoff
+        } else {
+            u64::MAX
+        };
+        self.live(id).into_iter().flat_map(move |n| {
+            n.history
+                .iter()
+                .rev()
+                .filter(move |h| h.seq <= cut)
+                .map(|h| (h.seq, &h.msg))
+        })
     }
 
     // ---------------------------------------------------------------------------------------
@@ -2798,8 +2863,11 @@ impl TopicStore {
     /// - The tree view uses a snapshot of its rows with the counts and a short preview. The
     ///   snapshot is charged to the budget. This call only starts the snapshot: `work` builds it
     ///   in small steps (`has_work` is true until it is complete). Until then the tree shows the
-    ///   live rows. The snapshot has the nodes that existed at the call. Its counts are the
-    ///   values when `work` visits the node, so they can be newer than the call.
+    ///   live rows. The snapshot has the nodes that existed at the call, with their counts and
+    ///   latest values at the call. The store copies the values of a node before its first
+    ///   change (`cow`), so `get`, the snapshot and `history_seq` show the pause. The copies
+    ///   are charged to the budget. A history ring that overflows after the pause loses its
+    ///   oldest entries.
     /// - `paused_new` counts the new messages.
     /// - Ingest goes on inside the budget.
     pub fn set_paused(&mut self, paused: bool) {
@@ -2814,6 +2882,8 @@ impl TopicStore {
             self.snap_rows = Vec::new();
             self.snap = HashMap::new();
             self.snap_bytes = 0;
+            self.frozen = HashMap::new();
+            self.frozen_bytes = 0;
             self.snap_pub = false;
             self.snap_job = None;
             self.snap_parked = false;
@@ -2972,6 +3042,7 @@ impl TopicStore {
         self.node_bytes
             + self.slack_bytes()
             + self.snap_bytes
+            + self.frozen_bytes
             + self.new_bytes
             + self.scan_flags.capacity()
             + self.tree_flags.capacity()
@@ -3127,6 +3198,11 @@ impl TopicStore {
                 scan_visible = self.scan_flags[id.ix()] & T_VISIBLE != 0;
                 self.scan_flags[id.ix()] = 0;
             }
+            // The slot can be reused: a copy of the old node must not stay. (Idle removal does
+            // not run while paused.)
+            if let Some(f) = self.frozen.remove(&id) {
+                self.frozen_bytes -= FROZEN_OVERHEAD + f.held;
+            }
             let n = &mut self.nodes[id.ix()];
             let name = std::mem::take(&mut n.name);
             let topic = std::mem::replace(&mut n.topic, Arc::clone(&self.empty));
@@ -3250,11 +3326,66 @@ impl TopicStore {
         }
     }
 
+    /// Paused: keeps the values of a node before the first change after the pause. Only a node
+    /// that existed at the pause needs a copy. `latest_goes`: the change replaces or empties the
+    /// latest value, so the copy keeps the message alive and holds its charge from now on.
+    /// Every write to the counts, `fresh`, `latest` or `seq` of a node calls this first.
+    fn cow(&mut self, id: NodeId, latest_goes: bool) {
+        let n = &self.nodes[id.ix()];
+        if !self.paused || n.born > self.born_cutoff {
+            return;
+        }
+        let bytes = &mut self.frozen_bytes;
+        let e = self.frozen.entry(id).or_insert_with(|| {
+            *bytes += FROZEN_OVERHEAD;
+            Frozen {
+                fresh: n.fresh,
+                msg_count: n.msg_count,
+                subtree_msgs: n.subtree_msgs,
+                subtree_topics: n.subtree_topics,
+                seq: n.seq,
+                latest: n.latest.clone(),
+                held: 0,
+            }
+        });
+        if latest_goes
+            && e.held == 0
+            && let Some(m) = &e.latest
+        {
+            e.held = msg_cost(m);
+            *bytes += e.held;
+        }
+    }
+
+    /// The values of a node that a reader sees: the pause-time values while paused.
+    fn vals(&self, id: NodeId) -> Vals<'_> {
+        let n = &self.nodes[id.ix()];
+        match self.paused.then(|| self.frozen.get(&id)).flatten() {
+            Some(f) => Vals {
+                fresh: f.fresh,
+                msg_count: f.msg_count,
+                subtree_msgs: f.subtree_msgs,
+                subtree_topics: f.subtree_topics,
+                seq: f.seq,
+                latest: f.latest.as_ref(),
+            },
+            None => Vals {
+                fresh: n.fresh,
+                msg_count: n.msg_count,
+                subtree_msgs: n.subtree_msgs,
+                subtree_topics: n.subtree_topics,
+                seq: n.seq,
+                latest: n.latest.as_ref(),
+            },
+        }
+    }
+
     /// Empties the oldest non-empty latest value. Returns false if there is nothing to evict.
     fn evict_latest(&mut self) -> bool {
         let Some((_, id)) = self.order.pop_first() else {
             return false;
         };
+        self.cow(id, true);
         self.seq += 1;
         self.nodes[id.ix()].seq = self.seq;
         if let Some(m) = self.nodes[id.ix()].latest.as_mut() {
@@ -3733,7 +3864,8 @@ impl TopicStore {
                 } else {
                     node.expanded
                 };
-                let preview: Box<str> = node.latest.as_ref().map_or_else(Box::default, |m| {
+                let v = self.vals(id);
+                let preview: Box<str> = v.latest.map_or_else(Box::default, |m| {
                     // The same text as the live row: no control or direction characters.
                     crate::decode::preview(&m.payload, SNAPSHOT_PREVIEW_BYTES).into()
                 });
@@ -3742,10 +3874,6 @@ impl TopicStore {
                 let entry = SnapEntry {
                     has_children: if filtered { open } else { has },
                     expanded: open && has,
-                    fresh: node.fresh,
-                    msg_count: node.msg_count,
-                    subtree_msgs: node.subtree_msgs,
-                    subtree_topics: node.subtree_topics,
                     preview,
                 };
                 let cost = SNAP_OVERHEAD + entry.preview.len();
@@ -4229,6 +4357,9 @@ mod tests {
             .map(|e| SNAP_OVERHEAD + e.preview.len())
             .sum();
         assert_eq!(s.snap_bytes, snap);
+        let held: usize = s.frozen.values().map(|f| FROZEN_OVERHEAD + f.held).sum();
+        assert_eq!(s.frozen_bytes, held);
+        assert!(s.paused || s.frozen.is_empty());
         let new: usize = s
             .new_snap
             .values()
@@ -4248,6 +4379,7 @@ mod tests {
             + list
             + snap
             + new
+            + s.frozen_bytes
             + s.scan_flags.capacity()
             + s.tree_flags.capacity()
             + s.removed.len() * size_of::<RowId>();
@@ -5487,8 +5619,9 @@ mod tests {
     #[test]
     fn pause_shows_removed_rows_and_one_marker() {
         let n = root_cost("a");
+        // The extra room is the copy of the latest value that the pause keeps.
         let mut s = TopicStore::new(Limits {
-            budget: n + 3 * per_msg(200),
+            budget: n + 3 * per_msg(200) + FROZEN_OVERHEAD + 200,
             node_budget: 4 * n,
             ..big()
         });
@@ -5672,8 +5805,8 @@ mod tests {
         assert_eq!((n.msg_count, n.preview), (1, Some("first value")));
         assert_eq!(
             &n.latest.expect("latest").payload[..],
-            b"second",
-            "latest is live"
+            b"first value",
+            "latest is the one of the pause"
         );
         assert_eq!(s.node(a).subtree_msgs, 2);
         audit(&s);
@@ -5684,7 +5817,7 @@ mod tests {
         s.set_expanded(z, true);
         drain(&mut s);
         assert_eq!(row_paths(&mut s), live);
-        assert_eq!(s.node(ab).msg_count, 2);
+        assert_eq!(s.node(ab).msg_count, 1, "the count of the pause");
         assert!(!s.node(z).has_children, "z/deep is newer than the pause");
         audit(&s);
         s.set_paused(false);
@@ -5959,6 +6092,150 @@ mod tests {
             drain(&mut s);
             check(&mut s, filtered, "filter");
         }
+    }
+
+    /// The values of a node that a reader sees: counts, latest payload, identity, `fresh` and the
+    /// identities of the history.
+    #[allow(clippy::type_complexity)]
+    fn seen(s: &TopicStore, t: &str) -> ((u64, u64, u32, u32), Vec<u8>, u64, Vec<u64>) {
+        let id = s.find(t).expect("topic");
+        let n = s.node(id);
+        (
+            (n.msg_count, n.subtree_msgs, n.subtree_topics, n.fresh),
+            n.latest.map(|m| m.payload.to_vec()).unwrap_or_default(),
+            n.latest_seq,
+            s.history_seq(id).map(|(q, _)| q).collect(),
+        )
+    }
+
+    fn ticked(topic: &str, payload: &[u8], tick: u32) -> Incoming {
+        Incoming {
+            fresh_tick: tick,
+            ..msg(topic, payload)
+        }
+    }
+
+    #[test]
+    fn paused_values_stay_at_the_pause_until_resume() {
+        let mut s = TopicStore::new(big());
+        for (t, p, tick) in [
+            ("a/b", "1", 1),
+            ("a/b", "2", 2),
+            ("a/c", "3", 3),
+            ("a", "4", 4),
+        ] {
+            s.insert(ticked(t, p.as_bytes(), tick));
+        }
+        let topics = ["a", "a/b", "a/c"];
+        s.set_paused(true);
+        let used = s.used();
+        let before: Vec<_> = topics.iter().map(|t| seen(&s, t)).collect();
+        // New messages: on a topic, below a topic, on a new topic, on a parent.
+        for (t, p) in [
+            ("a/b", "5"),
+            ("a/b/x", "6"),
+            ("a/c", "7"),
+            ("a", "8"),
+            ("z", "9"),
+        ] {
+            s.insert(ticked(t, p.as_bytes(), 9));
+        }
+        let after: Vec<_> = topics.iter().map(|t| seen(&s, t)).collect();
+        assert_eq!(before, after, "the details and the counts do not move");
+        assert!(s.used() > used, "the copies and the new data are charged");
+        audit(&s);
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["a"], "z is new");
+        audit(&s);
+        s.set_paused(false);
+        assert!(s.frozen.is_empty() && s.frozen_bytes == 0);
+        let live = seen(&s, "a/b");
+        assert_eq!(live.0, (3, 4, 1, 9), "live again");
+        assert_eq!(live.1, b"5");
+        assert_eq!(s.history_seq(s.find("a/b").expect("a/b")).count(), 3);
+        audit(&s);
+    }
+
+    #[test]
+    fn paused_expand_shows_the_counts_and_previews_of_the_pause() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
+        for t in ["a/b", "a/c"] {
+            s.insert(msg(t, b"old"));
+        }
+        s.set_paused(true);
+        drain(&mut s);
+        s.insert(msg("a/b", b"newer"));
+        s.insert(msg("a/b", b"newest"));
+        let a = s.find("a").expect("a");
+        s.set_expanded(a, true);
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["a", "a/b", "a/c"]);
+        let b = s.find("a/b").expect("a/b");
+        let n = s.node(b);
+        assert_eq!((n.msg_count, n.subtree_msgs), (1, 1));
+        assert_eq!(n.preview, Some("old"));
+        assert_eq!(s.node(a).subtree_msgs, 2);
+        // A collapse and an expand rebuild the snapshot again, with the same values.
+        s.set_expanded(a, false);
+        drain(&mut s);
+        s.set_expanded(a, true);
+        drain(&mut s);
+        let n = s.node(b);
+        assert_eq!((n.msg_count, n.preview), (1, Some("old")));
+        audit(&s);
+    }
+
+    #[test]
+    fn paused_history_overflow_keeps_the_latest_of_the_pause() {
+        let mut s = TopicStore::new(Limits {
+            history_len: 3,
+            ..big()
+        });
+        for p in ["1", "2"] {
+            s.insert(msg("t", p.as_bytes()));
+        }
+        s.set_paused(true);
+        let before = seen(&s, "t");
+        for i in 0..10 {
+            s.insert(msg("t", format!("n{i}").as_bytes()));
+        }
+        let after = seen(&s, "t");
+        assert_eq!(
+            (after.0, &after.1, after.2),
+            (before.0, &before.1, before.2)
+        );
+        assert!(after.3.iter().all(|q| before.3.contains(q)), "no new entry");
+        audit(&s);
+        s.set_paused(false);
+        assert_eq!(seen(&s, "t").1, b"n9");
+    }
+
+    #[test]
+    fn paused_memory_eviction_keeps_the_latest_of_the_pause() {
+        let mut s = TopicStore::new(big());
+        s.insert(msg("t", b"payload"));
+        s.set_paused(true);
+        s.insert(msg("other", b"x"));
+        assert!(s.evict_latest() && s.evict_latest());
+        assert_eq!(seen(&s, "t").1, b"payload");
+        assert_eq!(seen(&s, "t").0.0, 1);
+        audit(&s);
+        s.set_paused(false);
+        assert_eq!(seen(&s, "t").1, b"");
+    }
+
+    #[test]
+    fn clear_while_paused_drops_the_pause_values() {
+        let mut s = TopicStore::new(big());
+        s.insert(msg("t", b"1"));
+        s.set_paused(true);
+        s.insert(msg("t", b"2"));
+        assert_eq!(s.frozen.len(), 1);
+        drop(s.take_messages());
+        assert!(s.frozen.is_empty() && s.frozen_bytes == 0);
+        assert!(s.is_paused());
+        audit(&s);
     }
 
     #[test]
@@ -8065,9 +8342,9 @@ mod tests {
             drain(&mut s);
             assert_eq!(row_paths(&mut s), on_screen, "{order:?}");
             assert_eq!(s.snap.len(), on_screen.len());
-            // The counts are copied (the message after the pause shows too, as in a static order).
+            // The counts are the ones of the pause.
             let c = s.find("c").expect("c");
-            assert_eq!(s.get(c).expect("c").msg_count, 2);
+            assert_eq!(s.get(c).expect("c").msg_count, 1);
             // An expansion while paused walks the live lists once: the order changes then.
             let a = s.find("a").expect("a");
             s.set_expanded(a, false);
