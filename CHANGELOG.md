@@ -4,6 +4,12 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.15] - 2026-12-18
+
+### Changed
+
+- Dependency updates: ntex 4.12, ntex-tls 4.12, tokio 1.54.2, windows-sys 0.101, minisign-verify 0.3.2 and others. The updater tests use minisign 0.11 to make Ed25519 keys. The release key also uses Ed25519.
+
 ### Fixed
 
 - **Pause** now freezes the details pane (Value, time, History) and the counts, previews and "Recently updated" order of the topic tree. Before, they kept changing while the view was paused, also after you expanded a topic.
@@ -374,7 +380,8 @@ First version.
 - The `ms-mqtt-client` library has no limit for the packet size. The app uses a local patch.
 - Software rendering is only partly tested. On Linux the app starts with the Mesa lavapipe driver. Windows WARP, virtual machines and remote desktops are not tested.
 
-[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.14...HEAD
+[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.15...HEAD
+[0.2.15]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.14...v0.2.15
 [0.2.14]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.13...v0.2.14
 [0.2.13]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.12...v0.2.13
 [0.2.12]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.11...v0.2.12
