@@ -116,20 +116,21 @@ impl Navigator {
         }
         cx.background_executor()
             .spawn(async {
-                // Windows: a self-update leaves the old version in "Installed apps".
-                crate::winver::sync_uninstall_entry();
-                let Some(dir) = swap::update_dir() else {
-                    return;
-                };
                 // No trial, no marker: a development run leaves no files.
                 // `Started`: the 0.1.0 launcher began this trial and it still reads the marker.
-                if matches!(
-                    swap::read_state(&dir),
-                    State::Running(_) | State::Started(_)
-                ) && let Err(e) = swap::write_healthy(&dir, env!("CARGO_PKG_VERSION"))
+                if let Some(dir) = swap::update_dir()
+                    && matches!(
+                        swap::read_state(&dir),
+                        State::Running(_) | State::Started(_)
+                    )
+                    && let Err(e) = swap::write_healthy(&dir, env!("CARGO_PKG_VERSION"))
                 {
                     tracing::warn!(error = %e, "Cannot write the health marker");
                 }
+                // Windows: a self-update leaves the old version in "Installed apps". The marker
+                // comes first, so a crash between the two steps cannot roll back to an old
+                // version while the entry shows the new one.
+                crate::winver::sync_uninstall_entry();
             })
             .detach();
     }
