@@ -47,6 +47,10 @@ pub fn sync_uninstall_entry() {
 }
 
 #[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "The Win32 registry calls have no safe wrapper. Each block has a SAFETY comment."
+)]
 mod registry {
     use super::needs_write;
     use std::path::Path;
