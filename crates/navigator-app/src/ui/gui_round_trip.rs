@@ -7088,13 +7088,12 @@ fn pause_keeps_the_details_and_the_tree_counts_until_resume(cx: &mut TestAppCont
     });
     let value =
         |cx: &mut VisualTestContext| nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full.clone());
-    // The History entries that the pane draws now (it draws the entries of the store).
+    // The History entries that the pane draws now. The test checks every message identity, not
+    // only the entries that the store gives, so an extra entry also counts.
     let drawn = |cx: &mut VisualTestContext| {
-        let seqs: Vec<u64> = nav.read_with(cx, |v, _| {
-            let id = v.store.find(&leaf).expect("leaf");
-            v.store.history_seq(id).map(|(q, _)| q).collect()
-        });
-        seqs.into_iter()
+        // A message identity comes from an insert or from an eviction of a latest value.
+        let top = nav.read_with(cx, |v, _| 2 * v.store.stats().messages + 16);
+        (1..=top)
             .filter(|q| cx.debug_bounds(format!("hist-{q}").leak()).is_some())
             .count()
     };
