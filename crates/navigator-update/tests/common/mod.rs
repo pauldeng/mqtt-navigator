@@ -11,7 +11,10 @@ pub struct Keys {
 }
 
 pub fn keys() -> Keys {
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().expect("keys");
+    // The release key is Ed25519, and the app verifies with `minisign-verify`. minisign 0.11
+    // makes SLH-DSA keys by default, so the test keys ask for Ed25519.
+    let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+        .expect("keys");
     Keys {
         pubkey: kp.pk.to_box().expect("box").to_string(),
         pk: kp.pk,
