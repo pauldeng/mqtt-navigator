@@ -1427,6 +1427,53 @@ fn switch_connection_leaves_the_focus_on_the_menu_button(cx: &mut TestAppContext
     );
 }
 
+/// Settings → About opens the dialog with the version. Tab reaches a link, Copy diagnostics puts
+/// the text on the clipboard, and Escape closes the dialog.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn about_opens_from_the_settings_menu_shows_the_version_and_closes_with_escape(
+    cx: &mut TestAppContext,
+) {
+    let (mut cx, _nav) = start(cx);
+    let cx = &mut cx;
+    click(cx, "settings");
+    cx.run_until_parked();
+    // About is the last item of the menu.
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        cx.update(|w, cx| w.has_active_dialog(cx)),
+        "no About dialog"
+    );
+    assert!(
+        cx.debug_bounds("about-version").is_some(),
+        "the About dialog shows no version"
+    );
+    // Tab moves to a link.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    let first_link = cx.debug_bounds("about-project").expect("first link");
+    assert!(first_link.size.width > px(0.));
+    click(cx, "about-copy");
+    cx.run_until_parked();
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .unwrap_or_default();
+    assert!(
+        copied.contains(concat!("MQTT Navigator ", env!("CARGO_PKG_VERSION")))
+            && copied.contains("Connection: Connected"),
+        "{copied}"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|w, cx| w.has_active_dialog(cx)),
+        "Escape did not close About"
+    );
+}
+
 /// A switch back to a profile with as many rows as the other one must draw its own rows, also
 /// when the focus does not move. It needs no broker.
 #[gpui_kit::test]

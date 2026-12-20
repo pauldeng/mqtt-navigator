@@ -121,6 +121,7 @@ impl Navigator {
             }
             Cmd::OpenLogFolder => self.open_log_folder(window, cx),
             Cmd::CopyDiagnostics => self.copy_diagnostics(window, cx),
+            Cmd::About => self.open_about(window, cx),
             Cmd::CheckUpdates => self.check_updates(true, window, cx),
             Cmd::UpdateCheckAtStart(on) => {
                 self.settings.ui.check_updates = on;
@@ -390,16 +391,26 @@ impl Navigator {
         .detach();
     }
 
+    /// The adapter text. The first call reads it from the window and keeps it.
+    fn gpu_line(&self, window: &Window) -> SharedString {
+        self.renderer
+            .get_or_init(|| {
+                diagnostics::gpu_text(window.gpu_specs().as_ref().map(|g| {
+                    (
+                        g.device_name.as_str(),
+                        g.driver_name.as_str(),
+                        g.driver_info.as_str(),
+                        g.is_software_emulated,
+                    )
+                }))
+                .into()
+            })
+            .clone()
+    }
+
     /// Copies the diagnostics text (see `crate::diagnostics`) to the clipboard.
     fn copy_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gpu = diagnostics::gpu_text(window.gpu_specs().as_ref().map(|g| {
-            (
-                g.device_name.as_str(),
-                g.driver_name.as_str(),
-                g.driver_info.as_str(),
-                g.is_software_emulated,
-            )
-        }));
+        let gpu = self.gpu_line(window).to_string();
         let net = &self.net.stats;
         let info = Info::collect(
             gpu,
@@ -411,6 +422,150 @@ impl Navigator {
         cx.write_to_clipboard(ClipboardItem::new_string(info.text()));
         window.push_notification(Notification::success("Diagnostics copied."), cx);
     }
+
+    /// Opens the About dialog. It shows the version, links and system facts, and nothing private.
+    fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let system = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+        let graphics = diagnostics::graphics_line(&self.gpu_line(window));
+        let scale = format!("{} %", (window.scale_factor() * 100.).round());
+        let icon = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../../assets/icon/icon-128.png").to_vec(),
+        ));
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let theme = cx.theme();
+            let muted = theme.muted_foreground;
+            let link = |id: &'static str, label: &'static str, url: String| {
+                Button::new(id)
+                    .debug_selector(move || id.into())
+                    .link()
+                    .small()
+                    .label(label)
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+            };
+            let row = |label: &'static str, value: String| {
+                h_flex()
+                    .gap_2()
+                    .child(div().w(ui(112.)).flex_none().text_color(muted).child(label))
+                    .child(div().flex_1().child(value))
+            };
+            let w = weak.clone();
+            let body = v_flex()
+                .key_context(DIALOG_BODY)
+                .gap_3()
+                .text_sm()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            img(icon.clone())
+                                .size(ui(64.).to_pixels(window.rem_size()))
+                                .flex_none(),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("MQTT Navigator"),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(|| "about-version".into())
+                                        .child(concat!("Version ", env!("CARGO_PKG_VERSION"))),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(muted)
+                                        .child("A fast, native MQTT client for the desktop."),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_x_3()
+                        .child(link("about-project", "Project page", REPO.into()))
+                        .child(link(
+                            "about-notes",
+                            "Release notes",
+                            tag_url("releases/tag"),
+                        ))
+                        .child(link(
+                            "about-issue",
+                            "Report an issue",
+                            format!("{REPO}/issues/new"),
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x_3()
+                        .child(div().text_color(muted).child("Licence: MIT OR Apache-2.0"))
+                        .child(link(
+                            "about-license-mit",
+                            "LICENSE-MIT",
+                            format!("{REPO}/blob/v{VERSION}/LICENSE-MIT"),
+                        ))
+                        .child(link(
+                            "about-license-apache",
+                            "LICENSE-APACHE",
+                            format!("{REPO}/blob/v{VERSION}/LICENSE-APACHE"),
+                        )),
+                )
+                .child(h_flex().child(link(
+                    "about-notices",
+                    "Third-party notices",
+                    format!("{REPO}/releases/download/v{VERSION}/THIRD-PARTY-NOTICES.md"),
+                )))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(row("System", system.clone()))
+                        .child(row("Graphics", graphics.clone()))
+                        .child(row("Display scale", scale.clone())),
+                );
+            dialog
+                .title("About MQTT Navigator")
+                .w(ui(420.).to_pixels(window.rem_size()))
+                .child(body)
+                .footer(
+                    h_flex()
+                        .key_context(DIALOG_BODY)
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("about-copy")
+                                .debug_selector(|| "about-copy".into())
+                                .label("Copy diagnostics")
+                                .on_click(move |_, window, cx| {
+                                    w.update(cx, |v, cx| v.copy_diagnostics(window, cx)).ok();
+                                }),
+                        )
+                        .child(
+                            Button::new("about-close")
+                                .label("Close")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                )
+        });
+    }
+}
+
+const REPO: &str = env!("CARGO_PKG_REPOSITORY");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A GitHub page of this version, for example the release notes.
+fn tag_url(kind: &str) -> String {
+    format!("{REPO}/{kind}/v{VERSION}")
 }
 
 /// The key binding that runs a palette command: its action and the key context of the binding.
