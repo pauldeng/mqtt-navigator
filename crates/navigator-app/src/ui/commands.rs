@@ -451,7 +451,7 @@ impl Navigator {
                 h_flex()
                     .gap_2()
                     .child(div().w(ui(112.)).flex_none().text_color(muted).child(label))
-                    .child(div().flex_1().child(value))
+                    .child(div().flex_1().min_w_0().child(value))
             };
             let w = weak.clone();
             let body = v_flex()
@@ -507,9 +507,7 @@ impl Navigator {
                 .child(
                     h_flex()
                         .flex_wrap()
-                        .items_center()
                         .gap_x_3()
-                        .child(div().text_color(muted).child("Licence: MIT OR Apache-2.0"))
                         .child(link(
                             "about-license-mit",
                             "LICENSE-MIT",
@@ -519,16 +517,17 @@ impl Navigator {
                             "about-license-apache",
                             "LICENSE-APACHE",
                             format!("{REPO}/blob/v{VERSION}/LICENSE-APACHE"),
+                        ))
+                        .child(link(
+                            "about-notices",
+                            "Third-party notices",
+                            format!("{REPO}/releases/download/v{VERSION}/THIRD-PARTY-NOTICES.md"),
                         )),
                 )
-                .child(h_flex().child(link(
-                    "about-notices",
-                    "Third-party notices",
-                    format!("{REPO}/releases/download/v{VERSION}/THIRD-PARTY-NOTICES.md"),
-                )))
                 .child(
                     v_flex()
                         .gap_1()
+                        .child(row("Licence", "MIT OR Apache-2.0".into()))
                         .child(row("System", system.clone()))
                         .child(row("Graphics", graphics.clone()))
                         .child(row("Display scale", scale.clone())),
