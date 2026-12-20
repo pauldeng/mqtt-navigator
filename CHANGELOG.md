@@ -6,7 +6,7 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Added
 
-- An About dialog (Settings > About MQTT Navigator…, or "Help: About…" in the command palette). It shows the version, links, the licence, the system, the graphics adapter and the display scale. It replaces the renderer and version lines of the settings menu.
+- An About dialog (Settings > About MQTT Navigator…, or "Help: About…" in the command palette). It shows the version, links, the licences, the system, the graphics adapter and the display scale. It replaces the renderer and version lines of the settings menu.
 
 ### Fixed
 

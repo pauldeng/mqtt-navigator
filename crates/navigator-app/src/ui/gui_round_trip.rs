@@ -1427,8 +1427,8 @@ fn switch_connection_leaves_the_focus_on_the_menu_button(cx: &mut TestAppContext
     );
 }
 
-/// Settings → About opens the dialog with the version. Tab reaches a link, Copy diagnostics puts
-/// the text on the clipboard, and Escape closes the dialog.
+/// Settings → About opens the dialog with the version. Tab reaches a link and Enter opens it.
+/// Copy diagnostics puts the text on the clipboard, and Escape closes the dialog.
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
 fn about_opens_from_the_settings_menu_shows_the_version_and_closes_with_escape(
@@ -1450,11 +1450,20 @@ fn about_opens_from_the_settings_menu_shows_the_version_and_closes_with_escape(
         cx.debug_bounds("about-version").is_some(),
         "the About dialog shows no version"
     );
-    // Tab moves to a link.
-    cx.simulate_keystrokes("tab");
-    cx.run_until_parked();
-    let first_link = cx.debug_bounds("about-project").expect("first link");
-    assert!(first_link.size.width > px(0.));
+    // The focus starts on Close, so Enter on open opens no link.
+    assert_eq!(cx.opened_url(), None);
+    // Tab leaves Close, goes once through the dialog and then reaches the first link. Enter
+    // opens it.
+    for _ in 0..2 {
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        draw_twice(cx);
+    }
+    press(cx, "enter");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some(env!("CARGO_PKG_REPOSITORY"))
+    );
     click(cx, "about-copy");
     cx.run_until_parked();
     let copied = cx

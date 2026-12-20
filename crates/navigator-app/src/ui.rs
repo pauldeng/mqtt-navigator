@@ -1036,10 +1036,10 @@ pub struct Navigator {
     detail_of: DetailOf,
     /// Keep the newest row at the top of the Messages view.
     follow: Follow,
-    /// The adapter text of About and Copy diagnostics. The first use reads it, not the start.
+    /// The adapter text of Copy diagnostics and the short Graphics line of About. The first use reads it, not the start.
     /// The read is cheap on every platform (on Windows it is a synchronous D3D11 `GetDesc1`).
     /// It does not change after a graphics device change.
-    renderer: Rc<OnceCell<SharedString>>,
+    renderer: Rc<OnceCell<(SharedString, SharedString)>>,
     /// The update badge, and the check that runs.
     update: update::UpdateUi,
     direction: DirectionFilter,
