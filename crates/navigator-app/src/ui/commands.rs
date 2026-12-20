@@ -4,6 +4,7 @@
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
+use gpui_kit::component::FocusableExt;
 use gpui_kit::component::notification::Notification;
 
 use super::*;
@@ -391,26 +392,32 @@ impl Navigator {
         .detach();
     }
 
-    /// The adapter text. The first call reads it from the window and keeps it.
-    fn gpu_line(&self, window: &Window) -> SharedString {
+    /// The adapter text (full, short). The first call reads it from the window and keeps it.
+    fn gpu_line(&self, window: &Window) -> (SharedString, SharedString) {
         self.renderer
             .get_or_init(|| {
-                diagnostics::gpu_text(window.gpu_specs().as_ref().map(|g| {
+                let specs = window.gpu_specs();
+                let full = diagnostics::gpu_text(specs.as_ref().map(|g| {
                     (
                         g.device_name.as_str(),
                         g.driver_name.as_str(),
                         g.driver_info.as_str(),
                         g.is_software_emulated,
                     )
-                }))
-                .into()
+                }));
+                let short = diagnostics::graphics_line(
+                    specs
+                        .as_ref()
+                        .map(|g| (g.device_name.as_str(), g.is_software_emulated)),
+                );
+                (full.into(), short.into())
             })
             .clone()
     }
 
     /// Copies the diagnostics text (see `crate::diagnostics`) to the clipboard.
     fn copy_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gpu = self.gpu_line(window).to_string();
+        let gpu = self.gpu_line(window).0.to_string();
         let net = &self.net.stats;
         let info = Info::collect(
             gpu,
@@ -429,26 +436,44 @@ impl Navigator {
             return;
         }
         let system = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
-        let graphics = diagnostics::graphics_line(&self.gpu_line(window));
+        let graphics = self.gpu_line(window).1.to_string();
         let scale = format!("{} %", (window.scale_factor() * 100.).round());
         let icon = Arc::new(Image::from_bytes(
             ImageFormat::Png,
             include_bytes!("../../../../assets/icon/icon-128.png").to_vec(),
         ));
         let weak = cx.entity().downgrade();
+        // One handle for each link and for Close. The dialog keeps them between its draws.
+        let links: Vec<FocusHandle> = (0..LINKS)
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
+        let close = cx.focus_handle().tab_stop(true);
+        // Enter on open must not open the browser: the first draw gives Close the focus.
+        let first = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                close.focus(window, cx);
+            }
             let theme = cx.theme();
-            let muted = theme.muted_foreground;
-            let link = |id: &'static str, label: &'static str, url: String| {
+            let (muted, outline) = (theme.muted_foreground, theme.foreground);
+            // The theme ring of a link has a low contrast (under 3:1). A focused link
+            // (keyboard only) gets a border in the foreground colour instead.
+            let link = |n: usize, id: &'static str, label: &'static str, url: String| {
+                let focus = &links[n];
+                let shown = focus.is_focused(window) && window.last_input_was_keyboard();
                 Button::new(id)
                     .debug_selector(move || id.into())
                     .link()
                     .small()
                     .label(label)
+                    .track_focus(focus)
+                    .focus_ring(false)
+                    .when(shown, |b| b.border_1().border_color(outline))
                     .on_click(move |_, _, cx| cx.open_url(&url))
             };
             let row = |label: &'static str, value: String| {
                 h_flex()
+                    .items_start()
                     .gap_2()
                     .child(div().w(ui(112.)).flex_none().text_color(muted).child(label))
                     .child(div().flex_1().min_w_0().child(value))
@@ -480,11 +505,6 @@ impl Navigator {
                                     div()
                                         .debug_selector(|| "about-version".into())
                                         .child(concat!("Version ", env!("CARGO_PKG_VERSION"))),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(muted)
-                                        .child("A fast, native MQTT client for the desktop."),
                                 ),
                         ),
                 )
@@ -492,13 +512,15 @@ impl Navigator {
                     h_flex()
                         .flex_wrap()
                         .gap_x_3()
-                        .child(link("about-project", "Project page", REPO.into()))
+                        .child(link(0, "about-project", "Project page", REPO.into()))
                         .child(link(
+                            1,
                             "about-notes",
                             "Release notes",
                             tag_url("releases/tag"),
                         ))
                         .child(link(
+                            2,
                             "about-issue",
                             "Report an issue",
                             format!("{REPO}/issues/new"),
@@ -509,16 +531,19 @@ impl Navigator {
                         .flex_wrap()
                         .gap_x_3()
                         .child(link(
+                            3,
                             "about-license-mit",
-                            "LICENSE-MIT",
+                            "MIT licence",
                             format!("{REPO}/blob/v{VERSION}/LICENSE-MIT"),
                         ))
                         .child(link(
+                            4,
                             "about-license-apache",
-                            "LICENSE-APACHE",
+                            "Apache-2.0 licence",
                             format!("{REPO}/blob/v{VERSION}/LICENSE-APACHE"),
                         ))
                         .child(link(
+                            5,
                             "about-notices",
                             "Third-party notices",
                             format!("{REPO}/releases/download/v{VERSION}/THIRD-PARTY-NOTICES.md"),
@@ -527,7 +552,6 @@ impl Navigator {
                 .child(
                     v_flex()
                         .gap_1()
-                        .child(row("Licence", "MIT OR Apache-2.0".into()))
                         .child(row("System", system.clone()))
                         .child(row("Graphics", graphics.clone()))
                         .child(row("Display scale", scale.clone())),
@@ -551,6 +575,8 @@ impl Navigator {
                         )
                         .child(
                             Button::new("about-close")
+                                .debug_selector(|| "about-close".into())
+                                .track_focus(&close)
                                 .label("Close")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         ),
@@ -559,6 +585,8 @@ impl Navigator {
     }
 }
 
+/// The links of the About dialog, each with its own focus handle.
+const LINKS: usize = 6;
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 

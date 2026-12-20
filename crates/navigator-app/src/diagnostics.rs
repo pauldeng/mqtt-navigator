@@ -109,12 +109,17 @@ pub const GRAPHICS_API: &str = if cfg!(windows) {
     "Vulkan or OpenGL"
 };
 
-/// The Graphics row of the About dialog: the adapter and the API. Without adapter details
-/// (macOS gives none) it shows the API only.
-pub fn graphics_line(gpu: &str) -> String {
-    match gpu {
-        "Unavailable" => GRAPHICS_API.into(),
-        _ => format!("{gpu} ({GRAPHICS_API})"),
+/// The Graphics row of the About dialog: adapter name, API, and "(software)". Without adapter
+/// details (macOS gives none) it shows the API only. Driver details stay in "Copy diagnostics".
+pub fn graphics_line(adapter: Option<(&str, bool)>) -> String {
+    match adapter {
+        Some((name, software)) => {
+            format!(
+                "{name} ({GRAPHICS_API}){}",
+                if software { " (software)" } else { "" }
+            )
+        }
+        None => GRAPHICS_API.into(),
     }
 }
 
