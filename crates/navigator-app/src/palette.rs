@@ -95,6 +95,8 @@ pub enum Cmd {
     ResetLayout,
     OpenLogFolder,
     CopyDiagnostics,
+    /// The About dialog.
+    About,
     /// Check for a new version now.
     CheckUpdates,
     /// Turn the check at start on or off.
@@ -925,6 +927,7 @@ pub static COMMANDS: &[Entry] = &[
         Cmd::CopyDiagnostics,
         always,
     ),
+    e("about", "Help: About…", Cmd::About, always),
     e(
         "check-updates",
         "Check for updates…",

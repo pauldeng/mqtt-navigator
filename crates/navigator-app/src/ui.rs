@@ -1036,8 +1036,9 @@ pub struct Navigator {
     detail_of: DetailOf,
     /// Keep the newest row at the top of the Messages view.
     follow: Follow,
-    /// The renderer line of the settings menu. The first menu open reads it, not the start: on
-    /// Windows `gpu_specs` loads driver libraries on the UI thread.
+    /// The adapter text of About and Copy diagnostics. The first use reads it, not the start.
+    /// The read is cheap on every platform (on Windows it is a synchronous D3D11 `GetDesc1`).
+    /// It does not change after a graphics device change.
     renderer: Rc<OnceCell<SharedString>>,
     /// The update badge, and the check that runs.
     update: update::UpdateUi,
@@ -3050,7 +3051,7 @@ impl Navigator {
     }
 
     /// The settings menu of the title bar (the gear): Commands…, the submenus Appearance, Theme,
-    /// Row height, Memory budget and Fresh topics, Reset the layout, the renderer and the version. The checked items of a
+    /// Row height, Memory budget and Fresh topics, Reset the layout and About. The checked items of a
     /// submenu show the current choice. The top level has no checked item and is short, so it
     /// fits a small window and does not scroll (a scrollable menu jumps to its checked item).
     fn render_settings_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3058,7 +3059,6 @@ impl Navigator {
         let current = crate::themes::preset_by_id(&self.settings.ui.theme_preset);
         let (two_lines, memory) = (self.two_lines(), self.memory_mib());
         let fresh_secs = self.settings.ui.fresh_secs;
-        let renderer = self.renderer.clone();
         let weak = cx.entity().downgrade();
         let focus = self.settings_focus.clone();
         Button::new("settings")
@@ -3156,6 +3156,7 @@ impl Navigator {
                     menu
                 });
                 let w = weak.clone();
+                let w2 = weak.clone();
                 menu.separator()
                     .item(
                         PopupMenuItem::new("Reset the layout").on_click(move |_, window, cx| {
@@ -3164,16 +3165,12 @@ impl Navigator {
                         }),
                     )
                     .separator()
-                    .label(format!(
-                        "Renderer: {}",
-                        renderer.get_or_init(|| {
-                            crate::diagnostics::renderer_text(
-                                window.gpu_specs().map(|g| g.is_software_emulated),
-                            )
-                            .into()
-                        })
+                    .item(PopupMenuItem::new("About MQTT Navigator…").on_click(
+                        move |_, window, cx| {
+                            w2.update(cx, |v, cx| v.run_cmd(Cmd::About, window, cx))
+                                .ok();
+                        },
                     ))
-                    .label(concat!("Version: ", env!("CARGO_PKG_VERSION")))
             })
     }
 
