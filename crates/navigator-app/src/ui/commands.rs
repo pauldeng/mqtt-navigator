@@ -457,7 +457,8 @@ impl Navigator {
             let theme = cx.theme();
             let (muted, outline) = (theme.muted_foreground, theme.foreground);
             // The theme ring of a link has a low contrast (under 3:1). A focused link
-            // (keyboard only) gets a border in the foreground colour instead.
+            // (keyboard only) gets a border in the foreground colour instead. Each link has
+            // the border at all times (transparent when not focused), so focus moves nothing.
             let link = |n: usize, id: &'static str, label: &'static str, url: String| {
                 let focus = &links[n];
                 let shown = focus.is_focused(window) && window.last_input_was_keyboard();
@@ -468,7 +469,12 @@ impl Navigator {
                     .label(label)
                     .track_focus(focus)
                     .focus_ring(false)
-                    .when(shown, |b| b.border_1().border_color(outline))
+                    .border_1()
+                    .border_color(if shown {
+                        outline
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .on_click(move |_, _, cx| cx.open_url(&url))
             };
             let row = |label: &'static str, value: String| {
