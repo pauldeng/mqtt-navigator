@@ -4,6 +4,10 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- An About dialog (Settings > About MQTT Navigator…, or "Help: About…" in the command palette). It shows the version, links, the licence, the system, the graphics adapter and the display scale. It replaces the renderer and version lines of the settings menu.
+
 ### Fixed
 
 - **Windows:** after a self-update, Settings > Apps > Installed apps showed the old version. The app now writes the running version there at each start. It does this only for the install that it runs from.
