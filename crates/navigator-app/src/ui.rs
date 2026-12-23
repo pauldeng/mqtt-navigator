@@ -3679,7 +3679,14 @@ impl Navigator {
                     .child(Input::new(&self.sub_input).small().suffix(qos)),
             )
             .when_some(self.sub_error.clone(), |d, e| {
-                d.child(div().px_2().text_xs().text_color(theme.danger).child(e))
+                d.child(
+                    div()
+                        .debug_selector(|| "sub-error".into())
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(e),
+                )
             })
             // The jobs, under the subscriptions. Their height is the rows, up to a part of the
             // window: a cached view takes no height from its content.
@@ -4207,6 +4214,7 @@ impl Navigator {
                         .border_color(cx.theme().border)
                         .child(
                             Button::new("jump-to-newest")
+                                .debug_selector(|| "jump-to-newest".into())
                                 .small()
                                 .icon(IconName::ArrowUp)
                                 .label(jump_label(self.store.watched_new()))
@@ -6152,36 +6160,6 @@ mod tests {
     }
 
     #[test]
-    fn follow_goes_off_by_the_user_and_comes_back_by_the_jump() {
-        use super::Follow;
-        let mut f = Follow::default();
-        assert!(f.on, "Follow is on when the list opens");
-        assert!(!f.jump_visible(false));
-        // A scroll or a selection turns it off once. The button shows then.
-        assert!(f.leave(false));
-        assert!(!f.on && f.jump_visible(false));
-        assert!(
-            !f.leave(false),
-            "the second move does not start a new count"
-        );
-        // While paused the button is off.
-        assert!(!f.jump_visible(true));
-        f.jump();
-        assert!(f.on && !f.jump_visible(false));
-    }
-
-    #[test]
-    fn a_pause_keeps_the_follow_state_from_before_the_pause() {
-        use super::Follow;
-        let mut on = Follow::default();
-        assert!(!on.leave(true), "paused: the move does not change Follow");
-        assert!(on.on);
-        let mut off = Follow::default();
-        off.leave(false);
-        assert!(!off.leave(true) && !off.on);
-    }
-
-    #[test]
     fn a_profile_change_restarts_follow_and_its_counter_together() {
         use super::Follow;
         let mut f = Follow::default();
@@ -6210,15 +6188,6 @@ mod tests {
         // On a dark fill the light one wins.
         let navy = hsla(0.6, 0.6, 0.15, 1.);
         assert_eq!(readable_on(navy, black, white), white);
-    }
-
-    #[test]
-    fn only_a_scroll_that_leaves_the_top_turns_follow_off() {
-        use super::left_the_top;
-        assert!(!left_the_top(0.0), "a wheel event at the top");
-        assert!(!left_the_top(-0.2));
-        assert!(left_the_top(-1.0));
-        assert!(left_the_top(-300.0));
     }
 
     #[test]

@@ -1035,12 +1035,16 @@ impl ConnectionSheet {
                         .child(shown.clone().unwrap_or_else(|| "None".into())),
                 )
                 .child(
-                    Button::new(id_pick)
-                        .small()
-                        .label("Choose…")
-                        .when(kind == FileKind::Cert, |b| b.track_focus(&self.cert_focus))
-                        .when(kind == FileKind::Key, |b| b.track_focus(&self.key_focus))
-                        .on_click(cx.listener(move |s, _, window, cx| s.pick(kind, window, cx))),
+                    div().debug_selector(move || id_pick.into()).child(
+                        Button::new(id_pick)
+                            .small()
+                            .label("Choose…")
+                            .when(kind == FileKind::Cert, |b| b.track_focus(&self.cert_focus))
+                            .when(kind == FileKind::Key, |b| b.track_focus(&self.key_focus))
+                            .on_click(
+                                cx.listener(move |s, _, window, cx| s.pick(kind, window, cx)),
+                            ),
+                    ),
                 )
                 .when(shown.is_some(), |d| {
                     d.child(
@@ -1265,6 +1269,7 @@ impl Render for ConnectionSheet {
             .child(
                 field().label("Password").child(
                     v_flex()
+                        .debug_selector(|| "field:password".into())
                         .child(self.marker("password"))
                         .gap_1()
                         .child(Input::new(&self.password).small().mask_toggle())
