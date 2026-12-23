@@ -60,9 +60,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Linux packages
         run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      # CI starts Mosquitto only. EMQX and HiveMQ run in the weekly local-tier workflow.
-      - run: tests/broker/up.sh mosquitto
+      # The broker starts while clippy runs. CI starts Mosquitto only. EMQX and HiveMQ run in the
+      # weekly local-tier workflow. The step fails if clippy or the broker start fails.
+      - name: Start Mosquitto and run clippy
+        run: |
+          tests/broker/up.sh mosquitto &
+          broker=$!
+          status=0
+          cargo clippy --workspace --all-targets --all-features -- -D warnings || status=$?
+          wait "$broker" || status=$?
+          exit "$status"
       # One run: the unit tests, the window tests and the broker tests (the CI tier). Each test has its
       # own topics and client IDs.
       # `navigator-update` has no `broker-tests` feature, so each crate gets its own `-F`.
@@ -82,7 +89,15 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: tests/broker/up.sh mosquitto
+      # The broker starts while the release build runs.
+      - name: Start Mosquitto and build the load test
+        run: |
+          tests/broker/up.sh mosquitto &
+          broker=$!
+          status=0
+          cargo test --release -p navigator-core --features broker-tests --test load_ci --no-run || status=$?
+          wait "$broker" || status=$?
+          exit "$status"
       - name: Load test (10 000 msg/s)
         env:
           LOAD_WARMUP_SECS: 10

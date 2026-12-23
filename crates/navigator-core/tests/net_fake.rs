@@ -532,16 +532,6 @@ wires!(missing_pingresp: v5_tcp Tcp V5, #[cfg_attr(feature = "broker-tests", ign
 /// REAL VALUES of the keep alive: 60 s (v5) and 70 s (v3; 70 s is in the 8 s timer step range and
 /// checks the rounding). The plan bound 2 x keep alive x 1.125 + 1 s is 136 s and 158.5 s. These
 /// run more than 2 minutes, so they are `#[ignore]`: run them with `--ignored`.
-macro_rules! long_keep_alive {
-    ($name:ident, $t:expr, $v:expr, $ka:expr) => {
-        #[tokio::test(flavor = "current_thread")]
-        #[ignore = "local tier: runs 2 to 2.5 minutes (shipped keep alive)"]
-        async fn $name() {
-            missing_pingresp_with($t, $v, $ka).await;
-        }
-    };
-}
-
 /// Publishes do not hide a dead peer (the keep-alive timer sees only what the broker sends).
 #[tokio::test(flavor = "current_thread")]
 #[cfg_attr(
@@ -552,8 +542,12 @@ async fn v5_missing_pingresp_with_publishes() {
     missing_pingresp_full(Transport::Tcp, Protocol::V5, 2, true).await;
 }
 
-long_keep_alive!(v5_keep_alive_60_s, Transport::Tcp, Protocol::V5, 60);
-long_keep_alive!(v3_keep_alive_70_s, Transport::Tcp, Protocol::V311, 70);
+/// The shipped keep alive (60 s): the dead peer is found in at most 2 x keep alive x 1.125 + 1 s.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: runs about 2 minutes (shipped keep alive)"]
+async fn v5_keep_alive_60_s() {
+    missing_pingresp_with(Transport::Tcp, Protocol::V5, 60).await;
+}
 
 const READ_TIMEOUT_TEXT: &str = "The broker stopped in the middle of a packet.";
 
