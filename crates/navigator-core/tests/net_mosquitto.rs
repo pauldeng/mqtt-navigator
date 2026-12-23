@@ -281,9 +281,9 @@ async fn publish_plain(topic: &str, payload: Vec<u8>) {
 }
 
 /// MQTT 5 incoming limit (`max_packet` 1024, announced in CONNECT as Maximum Packet Size): a
-/// packet of exactly the limit is delivered. A packet one byte over never reaches the UI: Mosquitto
-/// 2.1.2 sends it anyway, and the client ends the session with the size text (the v3 half is
-/// `v3_an_incoming_packet_over_the_limit_ends_the_session`). The first copy of a message that Mosquitto forwards
+/// packet of exactly the limit is delivered. Mosquitto drops a packet one byte over, and the session
+/// stays. (Mosquitto 2.1.2 sent it. `v3_an_incoming_packet_over_the_limit_ends_the_session` tests the
+/// check of the client.) The first copy of a message that Mosquitto forwards
 /// has a Topic Alias property: 4 bytes (the length byte is 3 instead of 0, then 0x23 and 2
 /// bytes), so each message has its own topic (same length) and the copy is 3 bytes larger than
 /// the packet that the publisher sent.
@@ -314,12 +314,14 @@ async fn oversized_packet_is_not_delivered() {
     );
     assert_eq!(first.protocol, Protocol::V5);
     publish_plain(&format!("{p}/xx"), vec![b'y'; exact + 1]).await;
-    // Mosquitto sends it, and the client ends the session with the size text.
-    wait_state(&mut net, |s| matches!(s, ConnState::Failed(_))).await;
+    // Mosquitto drops the copy. The next message comes, and the session stays.
+    publish_plain(&format!("{p}/zz"), b"next".to_vec()).await;
+    let next = next_incoming(&mut net).await;
     assert_eq!(
-        net.status.borrow().state,
-        ConnState::Failed("The broker sent a packet that is larger than the allowed size.".into())
+        (&*next.topic, &next.payload[..]),
+        (&*format!("{p}/zz"), &b"next"[..])
     );
+    assert_eq!(net.status.borrow().state, ConnState::Connected);
     assert!(net.incoming.try_recv().is_err());
 }
 
