@@ -10,7 +10,7 @@ Add a question when a decision needs the owner. Move it to "Closed" with the ans
 4. The Linux keyring (Secret Service) is not tested (no Secret Service on the development machine). The software renderer was checked on Linux on 2026-11-11: with the Mesa lavapipe Vulkan driver the app starts (first frame 238 ms); with no Vulkan driver it still starts and connects, but which renderer it used was not confirmed (no screenshot). Windows (WARP) is not checked.
 5. Test gaps from the ntex evaluation (phase 8, S5). Each one needs a host set-up that the repo does not have, or a measurement that no test makes:
    - A broker that negotiates only TLS 1.2, an IPv6-only host, and the `getaddrinfo` order for `localhost`.
-   - Keep alive 60 s and 70 s while the app publishes. The tests run these two values without publishes, and keep alive 2 s with publishes.
+   - Keep alive 60 s while the app publishes, and keep alive 70 s (the 8 s timer-step range). The tests run 60 s without publishes, and keep alive 2 s with publishes.
    - The RSS during the 2 MiB-header case. The test checks the time and the text. The evaluation (S1) measured the RSS once.
    - A 3.1.1 load run (10k msg/s) and a load run on EMQX or HiveMQ. S4 measured MQTT 5 on Mosquitto only.
 6. What holds the extra memory after an overload (above 10 000 msg/s)? RSS stays about 93 MiB above the 10k plateau until exit. The owner accepted this for 0.2.0. It is bounded and v0.1.1 does the same.
