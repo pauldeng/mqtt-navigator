@@ -15,7 +15,7 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 - gpui-kit 1.1. In a question (for example Clear or Discard changes), Enter now does what the focused button does. The focus starts on **Cancel**, so Enter cancels. To confirm, press Tab and then Enter.
 - **Windows and Linux:** Ctrl+Insert, Shift+Insert and Shift+Delete copy, paste and cut in the text fields.
-- Dependency updates: ntex 4.13, tokio 1.55, jiff 1.1, croner 5.1, ureq 3.6 and others.
+- Dependency updates: OpenSSL 4.1, ntex 4.13, tokio 1.55, jiff 1.1, croner 5.1, ureq 3.6 and others.
 
 ### Fixed
 
