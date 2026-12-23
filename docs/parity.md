@@ -20,7 +20,7 @@ Status: `done`, `dropped` (with a reason), `better` (we do more than the referen
 | Session | clean start, session expiry, keepalive | Same, plus removal of subscriptions on a persistent session | P2, P4 | done |
 | Will message | — | Optional Will, under Advanced in the connection sheet | P4 | better |
 | Reconnect | — | Automatic reconnect with backoff (base 1 s to 30 s, real wait 0.8 s to 36 s) and resubscribe | P2 | better |
-| Topic tree | counts, activity blink, staged rendering | Default view. Virtual list (own flat rows, ADR 0003), first level only at the start, a double click expands, a payload preview, a count of the topics below each row and message counts; no activity dot and no retained marker in the tree (the Messages list has the retained mark) | P1, P3 | partial |
+| Topic tree | counts, activity blink, staged rendering | Default view. Virtual list (own flat rows, ADR 0003), first level only at the start, a double click expands, a payload preview, a count of the topics below each row and message counts; an `R` mark for a topic with a retained message; no activity dot in the tree | P1, P3 | partial |
 | Topic filter | substring | Substring, debounced, keeps ancestors; also searches the first 1 KiB of the payload in the Messages view | P3 | better |
 | Sort | a-z, messages, topics | Tree a–z only. The message list is always chronological. | P3 | dropped (simpler) |
 | Pause | stop merge, buffer up to 100 MB | Pause with the store budget, drops shown | P3 | done |

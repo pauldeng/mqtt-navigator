@@ -40,6 +40,7 @@ impl Navigator {
             Cmd::FocusSubscribe => self.sub_input.update(cx, |i, cx| i.focus(window, cx)),
             Cmd::ViewMessages => self.set_view(View::Messages, window, cx),
             Cmd::ViewTree => self.set_view(View::Tree, window, cx),
+            Cmd::RetainedOnly(on) => self.set_retained_only(on, cx),
             Cmd::DirectionAll => self.set_direction(DirectionFilter::All, cx),
             Cmd::DirectionReceived => self.set_direction(DirectionFilter::Received, cx),
             Cmd::DirectionSent => self.set_direction(DirectionFilter::Sent, cx),

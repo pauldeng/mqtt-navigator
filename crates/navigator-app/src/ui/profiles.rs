@@ -459,8 +459,8 @@ impl Navigator {
     /// Removes the messages: the store, the selection, the details and the scroll positions. The
     /// merge drops a message that came in before this call. The event handler adds no marker for
     /// an older "Reconnected" event.
-    /// `keep_broker_state`: the connection stays (Clear), so the store keeps the records of our
-    /// own retained publishes. A profile switch drops them.
+    /// `keep_broker_state`: the connection stays (Clear), so the store keeps our own
+    /// retained publishes that wait for a result. A profile switch drops them.
     pub(super) fn clear_messages(&mut self, keep_broker_state: bool, cx: &mut Context<Self>) {
         self.clear_seq = self.net.seq();
         self.drops_base = self

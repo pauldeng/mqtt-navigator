@@ -7,6 +7,9 @@ All notable changes to this project are in this file. The format follows [Keep a
 ### Added
 
 - An About dialog (Settings > About MQTT Navigator…, or "Help: About…" in the command palette). It shows the version, links, the licences, the system, the graphics adapter and the display scale. It replaces the renderer and version lines of the settings menu.
+- The Tree shows **R** after the name of a topic with a retained message at the broker.
+- A **Retained** filter: the toggle after the filter field, or "Show retained only" in the command palette. The Tree shows only topics with a retained message. The Messages view shows only messages with the retain flag.
+- The composer says that Publish clears the retained message when the payload is empty and **Retain** is on.
 
 ### Fixed
 

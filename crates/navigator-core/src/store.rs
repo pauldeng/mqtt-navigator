@@ -40,7 +40,7 @@
 
 use std::cmp::Ordering;
 use std::collections::btree_map::Values;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -322,6 +322,8 @@ pub struct ListFilter {
     pub direction: DirectionFilter,
     /// A subscription filter. Only topics that match it (MQTT 5 rules) show.
     pub show_only: Option<String>,
+    /// Only messages with the retain flag show.
+    pub retained_only: bool,
 }
 
 /// Filter of the tree. The default filter shows everything.
@@ -331,6 +333,8 @@ pub struct TreeFilter {
     pub text: String,
     /// A subscription filter. Only topics that match it (MQTT 5 rules) show.
     pub show_only: Option<String>,
+    /// Only topics with a retained message at the broker show (see [`NodeView::retained`]).
+    pub retained_only: bool,
 }
 
 /// Read-only view of one list row.
@@ -388,6 +392,10 @@ pub struct NodeView<'a> {
     /// Paused: the start (64 bytes, lossy UTF-8) of the latest payload at the time of the
     /// snapshot. `None` when the view is live, or when the node is not in the snapshot.
     pub preview: Option<&'a str>,
+    /// The broker keeps a retained message for this exact topic, as far as this client knows
+    /// (see [`TopicStore::has_retained`]). Paused: the state at the pause.
+    /// [`TopicStore::expire_retained`] ends the state of an expired message.
+    pub retained: bool,
 }
 
 /// Counters for the status bar.
@@ -440,7 +448,11 @@ struct Node {
     colour_rev: u32,
     colour_idx: u32,
     /// The broker keeps a retained message for this topic (see [`TopicStore::has_retained`]).
+    /// Only `TopicStore::set_retained` changes it on a node in use.
     retained: Option<Retained>,
+    /// The retained state at a pause: the number of the pause (`TopicStore::pause_rev`), and the
+    /// state in the lowest bit. 0: no pause. One `u32` fits in the padding of the node.
+    retained_was: u32,
     /// Generation of the slot. Rises each time the slot is freed.
     generation: u32,
     /// False for a free slot.
@@ -519,6 +531,8 @@ const HIST_OVERHEAD: usize = 2 * size_of::<HistEntry>() + 48 + 2 * PROPS_OVERHEA
 const MAX_PENDING_RETAINED: usize = 64;
 /// Most topics in `TopicStore::sent_retained`.
 const MAX_SENT_RETAINED: usize = 1024;
+/// Most topics that one call of `TopicStore::expire_retained` handles (it runs in a frame).
+const EXPIRE_MAX: usize = 1024;
 
 /// Topics with our own acknowledged retained publish. A map for the lookup, and a second map for
 /// the order, so the oldest topic goes first when the cap is full.
@@ -736,7 +750,8 @@ impl ListFilterState {
             show: filter.show_only.as_deref().and_then(topic::Filter::new),
             active: !filter.text.is_empty()
                 || filter.direction != DirectionFilter::All
-                || filter.show_only.is_some(),
+                || filter.show_only.is_some()
+                || filter.retained_only,
             filter,
         }
     }
@@ -752,6 +767,9 @@ fn row_matches(row: &Row, f: &ListFilterState) -> bool {
         DirectionFilter::Received if m.direction == Direction::Received => {}
         DirectionFilter::Sent if m.direction == Direction::Sent => {}
         _ => return false,
+    }
+    if f.filter.retained_only && !m.msg.retain {
+        return false;
     }
     if f.filter.show_only.is_some() && !f.show.as_ref().is_some_and(|s| s.matches(&m.topic)) {
         return false;
@@ -982,6 +1000,9 @@ pub struct TopicStore {
     /// Topics where our own retained publish succeeded, also topics without a node (we do not
     /// subscribe to them). Oldest first.
     sent_retained: SentRetained,
+    /// The nodes whose retained message has an expiry, the first one to expire first.
+    // ponytail: not charged to the budget (about 40 bytes for each such topic).
+    expiries: BTreeSet<(SystemTime, NodeId)>,
     lf: ListFilterState,
     /// With an active filter: the ids of the matching rows, ascending.
     matched: VecDeque<RowId>,
@@ -1004,6 +1025,9 @@ pub struct TopicStore {
     scan_alloc: bool,
     /// The revision of the filter that the scan runs for.
     scan_rev: u64,
+    /// "Retained only": a topic lost its retained message, so its match is old. A new scan of the
+    /// same filter removes it (see `rescan_ready`).
+    rescan_due: bool,
     /// Counts the tree filter changes. A result publishes only for the current revision.
     tree_rev: u64,
     /// Scan: nodes with an index below this one have their flags in `scan_flags`.
@@ -1011,6 +1035,8 @@ pub struct TopicStore {
 
     // Pause.
     paused: bool,
+    /// The number of the last pause. It starts at 1 (see `Node::retained_was`).
+    pause_rev: u32,
     /// Paused: the values of the nodes that changed after the pause (copy on write).
     frozen: HashMap<NodeId, Frozen>,
     /// Charged bytes of `frozen`.
@@ -1113,6 +1139,7 @@ impl TopicStore {
             topic_drops: 0,
             pending_retained: VecDeque::new(),
             sent_retained: SentRetained::default(),
+            expiries: BTreeSet::new(),
             drops: 0,
             list_drops: 0,
             epoch: 0,
@@ -1131,9 +1158,11 @@ impl TopicStore {
             scan: Scan::None,
             scan_alloc: false,
             scan_rev: 0,
+            rescan_due: false,
             tree_rev: 0,
             tree_cursor: 0,
             paused: false,
+            pause_rev: 1,
             frozen: HashMap::new(),
             frozen_bytes: 0,
             cutoff: 0,
@@ -1196,17 +1225,17 @@ impl TopicStore {
         self.epoch
     }
 
-    /// The "Clear" of the UI: like [`take`](Self::take), and the new store also keeps the
-    /// records of our own retained publishes (their results can still come) and the pause. A
+    /// The "Clear" of the UI: like [`take`](Self::take), and the new store also keeps the pause
+    /// and our own retained publishes that wait for a result. What we knew about the retained
+    /// messages goes with the topics, also for our finished publishes: another client can have
+    /// cleared them since. The broker sends its retained messages again on a subscribe. A
     /// paused new store has a finished empty snapshot, so its tree and list are empty at once.
     pub fn take_messages(&mut self) -> TopicStore {
         let pending = std::mem::take(&mut self.pending_retained);
-        let sent = std::mem::take(&mut self.sent_retained);
         let paused = self.paused;
         let (sort, pending_sort) = (self.sort, self.pending_sort);
         let old = self.take();
         self.pending_retained = pending;
-        self.sent_retained = sent;
         if paused {
             self.paused = true;
             self.cutoff = self.next_row;
@@ -1380,6 +1409,7 @@ impl TopicStore {
                 colour_rev: 0,
                 colour_idx: NO_COLOUR,
                 retained: None,
+                retained_was: 0,
                 generation: 0,
                 live: true,
                 touch: 0,
@@ -1396,6 +1426,13 @@ impl TopicStore {
                 rtail: NIL,
             });
             self.node_bytes += node_cost(name.len(), end);
+            // Our own retained publish can be older than the node.
+            if !self.sent_retained.by_topic.is_empty()
+                && let Some(r) = self.sent_retained.get(&topic[..end])
+            {
+                self.nodes[id.ix()].retained = Some(r);
+                self.expiries.extend(r.until.map(|t| (t, id)));
+            }
             match leaf {
                 None => self.roots.insert(name.into(), id),
                 Some(p) => {
@@ -1486,17 +1523,18 @@ impl TopicStore {
         if retain && !self.sent_retained.by_topic.is_empty() {
             self.sent_retained.remove(&topic);
         }
-        let node = &mut self.nodes[id.ix()];
-        let first = node.msg_count == 0;
-        node.msg_count += 1;
         // A retained message with a payload sets the broker state. A retained message with an
         // empty payload deletes it. A message without the flag changes nothing.
         if retain {
-            node.retained = (original_size > 0).then(|| Retained {
+            let state = (original_size > 0).then(|| Retained {
                 until: expiry
                     .and_then(|s| received_at.checked_add(Duration::from_secs(u64::from(s)))),
             });
+            self.set_retained(id, state);
         }
+        let node = &mut self.nodes[id.ix()];
+        let first = node.msg_count == 0;
+        node.msg_count += 1;
         node.latest = Some(latest);
         let node_topic = Arc::clone(&node.topic);
         // Every message gets a new seq, also a value with no cost: the seq is its identity. The
@@ -1724,12 +1762,67 @@ impl TopicStore {
         }
         let state = (!p.delete).then_some(Retained { until: p.until });
         if let Some(id) = self.find(&p.topic) {
-            self.nodes[id.ix()].retained = state;
+            self.set_retained(id, state);
         }
         self.sent_retained.remove(&p.topic);
         if let Some(r) = state {
             self.sent_retained.insert(p.topic, r);
         }
+    }
+
+    /// Changes the retained state of a node, and what depends on it: the state at the pause, the
+    /// expiry index and the "Retained only" filter of the tree. A new match shows at once. A
+    /// lost match goes with a new scan in `work`, because a wide parent makes a removal slow.
+    fn set_retained(&mut self, id: NodeId, state: Option<Retained>) {
+        let n = &mut self.nodes[id.ix()];
+        let old = n.retained;
+        if self.paused && n.retained_was >> 1 != self.pause_rev {
+            n.retained_was = self.pause_rev << 1 | u32::from(old.is_some());
+        }
+        n.retained = state;
+        if let Some(t) = old.and_then(|r| r.until) {
+            self.expiries.remove(&(t, id));
+        }
+        self.expiries
+            .extend(state.and_then(|r| r.until).map(|t| (t, id)));
+        if !self.tf.filter.retained_only || old.is_some() == state.is_some() {
+            return;
+        }
+        if state.is_none() {
+            self.rescan_due = true;
+        } else if (self.scan == Scan::None || self.scan_alloc) && id.ix() < self.tree_cursor {
+            self.tree_test(id);
+        }
+    }
+
+    /// The retained state that a reader sees: the state at the pause while paused.
+    fn retained_shown(&self, n: &Node) -> bool {
+        if self.paused && n.retained_was >> 1 == self.pause_rev {
+            n.retained_was & 1 == 1
+        } else {
+            n.retained.is_some()
+        }
+    }
+
+    /// Ends the retained state of the topics whose message expired before `now` (at most
+    /// `EXPIRE_MAX` in one call). Paused: does nothing, because the view is frozen.
+    pub fn expire_retained(&mut self, now: SystemTime) {
+        for _ in 0..EXPIRE_MAX {
+            match self.next_retained_expiry() {
+                Some(t) if t <= now => {}
+                _ => return,
+            }
+            if let Some((_, id)) = self.expiries.pop_first() {
+                self.set_retained(id, None);
+            }
+        }
+    }
+
+    /// The time when the next call of [`expire_retained`](Self::expire_retained) has work.
+    /// `None` while paused, or if no retained message has an expiry.
+    pub fn next_retained_expiry(&self) -> Option<SystemTime> {
+        let first = self.expiries.first().filter(|_| !self.paused);
+        first.map(|&(t, _)| t)
     }
 
     /// [`has_retained`](Self::has_retained) for a topic path: the node state, or our own
@@ -2518,6 +2611,7 @@ impl TopicStore {
             msg_count: v.msg_count,
             subtree_msgs: v.subtree_msgs,
             subtree_topics: v.subtree_topics,
+            retained: self.retained_shown(n),
             latest: v.latest,
             latest_seq: v.seq,
             preview: snap.map(|s| &*s.preview),
@@ -2711,10 +2805,20 @@ impl TopicStore {
         self.tf = TreeFilterState {
             needle: Needle::new(&filter.text),
             show: filter.show_only.as_deref().and_then(topic::Filter::new),
-            active: !filter.text.is_empty() || filter.show_only.is_some(),
+            active: !filter.text.is_empty() || filter.show_only.is_some() || filter.retained_only,
             filter,
         };
         self.filter_gen += 1;
+        self.start_scan();
+        self.snap_job = None;
+        self.drop_new_snapshot();
+        self.snap_parked = false;
+        self.restart_baseline();
+    }
+
+    /// Starts a scan for the filter in `tf`.
+    fn start_scan(&mut self) {
+        self.rescan_due = false;
         self.tree_rev += 1;
         // The published flags and rows stay until the scan of this revision is complete. A
         // result of an older revision (a scan, or a paused snapshot) never publishes.
@@ -2728,10 +2832,13 @@ impl TopicStore {
             // No filter: there are no flags to scan. The next render publishes this.
             Scan::Done
         };
-        self.snap_job = None;
-        self.drop_new_snapshot();
-        self.snap_parked = false;
-        self.restart_baseline();
+    }
+
+    /// A match of "Retained only" is old, and a new scan can start. A running scan ends first, so
+    /// a stream of deletes cannot stop its result. While paused the view is frozen: the scan
+    /// waits for Resume.
+    fn rescan_ready(&self) -> bool {
+        self.rescan_due && self.scan == Scan::None && !self.paused
     }
 
     pub fn tree_filter(&self) -> &TreeFilter {
@@ -2760,6 +2867,7 @@ impl TopicStore {
             || self.scanning
             || self.snap_job.is_some()
             || self.scan == Scan::Run
+            || self.rescan_ready()
             || self.list.len() > self.list_cap()
     }
 
@@ -2815,6 +2923,9 @@ impl TopicStore {
 
     /// One tree filter rebuild step. Returns false if none is due.
     fn tree_round(&mut self) -> bool {
+        if self.rescan_ready() {
+            self.start_scan();
+        }
         if self.scan != Scan::Run {
             return false;
         }
@@ -2892,6 +3003,8 @@ impl TopicStore {
         }
         self.paused = paused;
         if paused {
+            // 31 bits, and never 0.
+            self.pause_rev = self.pause_rev % (u32::MAX >> 1) + 1;
             self.start_snapshot();
         } else {
             self.removed = Vec::new();
@@ -3228,6 +3341,9 @@ impl TopicStore {
                 self.hist_bytes -= e.charge;
             }
             self.touch.remove(&n.touch);
+            if let Some(t) = n.retained.and_then(|r| r.until) {
+                self.expiries.remove(&(t, id));
+            }
             *n = Node {
                 name: Box::default(),
                 topic: Arc::clone(&self.empty),
@@ -3244,6 +3360,7 @@ impl TopicStore {
                 colour_rev: 0,
                 colour_idx: NO_COLOUR,
                 retained: None,
+                retained_was: 0,
                 generation: n.generation.wrapping_add(1),
                 live: false,
                 touch: 0,
@@ -3707,26 +3824,32 @@ impl TopicStore {
         if !hit {
             return;
         }
+        // The retained state can change after the pause: the snapshot uses the old one.
+        let any = !self.tf.filter.retained_only;
+        let live_hit = any || n.retained.is_some();
+        let snap_hit = self.paused && n.born <= self.born_cutoff && (any || self.retained_shown(n));
         let scanning = self.scan != Scan::None;
         let flags = if scanning {
             &mut self.scan_flags
         } else {
             &mut self.tree_flags
         };
-        flags[id.ix()] |= T_MATCH | T_VISIBLE;
-        // An ancestor that is open has open ancestors, so the walk stops there.
-        let mut up = n.parent;
-        while let Some(p) = up {
-            let f = &mut flags[p.ix()];
-            if *f & T_OPEN != 0 {
-                break;
+        if live_hit {
+            flags[id.ix()] |= T_MATCH | T_VISIBLE;
+            // An ancestor that is open has open ancestors, so the walk stops there.
+            let mut up = n.parent;
+            while let Some(p) = up {
+                let f = &mut flags[p.ix()];
+                if *f & T_OPEN != 0 {
+                    break;
+                }
+                *f |= T_OPEN | T_VISIBLE;
+                up = self.nodes[p.ix()].parent;
             }
-            *f |= T_OPEN | T_VISIBLE;
-            up = self.nodes[p.ix()].parent;
         }
         // Paused: the snapshot counts only a match that is not newer than the pause. A newer
         // match must not make its ancestors show. This walk has its own stop.
-        if self.paused && n.born <= self.born_cutoff {
+        if snap_hit {
             flags[id.ix()] |= T_SNAP_VISIBLE;
             let mut up = n.parent;
             while let Some(p) = up {
@@ -3740,7 +3863,7 @@ impl TopicStore {
         }
         // A match with no scan in flight changes the published flags: the next render rebuilds.
         // In a recency order the change waits for the next step.
-        if !scanning {
+        if live_hit && !scanning {
             if self.sort.is_recent() {
                 self.order_dirty = true;
             } else {
@@ -4179,10 +4302,10 @@ mod tests {
                     };
                     let p = &m.msg.payload;
                     let head = String::from_utf8_lossy(&p[..p.len().min(1024)]).to_lowercase();
-                    dir && f
-                        .show_only
-                        .as_ref()
-                        .is_none_or(|x| topic::matches(x, &m.topic))
+                    dir && (m.msg.retain || !f.retained_only)
+                        && f.show_only
+                            .as_ref()
+                            .is_none_or(|x| topic::matches(x, &m.topic))
                         && (text.is_empty()
                             || m.topic.to_lowercase().contains(&text)
                             || head.contains(&text))
@@ -4192,8 +4315,9 @@ mod tests {
             .collect()
     }
 
-    fn naive_tree(f: &TreeFilter, topic: &str) -> bool {
-        (f.text.is_empty() || topic.to_lowercase().contains(&f.text.to_lowercase()))
+    fn naive_tree(f: &TreeFilter, topic: &str, retained: bool) -> bool {
+        (retained || !f.retained_only)
+            && (f.text.is_empty() || topic.to_lowercase().contains(&f.text.to_lowercase()))
             && f.show_only
                 .as_ref()
                 .is_none_or(|x| topic::matches(x, topic))
@@ -4316,6 +4440,14 @@ mod tests {
         for n in s.nodes.iter().filter(|n| n.live) {
             assert!(n.born >= 1 && n.born <= s.seq);
         }
+        let expiries = s.nodes.iter().enumerate().filter_map(|(i, n)| {
+            let id = NodeId {
+                idx: i as u32,
+                generation: n.generation,
+            };
+            Some((n.retained?.until?, id))
+        });
+        assert_eq!(s.expiries, expiries.collect());
         assert_eq!(s.live_nodes, live_count);
         assert_eq!(
             s.touch.len(),
@@ -4415,7 +4547,7 @@ mod tests {
             let mut want = vec![0u8; c];
             for i in 0..c {
                 let n = &s.nodes[i];
-                if n.live && naive_tree(&s.tf.filter, &n.topic) {
+                if n.live && naive_tree(&s.tf.filter, &n.topic, n.retained.is_some()) {
                     want[i] |= T_MATCH | T_VISIBLE;
                     let mut up = n.parent;
                     while let Some(p) = up {
@@ -4425,7 +4557,12 @@ mod tests {
                 }
             }
             let live_bits: Vec<u8> = flags.iter().map(|f| f & 7).collect();
-            assert_eq!(&live_bits[..c], &want[..]);
+            if s.rescan_due {
+                // A lost match stays until the next scan. A match is never missing.
+                assert!(want.iter().zip(&live_bits).all(|(w, f)| w & f == *w));
+            } else {
+                assert_eq!(&live_bits[..c], &want[..]);
+            }
             assert!(live_bits[c..].iter().all(|&f| f == 0));
         }
         if s.scan == Scan::None {
@@ -5497,6 +5634,7 @@ mod tests {
                         text: texts[rng.below(texts.len())].into(),
                         direction: dirs[rng.below(3)],
                         show_only: subs[rng.below(subs.len())].map(String::from),
+                        ..Default::default()
                     }),
                     _ => {
                         // One step with a deadline in the past: the rebuild stays unfinished.
@@ -5614,6 +5752,7 @@ mod tests {
         s.set_tree_filter(TreeFilter {
             text: String::new(),
             show_only: Some("factory/+/temp".into()),
+            ..Default::default()
         });
         drain(&mut s);
         assert_eq!(
@@ -5630,6 +5769,7 @@ mod tests {
         s.set_tree_filter(TreeFilter {
             text: "line2".into(),
             show_only: Some("factory/#".into()),
+            ..Default::default()
         });
         drain(&mut s);
         assert_eq!(
@@ -6194,6 +6334,7 @@ mod tests {
             s.set_tree_filter(TreeFilter {
                 text: "y".into(),
                 show_only: None,
+                ..Default::default()
             });
             drain(&mut s);
             check(&mut s, filtered, "filter");
@@ -6440,6 +6581,7 @@ mod tests {
         let filter = || TreeFilter {
             text: "q".into(),
             show_only: None,
+            ..Default::default()
         };
         for (order, rows) in filtered {
             let base = |s: &mut TopicStore| {
@@ -6513,6 +6655,7 @@ mod tests {
         s.set_tree_filter(TreeFilter {
             text: "p".into(),
             show_only: None,
+            ..Default::default()
         });
         drain(&mut s);
         s.shown(); // the render publishes the scan
@@ -6674,6 +6817,7 @@ mod tests {
                         s.set_tree_filter(TreeFilter {
                             text: text.into(),
                             show_only: None,
+                            ..Default::default()
                         });
                         while s.work(Instant::now() + Duration::from_millis(50)) {}
                     }
@@ -6799,6 +6943,7 @@ mod tests {
             s.set_tree_filter(TreeFilter {
                 text: "dev7".into(),
                 show_only: None,
+                ..Default::default()
             });
         }
         let first = stored(s.insert(msg(&topic(0), b"first")));
@@ -6896,6 +7041,7 @@ mod tests {
         s.set_tree_filter(TreeFilter {
             text: "leaf".into(),
             show_only: None,
+            ..Default::default()
         });
         let keep = stored(s.insert(msg("keep/x", b"1")));
         s.set_expanded(s.find("keep").expect("root"), true);
@@ -7034,10 +7180,15 @@ mod tests {
                 0..=64 => {
                     let t = rng.below(120);
                     let len = [0, 1, 40, 700, 5000][rng.below(5)];
-                    s.insert(msg(
+                    s.insert(retained_msg(
                         &format!("s{}/d{t}", t % 5),
                         &vec![b'a' + (t % 20) as u8; len],
+                        rng.below(3) == 0,
+                        [None, Some(5)][rng.below(2)],
                     ));
+                    if rng.below(50) == 0 {
+                        s.expire_retained(SystemTime::now());
+                    }
                 }
                 65..=74 => {
                     op += 1;
@@ -7060,10 +7211,12 @@ mod tests {
                     text: ["", "a", "s1"][rng.below(3)].into(),
                     direction: [DirectionFilter::All, DirectionFilter::Sent][rng.below(2)],
                     show_only: [None, Some("s1/#".to_string())][rng.below(2)].clone(),
+                    retained_only: rng.below(2) == 0,
                 }),
                 90..=92 => s.set_tree_filter(TreeFilter {
                     text: ["", "d1", "s3"][rng.below(3)].into(),
                     show_only: None,
+                    retained_only: rng.below(2) == 0,
                 }),
                 93..=95 => {
                     s.work(Instant::now());
@@ -7177,7 +7330,7 @@ mod tests {
             drain(&mut s);
             let want: Vec<String> = (0..s.nodes.len())
                 .map(|i| s.nodes[i].topic.to_string())
-                .filter(|p| naive_tree(&t, p))
+                .filter(|p| naive_tree(&t, p, false))
                 .collect();
             let shown = row_paths(&mut s);
             for p in &want {
@@ -7266,6 +7419,7 @@ mod tests {
             text: "\"v\":4242".into(),
             show_only: Some("site2/+/+".into()),
             direction: DirectionFilter::Received,
+            ..ListFilter::default()
         });
         let (n2, worst2, total2) = slices(&mut s);
         assert_eq!(view_ids(&s), naive_ids(&s, &s.lf.filter.clone()));
@@ -7531,6 +7685,163 @@ mod tests {
         assert!(!s.has_retained(id));
     }
 
+    fn retained_tree() -> TreeFilter {
+        TreeFilter {
+            retained_only: true,
+            ..TreeFilter::default()
+        }
+    }
+
+    #[test]
+    fn retained_only_follows_the_state_of_each_topic() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
+        s.insert(retained_msg("a/kept", b"v", true, None));
+        s.insert(msg("a/live", b"v"));
+        s.insert(msg("b", b"v"));
+        s.set_tree_filter(retained_tree());
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["a", "a/kept"]);
+        let kept = s.find("a/kept").expect("node");
+        assert!(s.node(kept).retained);
+        assert!(!s.node(s.find("a").expect("parent")).retained);
+        // A live message changes nothing. A new retained message shows its topic at once.
+        s.insert(msg("a/kept", b"live"));
+        s.insert(retained_msg("b", b"v", true, None));
+        assert_eq!(row_paths(&mut s), ["a", "a/kept", "b"]);
+        // Our own acknowledged publish counts, too. It does not need a message back.
+        s.record_sent(
+            1,
+            "a/live",
+            Bytes::from_static(b"v"),
+            Qos::AtLeastOnce,
+            true,
+            MsgProps::default(),
+            SystemTime::UNIX_EPOCH,
+            Protocol::V5,
+        );
+        assert_eq!(row_paths(&mut s), ["a", "a/kept", "b"]);
+        s.set_send_status(1, SendStatus::Acknowledged);
+        assert_eq!(row_paths(&mut s), ["a", "a/kept", "a/live", "b"]);
+        // A delete removes the match and its parent, after a new scan.
+        for t in ["a/kept", "a/live"] {
+            s.insert(retained_msg(t, b"", true, None));
+        }
+        assert!(s.has_work() && !s.node(kept).retained);
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["b"]);
+        audit(&s);
+        // Without the filter a delete asks for no scan.
+        s.set_tree_filter(TreeFilter::default());
+        row_paths(&mut s);
+        s.insert(retained_msg("b", b"", true, None));
+        assert!(!s.has_work());
+        audit(&s);
+    }
+
+    #[test]
+    fn a_pause_keeps_the_retained_state_of_the_tree() {
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
+        let gone = stored(s.insert(retained_msg("gone", b"v", true, None)));
+        let new = stored(s.insert(msg("new", b"v")));
+        s.set_paused(true);
+        drain(&mut s);
+        s.insert(retained_msg("gone", b"", true, None));
+        s.insert(retained_msg("new", b"v", true, None));
+        assert!(s.node(gone).retained && !s.node(new).retained);
+        // The filter of a paused tree uses the state of the pause.
+        s.set_tree_filter(retained_tree());
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["gone"]);
+        audit(&s);
+        s.set_paused(false);
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["new"]);
+        assert!(!s.node(gone).retained && s.node(new).retained);
+        // A delete during a pause waits for Resume.
+        s.set_paused(true);
+        drain(&mut s);
+        s.insert(retained_msg("new", b"", true, None));
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["new"]);
+        s.set_paused(false);
+        drain(&mut s);
+        assert!(row_paths(&mut s).is_empty());
+        audit(&s);
+    }
+
+    #[test]
+    fn expire_retained_ends_the_state_of_an_expired_topic() {
+        let t0 = SystemTime::UNIX_EPOCH;
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut s = TopicStore::new(big());
+        s.set_tree_sort(TreeSort::NameAsc);
+        let id = stored(s.insert(retained_msg("t", b"v", true, Some(10))));
+        s.insert(retained_msg("u", b"v", true, Some(20)));
+        s.insert(retained_msg("v", b"v", true, None));
+        s.set_tree_filter(retained_tree());
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["t", "u", "v"]);
+        assert_eq!(s.next_retained_expiry(), Some(at(10)));
+        s.expire_retained(at(9));
+        assert!(s.node(id).retained && !s.has_work());
+        // Paused: the view is frozen, so nothing expires and nothing is due.
+        s.set_paused(true);
+        assert_eq!(s.next_retained_expiry(), None);
+        s.expire_retained(at(10));
+        assert!(s.node(id).retained);
+        s.set_paused(false);
+        drain(&mut s);
+        s.expire_retained(at(10));
+        assert!(!s.node(id).retained);
+        drain(&mut s);
+        assert_eq!(row_paths(&mut s), ["u", "v"]);
+        // A new retained message without an expiry replaces the time.
+        s.insert(retained_msg("u", b"v2", true, None));
+        assert_eq!(s.next_retained_expiry(), None);
+        audit(&s);
+    }
+
+    #[test]
+    fn a_new_node_takes_the_state_of_our_own_retained_publish() {
+        let mut s = TopicStore::new(big());
+        s.record_sent(
+            1,
+            "own/t",
+            Bytes::from_static(b"v"),
+            Qos::AtLeastOnce,
+            true,
+            MsgProps::default(),
+            SystemTime::UNIX_EPOCH,
+            Protocol::V5,
+        );
+        s.set_send_status(1, SendStatus::Acknowledged);
+        s.set_tree_filter(retained_tree());
+        drain(&mut s);
+        let id = stored(s.insert(msg("own/t", b"live")));
+        assert!(s.node(id).retained);
+        assert_eq!(row_paths(&mut s), ["own", "own/t"]);
+        audit(&s);
+    }
+
+    #[test]
+    fn the_retained_only_list_shows_messages_with_the_flag() {
+        let mut s = TopicStore::new(big());
+        s.insert(retained_msg("t", b"kept", true, None));
+        s.insert(msg("t", b"live"));
+        s.set_list_filter(ListFilter {
+            retained_only: true,
+            ..ListFilter::default()
+        });
+        drain(&mut s);
+        assert_eq!(s.list_len(), 1);
+        s.insert(msg("t", b"live 2"));
+        s.insert(retained_msg("u", b"kept", true, None));
+        assert_eq!(s.list_len(), 2);
+        audit(&s);
+    }
+
     #[test]
     fn retained_state_expires_on_read() {
         let mut s = TopicStore::new(big());
@@ -7633,7 +7944,7 @@ mod tests {
     }
 
     #[test]
-    fn take_messages_keeps_our_retained_records_and_the_pause() {
+    fn take_messages_keeps_our_open_retained_publishes_and_the_pause() {
         let mut s = TopicStore::new(big());
         let sent = |s: &mut TopicStore, op, topic: &str| {
             s.record_sent(
@@ -7660,13 +7971,16 @@ mod tests {
         assert!(s.is_paused() && !s.has_work());
         s.insert(msg("c/d", b"1"));
         assert!(s.shown().is_empty() && s.list_len() == 0);
-        assert!(s.has_retained_topic("done"));
+        // Another client can have cleared it since, so a new message brings no mark back.
+        assert!(!s.has_retained_topic("done"));
+        let id = stored(s.insert(msg("done", b"live")));
+        assert!(!s.has_retained(id));
         // The record of the publish that is still open survives, and its result comes later.
         s.set_send_status(2, SendStatus::Acknowledged);
         assert!(s.has_retained_topic("open"));
-        // `take` and `clear` forget both records.
+        // `take` and `clear` forget it, too.
         drop(s.take());
-        assert!(!s.has_retained_topic("done") && !s.is_paused());
+        assert!(!s.has_retained_topic("open") && !s.is_paused());
     }
 
     #[test]
@@ -7780,6 +8094,7 @@ mod tests {
         TreeFilter {
             text: text.into(),
             show_only: None,
+            ..Default::default()
         }
     }
 
@@ -8495,6 +8810,7 @@ mod tests {
             s.set_tree_filter(TreeFilter {
                 text: "match".into(),
                 show_only: None,
+                ..Default::default()
             });
             drain(&mut s);
             s.shown();

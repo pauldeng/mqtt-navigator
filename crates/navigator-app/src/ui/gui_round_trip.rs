@@ -771,6 +771,411 @@ fn the_composer_sends_hex_json_and_a_retained_qos_1_message_and_a_failed_connect
     );
 }
 
+/// The Received rows with the row number and the retain flag: (row, topic, payload, retain).
+#[cfg(feature = "broker-tests")]
+fn received_flags(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+) -> Vec<(u64, String, String, bool)> {
+    nav.read_with(cx, |v, _| {
+        (0..v.store.list_len())
+            .filter_map(|i| match v.store.list_row(i)? {
+                RowView::Message {
+                    id,
+                    topic,
+                    msg,
+                    direction: Direction::Received,
+                    ..
+                } => Some((
+                    id.0,
+                    topic.to_string(),
+                    String::from_utf8_lossy(&msg.payload).into_owned(),
+                    msg.retain,
+                )),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Clicks Disconnect and Connect. The app subscribes again, so the broker sends what it keeps.
+/// Returns the messages of the new connection, sorted: (topic, payload, retain). `control` is a
+/// topic that always has a retained message: its arrival shows that the broker sent its messages.
+#[cfg(feature = "broker-tests")]
+fn kept_after_reconnect(
+    cx: &mut VisualTestContext,
+    nav: &Entity<Navigator>,
+    control: &str,
+) -> Vec<(String, String, bool)> {
+    let old: Vec<u64> = received_flags(cx, nav).into_iter().map(|r| r.0).collect();
+    for state in [ConnState::Disconnected, ConnState::Connected] {
+        click(cx, "connect");
+        wait(cx, "the new connection state", |cx| {
+            nav.read_with(cx, |v, _| v.status.state == state)
+        });
+    }
+    let new = |cx: &mut VisualTestContext| {
+        let mut rows: Vec<_> = received_flags(cx, nav)
+            .into_iter()
+            .filter(|r| !old.contains(&r.0))
+            .map(|r| (r.1, r.2, r.3))
+            .collect();
+        rows.sort();
+        rows
+    };
+    wait(cx, "the retained control message", |cx| {
+        new(cx).iter().any(|r| r.0 == control)
+    });
+    // The control can arrive first. Give the other messages time.
+    pass_time(cx, Duration::from_millis(500));
+    new(cx)
+}
+
+/// Types a message in the open composer and clicks Publish. The switches keep their state.
+#[cfg(feature = "broker-tests")]
+fn send_composed(cx: &mut VisualTestContext, topic: &str, text: &str, first: bool) {
+    compose_in_open_composer(cx, topic, text, first);
+    click(cx, "send");
+}
+
+/// Waits for a live copy (no retain flag) of a message of `topic`.
+#[cfg(feature = "broker-tests")]
+fn wait_live(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topic: &str, text: &str) {
+    wait(cx, &format!("live message {text:?}"), |cx| {
+        received_flags(cx, nav)
+            .iter()
+            .any(|r| r.1 == topic && r.2 == text && !r.3)
+    });
+}
+
+/// Connects, and publishes "one" and a control message with Retain and QoS 1. Nothing is
+/// subscribed, so nothing comes back. Then it subscribes to both topics: it clicks the filter
+/// input, types the filter and presses Enter. Both messages come with the retain flag.
+/// Returns the window, the topic and the control topic. Retain and QoS 1 stay on.
+#[cfg(feature = "broker-tests")]
+fn start_with_retained(
+    cx: &mut TestAppContext,
+) -> (VisualTestContext, Entity<Navigator>, String, String) {
+    use navigator_core::Qos;
+    let (mut window, nav) = start(cx);
+    let cx = &mut window;
+    let root = format!("rl/{}", rid());
+    let (topic, control) = (format!("{root}/a"), format!("{root}/z"));
+    cx.simulate_keystrokes("secondary-shift-n");
+    click_at(cx, "qos", 0.75);
+    click(cx, "retain");
+    send_composed(cx, &topic, "one", true);
+    send_composed(cx, &control, "control", false);
+    wait(cx, "the sent rows", |cx| {
+        sent_rows(cx, &nav, &topic) == [(Qos::AtLeastOnce, true, b"one".to_vec())]
+            && sent_rows(cx, &nav, &control) == [(Qos::AtLeastOnce, true, b"control".to_vec())]
+    });
+    assert_eq!(received_flags(cx, &nav), []);
+
+    click(cx, "topic-filter");
+    cx.simulate_input(&format!("{root}/#"));
+    cx.simulate_keystrokes("enter");
+    wait(cx, "the retained messages", |cx| {
+        received_flags(cx, &nav).len() == 2
+    });
+    let mut got: Vec<_> = received_flags(cx, &nav)
+        .into_iter()
+        .map(|r| (r.1, r.2, r.3))
+        .collect();
+    got.sort();
+    assert_eq!(got, [kept(&topic, "one"), kept(&control, "control")]);
+    (window, nav, topic, control)
+}
+
+/// A message that the broker kept: it has the retain flag.
+#[cfg(feature = "broker-tests")]
+fn kept(topic: &str, text: &str) -> (String, String, bool) {
+    (topic.to_owned(), text.to_owned(), true)
+}
+
+/// Clears the topics at the broker with the composer. Retain and QoS 1 must be on.
+#[cfg(feature = "broker-tests")]
+fn clear_kept(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topics: &[&str]) {
+    for topic in topics {
+        send_composed(cx, topic, "", false);
+        wait_live(cx, nav, topic, "");
+    }
+}
+
+/// The broker keeps a message with Retain and sends it to a later subscription, and again after
+/// a reconnect.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_retained_message_comes_to_a_later_subscription(cx: &mut TestAppContext) {
+    let (mut cx, nav, topic, control) = start_with_retained(cx);
+    let cx = &mut cx;
+    assert_eq!(
+        kept_after_reconnect(cx, &nav, &control),
+        [kept(&topic, "one"), kept(&control, "control")]
+    );
+    clear_kept(cx, &nav, &[&topic, &control]);
+}
+
+/// The broker keeps one message for each topic: the newest one with Retain.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_second_retained_message_replaces_the_first(cx: &mut TestAppContext) {
+    let (mut cx, nav, topic, control) = start_with_retained(cx);
+    let cx = &mut cx;
+    send_composed(cx, &topic, "two", false);
+    wait_live(cx, &nav, &topic, "two");
+    assert_eq!(
+        kept_after_reconnect(cx, &nav, &control),
+        [kept(&topic, "two"), kept(&control, "control")]
+    );
+    clear_kept(cx, &nav, &[&topic, &control]);
+}
+
+/// A message without Retain arrives live, and the broker still keeps the old one.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_message_without_retain_does_not_replace_the_retained_one(cx: &mut TestAppContext) {
+    let (mut cx, nav, topic, control) = start_with_retained(cx);
+    let cx = &mut cx;
+    click(cx, "retain");
+    send_composed(cx, &topic, "live", false);
+    wait_live(cx, &nav, &topic, "live");
+    assert_eq!(
+        kept_after_reconnect(cx, &nav, &control),
+        [kept(&topic, "one"), kept(&control, "control")]
+    );
+    click(cx, "retain");
+    clear_kept(cx, &nav, &[&topic, &control]);
+}
+
+/// An empty message with Retain from the composer: the broker keeps nothing for the topic.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn an_empty_retained_message_clears_the_topic_at_the_broker(cx: &mut TestAppContext) {
+    let (mut cx, nav, topic, control) = start_with_retained(cx);
+    let cx = &mut cx;
+    clear_kept(cx, &nav, &[&topic]);
+    assert_eq!(
+        kept_after_reconnect(cx, &nav, &control),
+        [kept(&control, "control")]
+    );
+    clear_kept(cx, &nav, &[&control]);
+}
+
+/// "Clear retained…" in the `⋯` menu of the details pane, for a message that the broker keeps:
+/// after the confirmation the broker keeps nothing for the topic.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn clear_retained_in_the_details_menu_clears_the_topic_at_the_broker(cx: &mut TestAppContext) {
+    let (mut cx, nav, topic, control) = start_with_retained(cx);
+    let cx = &mut cx;
+    // The Messages view is the first segment. A click on the message opens it in the pane.
+    click_at(cx, "view-switch", 0.25);
+    draw_twice(cx);
+    let row = received_flags(cx, &nav)
+        .into_iter()
+        .find(|r| r.1 == topic)
+        .expect("a row of the topic")
+        .0;
+    click(cx, Box::leak(format!("msg-{row}").into_boxed_str()));
+    wait(cx, "the message in the pane", |cx| {
+        draw_twice(cx);
+        cx.debug_bounds("details-more").is_some()
+            && nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full == "one")
+    });
+    click(cx, "details-more");
+    cx.run_until_parked();
+    draw_twice(cx);
+    // "Clear retained…" is the last item.
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    // Cancel has the focus. Tab goes to "Clear retained message".
+    cx.simulate_keystrokes("tab");
+    press(cx, "enter");
+    settle_dialog(cx);
+    wait_live(cx, &nav, &topic, "");
+    assert_eq!(
+        kept_after_reconnect(cx, &nav, &control),
+        [kept(&control, "control")]
+    );
+    clear_kept(cx, &nav, &[&control]);
+}
+
+/// The composer says that an empty payload with Retain clears the retained message. The hint
+/// follows the payload, the mode and the switch, and the result of the clear shows beside it.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn the_composer_says_that_an_empty_retained_message_clears(cx: &mut TestAppContext) {
+    let (mut cx, nav, topic, control) = start_with_retained(cx);
+    let cx = &mut cx;
+    let hint = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        draw_twice(cx);
+        cx.debug_bounds("clear-hint").is_some()
+    };
+    // Retain is on and the payload has text.
+    assert!(!hint(cx), "a payload with text clears nothing");
+    compose_in_open_composer(cx, &topic, "", false);
+    assert!(hint(cx), "no hint for an empty payload with Retain");
+    // The switch decides, too.
+    click(cx, "retain");
+    assert!(!hint(cx), "without Retain nothing is cleared");
+    click(cx, "retain");
+    assert!(hint(cx));
+    // A typed character ends the hint at once. Spaces are bytes in Text, but not in Hex.
+    compose_in_open_composer(cx, &topic, " ", false);
+    assert!(!hint(cx), "a space is a payload in Text mode");
+    click_at(cx, "payload-mode", 0.5);
+    compose_in_open_composer(cx, &topic, " ", false);
+    assert!(hint(cx), "Hex ignores spaces");
+    // JSON: an empty payload is not valid JSON, but it is right for a clear. Only the hint shows.
+    click_at(cx, "payload-mode", 5. / 6.);
+    compose_in_open_composer(cx, &topic, "", false);
+    assert!(hint(cx));
+    assert!(cx.debug_bounds("json-warning").is_none(), "two warnings");
+    click(cx, "retain");
+    wait(cx, "the JSON warning without Retain", |cx| {
+        !hint(cx) && cx.debug_bounds("json-warning").is_some()
+    });
+    click(cx, "retain");
+    click_at(cx, "payload-mode", 1. / 6.);
+
+    // The hint is true: Publish clears the topic at the broker. The hint does not block it.
+    compose_in_open_composer(cx, &topic, "", false);
+    assert!(hint(cx));
+    click(cx, "send");
+    wait_live(cx, &nav, &topic, "");
+    wait(cx, "the result beside the hint", |cx| {
+        hint(cx)
+            && nav.read_with(cx, |v, _| {
+                v.last_result
+                    .as_ref()
+                    .is_some_and(|(_, t)| t == "Acknowledged")
+            })
+    });
+    assert_eq!(
+        kept_after_reconnect(cx, &nav, &control),
+        [kept(&control, "control")]
+    );
+    clear_kept(cx, &nav, &[&control]);
+}
+
+/// The Tree marks a topic with a retained message with "R". The **Retained** toggle of the header shows
+/// only such topics (Tree) and only retained messages (Messages). A clear at the broker removes
+/// the mark and the row. The palette turns the filter off again.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn the_retained_mark_and_the_retained_only_filter_follow_the_broker(cx: &mut TestAppContext) {
+    let (mut cx, nav, topic, control) = start_with_retained(cx);
+    let cx = &mut cx;
+    let root = topic.trim_end_matches("/a").to_owned();
+    let plain = format!("{root}/plain");
+    click(cx, "retain");
+    send_composed(cx, &plain, "live", false);
+    wait_live(cx, &nav, &plain, "live");
+    click(cx, "retain");
+
+    // Open the branch in the Tree: only the two retained topics have the mark.
+    click_at(cx, "view-switch", 0.75);
+    draw_twice(cx);
+    for t in ["rl", &root] {
+        let key = key_of(cx, &nav, t);
+        double_click_dynamic(cx, format!("tree-{key}"));
+        draw_twice(cx);
+    }
+    let mark = |cx: &mut VisualTestContext, t: &str| {
+        let key = key_of(cx, &nav, t);
+        draw_twice(cx);
+        cx.debug_bounds(format!("tree-retained-{key}").leak())
+            .is_some()
+    };
+    assert!(mark(cx, &topic) && mark(cx, &control));
+    assert!(!mark(cx, &plain) && !mark(cx, &root));
+
+    // The filter: the plain topic goes, and the parents stay.
+    let shown = |cx: &mut VisualTestContext| {
+        draw_twice(cx);
+        let mut t = tree_topics(cx, &nav);
+        t.sort();
+        t
+    };
+    let parents = ["rl".to_owned(), root.clone()];
+    let with = |leaves: &[&String]| -> Vec<String> {
+        let leaves = leaves.iter().map(|t| (*t).clone());
+        parents.iter().cloned().chain(leaves).collect()
+    };
+    click(cx, "retained-only");
+    wait(cx, "the retained topics", |cx| {
+        shown(cx) == with(&[&topic, &control])
+    });
+
+    // The Messages view has the same filter: the live message does not show.
+    click_at(cx, "view-switch", 0.25);
+    wait(cx, "the retained messages", |cx| {
+        let rows = received_flags(cx, &nav);
+        rows.len() == 2 && rows.iter().all(|r| r.3)
+    });
+    click_at(cx, "view-switch", 0.75);
+    draw_twice(cx);
+
+    // A clear at the broker takes the row away. The live echo has no retain flag: the app knows
+    // it from the acknowledgement.
+    send_composed(cx, &topic, "", false);
+    wait(cx, "the end of the row", |cx| {
+        shown(cx) == with(&[&control])
+    });
+
+    // The palette turns the filter off. The cleared topic has no mark now.
+    cx.simulate_keystrokes("secondary-k");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_input("Show all, not only retained");
+    cx.simulate_keystrokes("enter");
+    wait(cx, "all topics", |cx| {
+        shown(cx) == with(&[&topic, &plain, &control])
+    });
+    assert!(!mark(cx, &topic) && mark(cx, &control));
+    clear_kept(cx, &nav, &[&control]);
+}
+
+/// A retained message with a Message Expiry Interval: the mark goes at its end, with no message.
+#[gpui_kit::test]
+fn the_retained_mark_goes_when_the_message_expires(cx: &mut TestAppContext) {
+    use navigator_core::net::Protocol;
+    use navigator_core::{Incoming, MsgProps, Qos};
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    click_at(cx, "view-switch", 0.75);
+    nav.update(cx, |v, cx| {
+        v.store.insert(Incoming {
+            generation: v.gate.generation(),
+            topic: "exp".into(),
+            payload: "kept".into(),
+            qos: Qos::AtMostOnce,
+            retain: true,
+            props: MsgProps {
+                message_expiry: Some(1),
+                ..MsgProps::default()
+            },
+            received_at: std::time::SystemTime::now(),
+            protocol: Protocol::V5,
+            seq: 0,
+            fresh_tick: 0,
+        });
+        cx.notify();
+    });
+    draw_twice(cx);
+    let mark: &'static str = format!("tree-retained-{}", key_of(cx, &nav, "exp")).leak();
+    assert!(cx.debug_bounds(mark).is_some(), "no mark");
+    // Real time passes, because the expiry uses the clock of the system.
+    std::thread::sleep(Duration::from_millis(1100));
+    pass_time(cx, Duration::from_millis(1500));
+    cx.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(cx.debug_bounds(mark).is_none(), "the mark stays");
+    assert!(nav.read_with(cx, |v, _| v.expiry.is_none()), "a timer runs");
+}
+
 /// The Received rows: topic and payload.
 fn received(cx: &mut VisualTestContext, nav: &Entity<Navigator>) -> Vec<(String, String)> {
     nav.read_with(cx, |v, _| {
@@ -1280,6 +1685,7 @@ fn the_paused_tree_header_fits_a_360_px_centre_and_the_rows_stay_when_the_pane_o
         for s in [
             "view-switch",
             "filter",
+            "retained-only",
             "sort-topics",
             "pause",
             "clear-messages",
@@ -1312,6 +1718,23 @@ fn the_paused_tree_header_fits_a_360_px_centre_and_the_rows_stay_when_the_pane_o
     );
     fits(cx);
     assert_eq!(row_y(cx), before);
+    // The check mark of the filter needs more room.
+    assert!(cx.debug_bounds("retained-only-check").is_none());
+    click(cx, "retained-only");
+    draw_twice(cx);
+    assert!(cx.debug_bounds("retained-only-check").is_some());
+    fits(cx);
+    // The hint of the composer wraps in the narrow centre: no text is cut off.
+    cx.simulate_keystrokes("ctrl-shift-n");
+    draw_twice(cx);
+    click(cx, "retain");
+    draw_twice(cx);
+    let (c, t) = (
+        cx.debug_bounds("centre-pane").expect("centre"),
+        cx.debug_bounds("clear-hint-text").expect("hint"),
+    );
+    assert!(t.right() <= c.right(), "the hint is cut off: {t:?} {c:?}");
+    assert!(t.size.height > px(20.), "the hint has one line: {t:?}");
 }
 
 /// On Windows the title bar is the caption of the window. A press that no element stops goes to
@@ -1383,7 +1806,7 @@ fn tab_reaches_the_message_list(cx: &mut TestAppContext) {
     assert!(!focused(&mut cx));
     // Some controls (the QoS list and the buttons of the header) come before the list in the Tab
     // order, so the test presses Tab until the list has the focus. No row is selected.
-    for _ in 0..6 {
+    for _ in 0..7 {
         if focused(&mut cx) {
             break;
         }
