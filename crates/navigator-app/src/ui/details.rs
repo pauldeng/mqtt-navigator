@@ -1,6 +1,7 @@
 //! The details pane (inspector): Message and History tabs, the decoder, the background render
 //! job, and the actions that fill the composer. Below 1 100 px the pane opens as a sheet.
 
+use gpui_kit::base::cached_unless_a11y;
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
 use gpui_kit::component::input::{Editor, EditorState};
@@ -1209,7 +1210,7 @@ impl Navigator {
         self.sync_details(cx);
         let pane = self.pane.clone();
         let weak = cx.entity().downgrade();
-        window.open_sheet_at(Placement::Right, cx, move |sheet: Sheet, _, _| {
+        window.open_sheet_at(Placement::Right, cx, move |sheet: Sheet, window, _| {
             let weak = weak.clone();
             sheet
                 .title("Details")
@@ -1224,7 +1225,11 @@ impl Navigator {
                     })
                     .ok();
                 })
-                .child(pane.clone().cached(StyleRefinement::default().size_full()))
+                .child(cached_unless_a11y(
+                    pane.clone().into(),
+                    StyleRefinement::default().size_full(),
+                    window,
+                ))
         });
     }
 
