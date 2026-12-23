@@ -521,6 +521,157 @@ fn a_connection_is_made_in_the_sheet_edited_saved_and_used_with_the_broker(
     });
 }
 
+/// A successful TLS connect with the test CA, and a successful password connect, both made in
+/// the connection sheet by clicks and keys.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn the_sheet_connects_with_tls_and_the_test_ca_and_with_a_password(cx: &mut TestAppContext) {
+    let ca =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/broker/certs/ca.crt");
+    assert!(ca.is_file(), "no {ca:?}: run tests/broker/up.sh");
+    let (mut cx, nav) = open_empty(cx);
+    let cx = &mut cx;
+    let connected = |cx: &mut VisualTestContext, port: u16, transport: Transport| {
+        wait(cx, "the connection", |cx| {
+            nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+        });
+        nav.read_with(cx, |v, _| {
+            let p = v.profile.as_ref().expect("profile");
+            assert_eq!((p.port, p.transport), (port, transport));
+        });
+    };
+    let fill_address = |cx: &mut VisualTestContext, port: &str| {
+        settle_dialog(cx);
+        fill_field(cx, "field:name", &format!("e2e-{}", rid()));
+        fill_field(cx, "field:host", "localhost");
+        fill_field(cx, "field:port", port);
+    };
+
+    // TLS is the default of a new connection.
+    click(cx, "new-connection");
+    fill_address(cx, "18832");
+    click(cx, "ca-pick");
+    cx.simulate_path_prompt_response(|_| Some(vec![ca.clone()]));
+    cx.run_until_parked();
+    settle_dialog(cx);
+    click(cx, "sheet-save-connect");
+    connected(cx, 18832, Transport::Tls);
+
+    click(cx, "connect");
+    wait(cx, "the disconnect", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
+    });
+    cx.simulate_keystrokes("secondary-n");
+    fill_address(cx, "18831");
+    click(cx, "transport-TCP");
+    fill_field(cx, "field:username", "test");
+    fill_field(cx, "field:password", "test-pass");
+    click(cx, "sheet-save-connect");
+    connected(cx, 18831, Transport::Tcp);
+}
+
+/// Follow with real messages: a scroll at the top keeps it on, a scroll down turns it off and
+/// shows "Jump to newest", a pause keeps its state, and a click on the button returns to the top.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn the_wheel_turns_follow_off_a_pause_keeps_it_and_jump_to_newest_turns_it_on(
+    cx: &mut TestAppContext,
+) {
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let root = format!("fw/{}", rid());
+    subscribe(cx, &nav, &format!("{root}/#"));
+    click_at(cx, "view-switch", 0.25);
+    draw_twice(cx);
+    let send = |cx: &mut VisualTestContext, n: usize| {
+        let want = nav.read_with(cx, |v, _| v.store.list_len()) + n;
+        for _ in 0..n {
+            send_to(cx, &nav, &format!("{root}/a"));
+        }
+        wait(cx, "the messages", |cx| {
+            nav.read_with(cx, |v, _| v.store.list_len() >= want)
+        });
+        draw_twice(cx);
+    };
+    // A positive `dy` is a wheel up (towards the top).
+    let wheel = |cx: &mut VisualTestContext, dy: f32| {
+        let at = cx.debug_bounds("centre-pane").expect("centre").center();
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: at,
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(dy))),
+            ..Default::default()
+        });
+        draw_twice(cx);
+    };
+    let top = |cx: &mut VisualTestContext| {
+        nav.read_with(cx, |v, _| {
+            f32::from(v.list_scroll.0.borrow().base_handle.offset().y)
+        })
+    };
+    let follow = |cx: &mut VisualTestContext| {
+        let on = nav.read_with(cx, |v, _| v.follow.on);
+        (on, cx.debug_bounds("jump-to-newest").is_some())
+    };
+    let new = |cx: &mut VisualTestContext| nav.read_with(cx, |v, _| v.store.watched_new());
+    send(cx, 60);
+
+    wheel(cx, 300.);
+    assert_eq!(follow(cx), (true, false), "a scroll at the top");
+    // A pause keeps Follow on. After the pause the list is at its top again.
+    click(cx, "pause");
+    draw_twice(cx);
+    wheel(cx, -300.);
+    assert!(top(cx) < 0., "the list did not scroll in the pause");
+    assert_eq!(follow(cx), (true, false), "a scroll in a pause");
+    click(cx, "pause");
+    draw_twice(cx);
+    assert_eq!((follow(cx), top(cx)), ((true, false), 0.));
+
+    wheel(cx, -300.);
+    assert_eq!(follow(cx), (false, true));
+    send(cx, 3);
+    assert_eq!(new(cx), 3);
+    let at = top(cx);
+    assert!(at < 0., "the new rows moved the list to the top");
+    wheel(cx, -100.);
+    assert!(top(cx) < at, "the second scroll did not move");
+    assert_eq!(new(cx), 3, "the second scroll started the count again");
+    // A pause keeps Follow off. The button hides for the time of the pause.
+    click(cx, "pause");
+    draw_twice(cx);
+    wheel(cx, 10_000.);
+    assert_eq!(top(cx), 0.);
+    assert_eq!(follow(cx), (false, false));
+    click(cx, "pause");
+    draw_twice(cx);
+    assert_eq!(follow(cx), (false, true));
+    wheel(cx, -300.);
+    assert!(top(cx) < 0.);
+
+    click(cx, "jump-to-newest");
+    draw_twice(cx);
+    assert_eq!((follow(cx), top(cx)), ((true, false), 0.));
+}
+
+/// A wrong subscription filter: Enter shows the error under the input and adds no row. It needs
+/// no broker.
+#[gpui_kit::test]
+fn enter_on_a_wrong_filter_shows_the_error_and_adds_no_row(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    click(cx, "topic-filter");
+    cx.simulate_input("a/#/b");
+    // Not `simulate_keystrokes`: it sends Enter also as text to the input. The text change then
+    // clears the error. On Linux and Windows a real key press of Enter has no text.
+    press(cx, "enter");
+    draw_twice(cx);
+    assert!(cx.debug_bounds("sub-error").is_some(), "no error text");
+    nav.read_with(cx, |v, c| {
+        assert!(v.subs.rows.is_empty());
+        assert_eq!(v.sub_input.read(c).value(), "a/#/b");
+    });
+}
+
 /// The view switch, the filter, the details tabs and the decoder, all by click and key, with
 /// messages that come from the broker. One window, with a real broker.
 #[cfg(feature = "broker-tests")]
@@ -6613,6 +6764,7 @@ fn expanded_width_check(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
 /// also when no width was saved before.
 fn drag_saves_check(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
     draw_twice(cx);
+    assert!(nav.read_with(cx, |v, _| v.settings.ui.pane_widths.is_empty()));
     nav.update(cx, |v, _| v.expanded = true);
     let edge = cx.update(|w, _| f32::from(super::ui(260.).to_pixels(w.rem_size())));
     drag_handle(cx, edge, edge + 100.);
