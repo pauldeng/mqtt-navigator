@@ -20,6 +20,7 @@ pub enum Cmd {
     FocusSubscribe,
     ViewMessages,
     ViewTree,
+    RetainedOnly(bool),
     DirectionAll,
     DirectionReceived,
     DirectionSent,
@@ -116,6 +117,8 @@ pub struct Facts {
     pub disconnecting: bool,
     pub messages_view: bool,
     pub filters_active: bool,
+    /// The "Retained only" filter is on.
+    pub retained_only: bool,
     pub paused: bool,
     /// There is a list row, a topic or a dropped count to clear.
     pub can_clear: bool,
@@ -407,6 +410,18 @@ pub static COMMANDS: &[Entry] = &[
         "Show sent messages only",
         Cmd::DirectionSent,
         messages,
+    ),
+    e(
+        "retained-only",
+        "Show retained only",
+        Cmd::RetainedOnly(true),
+        |f| !f.retained_only,
+    ),
+    e(
+        "retained-only-off",
+        "Show all, not only retained",
+        Cmd::RetainedOnly(false),
+        |f| f.retained_only,
     ),
     e("clear-filters", "Clear filters", Cmd::ClearFilters, |f| {
         f.filters_active

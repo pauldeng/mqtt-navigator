@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::component::WindowExt;
-use gpui_kit::component::button::{Button, ButtonVariants, DropdownButton, Toggle, ToggleGroup};
+use gpui_kit::component::button::{
+    Button, ButtonVariants, DropdownButton, Toggle, ToggleGroup, ToggleVariants,
+};
 use gpui_kit::component::command::{Command as PaletteList, CommandItem, CommandState};
 use gpui_kit::component::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -36,6 +38,7 @@ use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, Theme, TitleBar, h_flex, v_flex,
 };
@@ -373,6 +376,8 @@ const SUB_ROW_H: f32 = 48.;
 const LEFT_W: (f32, f32, f32) = (260., 180., 420.);
 const RIGHT_W: (f32, f32, f32) = (360., 280., 720.);
 const CENTRE_MIN: f32 = 360.;
+/// The least width of the centre for the full label of the "Retained" toggle in the Tree header.
+const HEADER_WIDE: f32 = 460.;
 
 /// Where one subscription row is in its life.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1045,6 +1050,8 @@ pub struct Navigator {
     direction: DirectionFilter,
     /// The subscription filter of "Show only".
     show_only: Option<String>,
+    /// Only retained messages (Messages) and topics with a retained message (Tree) show.
+    retained_only: bool,
     filter_input: Entity<InputState>,
     /// The running debounce timer. A new change replaces (and cancels) it.
     debounce: Option<Task<()>>,
@@ -1095,6 +1102,9 @@ pub struct Navigator {
     /// The one fade timer of the Tree: the tick at which the next visible row stops being fresh,
     /// and the task that waits for it. `None`: nothing on screen changes colour by itself.
     fade: Option<(u32, Task<()>)>,
+    /// The one timer for the next retained message that expires, while the Tree shows (the mark
+    /// and the "Retained only" filter).
+    expiry: Option<(SystemTime, Task<()>)>,
     /// The gate and the one timer of the recency step (see `step.rs`).
     step: step::StepState,
     /// Connection generation of the shown data. Newer data from the net thread replaces it.
@@ -1307,6 +1317,7 @@ impl Navigator {
             window.observe_window_visibility(move |vis, _, cx| {
                 weak.update(cx, |v, cx| {
                     v.fade = None;
+                    v.expiry = None;
                     v.visible = vis.is_visible();
                     // A hidden window has no step timer. A shown one runs an overdue step.
                     v.step_arm(cx);
@@ -1395,6 +1406,7 @@ impl Navigator {
             settings_focus: cx.focus_handle(),
             fresh_cache: None,
             fade: None,
+            expiry: None,
             step: step::StepState::default(),
             choose_focus: cx.focus_handle(),
             banner_closed: false,
@@ -1419,6 +1431,7 @@ impl Navigator {
             update: update::UpdateUi::default(),
             direction: DirectionFilter::All,
             show_only: None,
+            retained_only: false,
             filter_input,
             debounce: None,
             kick,
@@ -2311,10 +2324,12 @@ impl Navigator {
             text: text.clone(),
             direction: self.direction,
             show_only: self.show_only.clone(),
+            retained_only: self.retained_only,
         };
         let tree = TreeFilter {
             text,
             show_only: self.show_only.clone(),
+            retained_only: self.retained_only,
         };
         if *self.store.list_filter() != list {
             self.store.set_list_filter(list);
@@ -2326,12 +2341,18 @@ impl Navigator {
         cx.notify();
     }
 
-    /// Clears the text, "Show only" and the direction.
+    fn set_retained_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.retained_only = on;
+        self.apply_filters(cx);
+    }
+
+    /// Clears the text, "Show only", "Retained only" and the direction.
     fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.debounce = None;
         self.filter_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.show_only = None;
+        self.retained_only = false;
         self.direction = DirectionFilter::All;
         self.apply_filters(cx);
     }
@@ -2509,6 +2530,10 @@ impl Navigator {
             let status = status_from_result(result.clone());
             let text = status_text(&status);
             self.store.set_send_status(*op_id, status);
+            // The end of a retained message can ask for a new scan ("Retained only").
+            if self.store.has_work() {
+                self.kick_work();
+            }
             // Also a result of an older connection: its publish was in flight.
             self.sched_result(*op_id, result, cx);
             // The line shows the newest send only. A late result of an older send is ignored.
@@ -2807,6 +2832,7 @@ impl Navigator {
         // The Messages view has no fade timer: drop it now, not at the next draw.
         if view == View::Messages {
             self.fade = None;
+            self.expiry = None;
             self.tree_reveal = None;
         }
         self.sync_filter_placeholder(window, cx);
@@ -3627,6 +3653,7 @@ impl Navigator {
             })
             .child(
                 div()
+                    .debug_selector(|| "topic-filter".into())
                     .px_2()
                     .child(Input::new(&self.sub_input).small().suffix(qos)),
             )
@@ -3696,7 +3723,7 @@ impl Navigator {
     }
 
     /// The centre header: view switch, filter, direction menu and pause.
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let paused = self.store.is_paused();
         let messages = self.view == View::Messages;
@@ -3740,6 +3767,44 @@ impl Navigator {
                         Input::new(&self.filter_input)
                             .small()
                             .prefix(IconName::Search),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .debug_selector(|| "retained-only".into())
+                    .child(
+                        Toggle::new("retained-only")
+                            .small()
+                            // The border shows a control also when it is off.
+                            .outline()
+                            // The check mark shows the state: the fill of the theme is faint.
+                            .gap_1()
+                            .when(self.retained_only, |t| {
+                                t.child(
+                                    div()
+                                        .debug_selector(|| "retained-only-check".into())
+                                        .child(Icon::new(IconName::Check).xsmall()),
+                                )
+                            })
+                            // The least centre has no room for the word in the Tree header (one
+                            // line). Then the mark of the rows is the label.
+                            .map(|t| {
+                                if compact && !messages {
+                                    t.child("R")
+                                } else {
+                                    t.label("Retained")
+                                }
+                            })
+                            .checked(self.retained_only)
+                            .tooltip(if messages {
+                                "Show only messages with the retain flag"
+                            } else {
+                                "Show only topics with a retained message"
+                            })
+                            .on_click(cx.listener(|v, on: &bool, _, cx| {
+                                v.set_retained_only(*on, cx);
+                            })),
                     ),
             )
             .when(!messages, |d| {
@@ -4552,10 +4617,38 @@ impl Navigator {
         .size_0()
     }
 
+    /// Ends the retained state of expired messages, and arms the timer for the next one. The same
+    /// deadline keeps the timer.
+    fn expire_retained(&mut self, cx: &mut Context<Self>) {
+        let now = SystemTime::now();
+        self.store.expire_retained(now);
+        match self.store.next_retained_expiry().filter(|_| self.visible) {
+            None => self.expiry = None,
+            Some(t) if self.expiry.as_ref().is_some_and(|(at, _)| *at == t) => {}
+            Some(t) => {
+                // At least 1 s, so many expiries give one draw each second at most.
+                let wait = t
+                    .duration_since(now)
+                    .unwrap_or_default()
+                    .max(Duration::from_secs(1));
+                let task = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update(cx, |v, cx| {
+                        v.expiry = None;
+                        cx.notify();
+                    })
+                    .ok();
+                });
+                self.expiry = Some((t, task));
+            }
+        }
+    }
+
     fn render_tree(&mut self, cx: &mut Context<Self>) -> AnyElement {
         // The one place that publishes the Tree: the rows change only here. A recency step runs
         // only if the gate is open (the allocation reserved its walk with the same gate).
         let work = self.store.has_work();
+        self.expire_retained(cx);
         let ok = self.step_ok();
         let walks = self.store.walks();
         let count = self.store.publish_step(ok).len();
@@ -4692,6 +4785,25 @@ impl Navigator {
                                     .font_family(theme.mono_font_family.clone())
                                     .child(display_safe(n.name).into_owned()),
                             )
+                            .when(n.retained, |d| {
+                                // The same mark as in the Messages view.
+                                d.child(
+                                    div()
+                                        .id(("retained", node_key(id)))
+                                        .debug_selector(move || {
+                                            format!("tree-retained-{}", node_key(id))
+                                        })
+                                        .flex_none()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted)
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("The broker keeps a retained message for this topic. The value here is the latest message.")
+                                                .build(window, cx)
+                                        })
+                                        .child("R"),
+                                )
+                            })
                             .when(n.subtree_topics > 0, |d| {
                                 d.child(
                                     div()
@@ -5145,6 +5257,13 @@ impl Render for Navigator {
             cx.defer_in(window, |v, window, cx| v.reset_panes(window, cx));
         }
         let limits = self.pane_limits(window);
+        let right = match (show_details, self.expanded) {
+            (false, _) => px(0.),
+            (true, false) => limits.right.0,
+            (true, true) => self.expanded_width(window, &limits),
+        };
+        let centre = window.viewport_size().width - limits.left.0 - right;
+        let compact = centre < ui(HEADER_WIDE).to_pixels(window.rem_size());
         let theme = cx.theme();
         v_flex()
             .size_full()
@@ -5195,7 +5314,7 @@ impl Render for Navigator {
                                         .min_w_0()
                                         .h_full()
                                         .debug_selector(|| "centre-pane".into())
-                                        .child(self.render_header(cx))
+                                        .child(self.render_header(compact, cx))
                                         .children(chips)
                                         .child(self.render_list_area(cx))
                                         .child(self.render_composer(window, cx)),

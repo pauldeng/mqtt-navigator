@@ -597,6 +597,7 @@ impl Navigator {
             disconnecting: self.status.state == ConnState::Disconnecting,
             messages_view: self.view == View::Messages,
             filters_active: self.filters_active(),
+            retained_only: self.retained_only,
             paused: self.store.is_paused(),
             can_clear: self.can_clear(),
             follow: self.follow.on,

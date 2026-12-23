@@ -234,7 +234,8 @@ The centre pane has two views. Switch with **Messages | Tree**, `Ctrl/Cmd+1` or 
 
 ### Tree
 
-- The tree shows new topics at the top. Use the **Sort** button after the filter to change the order (see below). Each row shows the topic name, "N topics" when topics with messages are below it (not on a leaf), a preview of the latest payload and the number of messages of the topic and all its subtopics. The tree has no activity dot and no retained marker. The Messages list shows the retained mark (R).
+- The tree shows new topics at the top. Use the **Sort** button after the filter to change the order (see below). Each row shows the topic name, "N topics" when topics with messages are below it (not on a leaf), a preview of the latest payload and the number of messages of the topic and all its subtopics. The tree has no activity dot.
+- **R** after the topic name shows that the broker keeps a retained message for this exact topic. A parent level has no mark for the topics below it. The mark goes when the message is cleared or expires.
 - The tree is the first view. It shows the first topic level. All topics below are collapsed.
 - Click a row to select it. In a wide window, the click also opens the details pane. In a narrow window, a click on a topic without subtopics opens the details sheet. For a topic with subtopics, select the topic and press Enter to open the details sheet. In a wide window, Enter opens the pane again after you close it.
 - Click the arrow at the left of a topic with subtopics to expand or collapse it. You can also double-click the row. Both presses must be on the same row. When the pane is closed, a double click at the far right of the row can only open the pane. Then use the arrow or the keys.
@@ -252,8 +253,11 @@ The filter field is in the centre header (`Ctrl/Cmd+F`). Its hint says what it s
 | Text | Topic, or text in the first 1 KiB of the payload. The match ignores case. | Topic path. The match ignores case. Matches keep their parents. |
 | Show only | Messages whose topic matches that subscription | Topics that match that subscription |
 | All, Received, Sent | Yes | Not shown |
+| Retained (the toggle after the filter) | Messages with the retain flag | Topics with a retained message at the broker, with their parents |
 
 Each active Show only or direction filter is a tag under the header. Its **×** button clears it. **Clear filters** in the command palette removes all filters, including the text. `Esc` in the filter field clears the text.
+
+**To find the retained messages of a broker**, subscribe to `#` and select **Retained** in the Tree header. In a narrow pane the toggle shows **R**. The command palette has the same filter ("Show retained only"). The broker sends its retained messages when you subscribe. The app cannot show a retained message that the broker does not send: `#` does not include the `$` topics, your user must have the right to read the topic, and the Retain Handling "Never" stops them. The app does not save this filter.
 
 ### Pause and Follow
 
@@ -271,7 +275,7 @@ These stay: the connection, the subscriptions, the filters, **Pause** (a paused 
 
 The button is off when there is nothing to clear.
 
-Limit: the app learns which topics have a retained message from the messages that the broker sends. **Clear** removes this knowledge with the topics. It keeps the records of your own retained publishes. **Clear retained…** shows for a topic again when the broker sends its retained message again. The broker keeps its retained messages. **Clear** does not change them.
+Limit: the app learns which topics have a retained message from the messages that the broker sends and from your own retained publishes. If another client clears a retained message, the broker sends the empty message without the retain flag (unless Retain As Published is on). The app then keeps the **R** mark until you clear the messages and subscribe again. **Clear** removes this knowledge with the topics. **Clear retained…** shows for a topic again when the broker sends its retained message again. The broker keeps its retained messages. **Clear** does not change them.
 
 ### Details pane
 
@@ -312,6 +316,7 @@ The composer stays open after Publish. To close it, select **✕** at the end of
 The result shows below the payload and, if it is not routine, in the list row. A long result uses a maximum of three lines. A short result is: "Sending…", "Sent" (QoS 0), "Acknowledged" (QoS 1), or "Rejected: <ReasonName>", for example "Rejected: NotAuthorized". If the broker sent a reason string, the text is "Rejected: <ReasonName>: <reason string>". The app shows no hex code. A message can also end with "No acknowledgement after 10 s." or "Unknown: the connection closed before the result." (a closed connection does not show whether the broker got the message) The app checks the message before it sends it. An error then shows under the composer, for example "Connect to a broker first." When you are not connected, Publish is off. The 10 s timeout also ends the session (see [Troubleshooting](#other-connection-problems)).
 
 - **Text, Hex or JSON:** the switch is always visible. A Hex payload sends exact bytes. Write the bytes as hex digits. Spaces are ignored.
+- **Clear a retained message:** turn **Retain** on, leave the payload empty and select **Publish**. The composer then says "The payload is empty. Publish clears the retained message of this topic."
 - **JSON** sends the same bytes as Text. The composer checks the payload: valid JSON gets syntax colours. Invalid JSON shows a warning under the payload, for example "The payload is not valid JSON: … Publish still sends it as is." You can still publish it. Text and JSON keep the same text when you switch between them.
 - The **⋯** menu of the composer has: **Beautify JSON**, **Minify JSON**, **Convert to Base64**, **Convert to Base64URL**, **Schedule…**, **History…** and **Properties** (MQTT 5).
 - **Beautify JSON** indents the JSON payload. **Minify JSON** removes all spaces and line breaks outside strings. Both keep the key order. They work up to 1 MiB, in Text and JSON mode.

@@ -284,6 +284,8 @@ pub(super) struct ComposerPane {
     format_task: Option<Task<()>>,
     /// JSON mode: why the payload is not valid JSON. A warning only: Publish still works.
     json_warning: Option<String>,
+    /// The last draw showed the hint of `clears_retained`.
+    clear_hint: bool,
     /// JSON mode: the payload is valid and has JSON highlighting.
     json_lang: bool,
     json_task: Option<Task<()>>,
@@ -340,6 +342,9 @@ impl ComposerPane {
             if matches!(ev, InputEvent::Change) {
                 v.model.edited();
                 v.check_json(cx);
+                if v.clear_hint != v.clears_retained(cx) {
+                    cx.notify();
+                }
             }
         }));
         let std_spots: [Spot; 5] = std::array::from_fn(|_| Spot::new(cx));
@@ -412,6 +417,7 @@ impl ComposerPane {
             error: None,
             format_task: None,
             json_warning: None,
+            clear_hint: false,
             json_lang: false,
             json_task: None,
             _subs: subs,
@@ -1186,6 +1192,18 @@ impl ComposerPane {
         cx.notify();
     }
 
+    /// Publish would delete the retained message of the topic: Retain is on and the payload has no
+    /// bytes. The composer says so under the payload, and Publish still sends it.
+    fn clears_retained(&self, cx: &App) -> bool {
+        let payload = self.payload.read(cx);
+        self.retain
+            && match self.mode {
+                PayloadMode::Hex => payload.value().trim().is_empty(),
+                // The length comes from the editor without a copy of the text.
+                PayloadMode::Text | PayloadMode::Json => payload.text().len() == 0,
+            }
+    }
+
     /// The payload has bytes to convert: it is not empty, it is within the Convert limit, and Hex
     /// text is valid.
     pub(super) fn can_convert(&self, cx: &App) -> bool {
@@ -1386,7 +1404,8 @@ impl ComposerPane {
         // The last result, the error or the JSON warning, under the payload. Show long results on a maximum of three lines.
         let line = if let Some(e) = self.error.clone() {
             div().text_xs().text_color(theme.danger).child(e)
-        } else if let Some(w) = self.json_warning.clone() {
+        } else if let Some(w) = self.json_warning.clone().filter(|_| !self.clear_hint) {
+            // An empty payload that clears a retained message is right: only the hint shows.
             div()
                 .debug_selector(|| "json-warning".into())
                 .text_xs()
@@ -1398,6 +1417,30 @@ impl ComposerPane {
                 .text_color(muted)
                 .child(result_line(connected, result))
         };
+
+        // A line of its own: the result of a clear ("Acknowledged") stays in view.
+        self.clear_hint = self.clears_retained(cx);
+        let clear_hint = self.clear_hint.then(|| {
+            // The warning colour is hard to read as small text on a light background.
+            h_flex()
+                .debug_selector(|| "clear-hint".into())
+                .flex_none()
+                .gap_1()
+                .text_xs()
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .xsmall()
+                        .text_color(theme.warning),
+                )
+                // The text wraps in a narrow pane.
+                .child(
+                    div()
+                        .debug_selector(|| "clear-hint-text".into())
+                        .flex_1()
+                        .min_w_0()
+                        .child("The payload is empty. Publish clears the retained message of this topic."),
+                )
+        });
 
         let mode_ix = match self.mode {
             PayloadMode::Text => 0,
@@ -1514,6 +1557,7 @@ impl ComposerPane {
                         .small(),
                 ),
             )
+            .children(clear_hint)
             // Show long results on a maximum of three lines: the action row stays in view.
             .child(line.flex_none().line_clamp(3).text_ellipsis())
             .when(v5 && props_open, |d| {
