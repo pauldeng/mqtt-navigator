@@ -14,13 +14,13 @@ This is the CI tier. For the local tier, start all brokers and add the ignored t
 tests/broker/up.sh && cargo test --workspace -F navigator-core/broker-tests,navigator-app/broker-tests -- --include-ignored --skip soak_with_broker_restarts --skip ten_thousand_messages_per_second_through_net_and_store --skip long_run_two_million_messages && tests/broker/down.sh
 ```
 
-The GUI tests (`crates/navigator-app/src/ui/gui_round_trip.rs`) need only Mosquitto, on ports 18830, 18831 (wrong password), 18836 (expired certificate) and 18860 (`up.sh mosquitto` starts them all). The basic test clicks Connect, subscribes to `hello/world`, publishes a random text with the composer and waits for the Received row:
+The GUI tests (`crates/navigator-app/src/ui/gui_round_trip.rs`) need only Mosquitto, on ports 18830, 18831 (password), 18832 (TLS), 18836 (expired certificate) and 18860 (`up.sh mosquitto` starts them all). The basic test clicks Connect, subscribes to `hello/world`, publishes a random text with the composer and waits for the Received row:
 
 ```bash
 tests/broker/up.sh mosquitto && cargo test -p navigator-app --features broker-tests gui_round_trip && tests/broker/down.sh
 ```
 
-`up.sh` takes service names (`mosquitto`, `emqx`, `hivemq`). With no name, it starts all three. CI starts Mosquitto only (`up.sh mosquitto`) and runs the CI tier. The EMQX and HiveMQ tests of `broker_compat` are `#[ignore]` (local tier). Run them with all brokers up: `cargo test -p navigator-core --features broker-tests --test broker_compat -- --include-ignored`. The weekly workflow `local-tier.yml` does this too. `mosquitto` starts two Mosquitto services: the main one and `mosquitto-limits`.
+`up.sh` takes service names (`mosquitto`, `emqx`, `hivemq`). With no name, it starts all three. CI starts Mosquitto only (`up.sh mosquitto`) and runs the CI tier. The EMQX and HiveMQ tests of `broker_compat` are `#[ignore]` (local tier), and so are the Mosquitto restart and retained-message tests of that file. Run them with all brokers up: `cargo test -p navigator-core --features broker-tests --test broker_compat -- --include-ignored`. The weekly workflow `local-tier.yml` does this too. `mosquitto` starts two Mosquitto services: the main one and `mosquitto-limits`.
 
 The soak test runs on a local machine only, not in CI. It runs 1 h by default (`SOAK_SECS`, `SOAK_RATE`). It restarts the broker 6 times:
 

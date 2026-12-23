@@ -2,7 +2,8 @@
 //! Each broker runs the same tests (anonymous TCP and WebSocket): connect, subscribe, a QoS 0 and
 //! QoS 1 round trip with MQTT 5 user properties and a content type, retained delivery and clear,
 //! a persistent session, and a broker restart. A probe test prints the CONNACK limits.
-//! CI runs the Mosquitto tests. The EMQX and HiveMQ tests are `#[ignore]` (local tier).
+//! CI runs the Mosquitto tests, but not the restart test and the retained-message tests: they are in
+//! the local tier. The EMQX and HiveMQ tests are all `#[ignore]` (local tier).
 //!
 //! Run the Mosquitto tests: `tests/broker/up.sh mosquitto && cargo test -p navigator-core
 //! --features broker-tests --test broker_compat -- --nocapture && tests/broker/down.sh`.

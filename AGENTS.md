@@ -17,7 +17,7 @@ There are two test tiers. The CI tier is essential and fast. The local tier is c
 Broker tests need Docker. They run in parallel. See [tests/broker/README.md](tests/broker/README.md).
 
 ```bash
-# CI tier. The Linux job also runs clippy twice (with and without --all-features).
+# CI tier. The Linux job also runs clippy with --all-features.
 # Windows and macOS run `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` only.
 tests/broker/up.sh mosquitto   # the two Mosquitto services (18830-18838, 18860)
 cargo test --workspace -F navigator-core/broker-tests,navigator-app/broker-tests
@@ -106,6 +106,10 @@ Fuzz and soak tests run on a local machine only, not in CI. Run them before a re
 - Test against a real broker first (`tests/broker/`). Use the fake broker (`crates/navigator-core/tests/common/fake.rs`) only for faults that a real broker does not make. Do not write a second fake of a real broker.
 - Each test uses its own topics and client IDs, so the tests run in parallel. Use the `RwLock` of the file for a test that restarts a broker.
 - Tests may set short `NetLimits.timers`. Keep one test for each limit with the shipped value.
-- Two tiers. A test that takes more than about 5 s alone, needs a second broker (EMQX, HiveMQ), is a performance test, or repeats a transport or version twin of a case that CI runs, gets `#[ignore = "local tier: <reason>"]`. Keep one representative of each twin group in CI.
-- Shipped-value timer tests live in the local tier. Each one has a short `short()` counterpart in CI that isolates the same timer (the other timers are long).
+- Two tiers. A test that takes more than about 5 s alone, needs a second broker (EMQX, HiveMQ), is a performance test, injects a fault that rarely changes, checks a layout detail, or repeats a case that CI runs, is in the local tier.
+  - A test with a real broker gets `#[ignore = "local tier: <reason>"]`.
+  - A test with no broker gets `#[cfg_attr(feature = "broker-tests", ignore = "local tier: <reason>")]`. The Windows and macOS jobs have no broker, and they still run it.
+- The Linux job keeps six short `net_fake` cases: a missing PINGRESP, a stalled write, a silent CONNACK, a disconnect during a half frame, a too large frame and a black-hole dial. The other short `net_fake` cases run in the Windows and macOS jobs and in the local tier. Run the local tier on each ntex update.
+- Known gap: no window test drops the broker connection. `net_mosquitto` tests the reconnect at the net level.
+- Shipped-value timer tests live in the local tier. Each one has a short `short()` counterpart that isolates the same timer (the other timers are long). The counterpart runs in CI: on Linux, or on Windows and macOS only.
 - A new UI flow gets a `gui_round_trip` test that clicks (`click(cx, selector)`) and presses keys, with a real broker. It does not call methods of `Navigator`. Add a `debug_selector` to a control that has none.
