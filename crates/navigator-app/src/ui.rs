@@ -6159,6 +6159,29 @@ mod tests {
         assert!(!hint(&list(&["a/b", "$SYS/#"])));
     }
 
+    /// The state rules that the Follow window test cannot reach: a wheel event while Follow is off
+    /// or paused does not call `leave`, so the count and the pause rule are checked here.
+    #[test]
+    fn follow_state_rules() {
+        use super::{Follow, left_the_top};
+        let mut f = Follow::default();
+        assert!(f.leave(false) && !f.on);
+        assert!(
+            !f.leave(false),
+            "the second move does not start a new count"
+        );
+        assert!(!f.jump_visible(true), "while paused the button is off");
+        f.jump();
+        assert!(f.on && !f.jump_visible(false));
+        let mut on = Follow::default();
+        assert!(
+            !on.leave(true) && on.on,
+            "paused: a move does not change Follow"
+        );
+        assert!(!left_the_top(0.0) && !left_the_top(-0.2));
+        assert!(left_the_top(-1.0));
+    }
+
     #[test]
     fn a_profile_change_restarts_follow_and_its_counter_together() {
         use super::Follow;
