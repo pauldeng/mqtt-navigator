@@ -69,7 +69,7 @@ The window has one place for each job. A control shows when it can act. Rare act
   - The `⋯` button is a `DropdownMenu` (tooltip "Subscription actions"). It is in the Tab order. It holds: Show only (checked item), QoS 0 and QoS 1 (checked items), Options… (MQTT 5 only), Retry (when rejected) and Remove. A click on the button does not toggle Show only.
   - A QoS change sends a new SUBSCRIBE. It uses the same request tracking and send-failure handling as an options change.
   - The rows are `ListItem`s on a virtual list. Each subscription gets a colour from its row position. The colours repeat after 10 rows. A message takes the colour of the **first** subscription in the list that matches its topic.
-  - **Options** (MQTT 5 only; hidden for MQTT 3.1.1): the item opens a `Popover` with two `Switch`es (No Local, Retain As Published) and a `ToggleGroup` for Retain Handling (Always, If new, Never). A change sends a new SUBSCRIBE and the row shows "Subscribing…" again. The app refuses No Local on a shared filter (`$share/...`) with a text under the input. The options are saved with the subscription. The add input has no options: add the row, then set its options.
+  - **Options** (MQTT 5 only; hidden for MQTT 3.1.1): the item opens a `Dialog` with two `Switch`es (No Local, Retain As Published) and a `ToggleGroup` for Retain Handling (Always, If new, Never). A change sends a new SUBSCRIBE and the row shows "Subscribing…" again. The app refuses No Local on a shared filter (`$share/...`) with a text under the input. The options are saved with the subscription. The add input has no options: add the row, then set its options.
   - **Show only**: click a subscription, or choose Show only in its menu, to show only its messages. Do it again to show all. This changes the view only. It does not unsubscribe. Remove unsubscribes.
   - A new profile starts with the subscription `#`, so messages appear at once.
     - When you add a narrower filter while `#` exists, a hint asks "Remove # to receive only your filters?" with a **Remove #** button.
@@ -203,7 +203,7 @@ This table lists what the app uses now.
 | Settings menu | `Button::dropdown_menu` with a `PopupMenu`: Commands…, submenus (`PopupMenu::submenu`) Appearance, Theme, Row height and Memory budget with checked items, Reset the layout, About MQTT Navigator… |
 | About dialog | `window.open_dialog`, 420 px wide (`Dialog::w`). Header: the app icon (`img`, 64 px), name, version. No description line: the dialog fits the smallest window without scrolling. Links are `Button::link()`, so they are Tab stops (the `Link` component has no keyboard support). Rows for System, Graphics and Display scale. Footer: **Copy diagnostics** and **Close**. The focus starts on Close. A focused link has a border in the foreground colour (the theme ring is under 3:1). The body has the `DialogBody` key context: Tab moves, Enter activates, Esc closes. It shows nothing private. The adapter text is read once, on the first use of About or Copy diagnostics. |
 | Three panes | `h_resizable` with `resizable_panel().size(saved).size_range(..)`. The side panels are `.fixed()`. We save the widths in `on_resize`. |
-| Subscriptions list | `ListItem` rows (selected state = "Show only") in a `uniform_list`; a colour dot (`div` with a theme `chart_1`…`chart_5` colour); `Tag` (QoS 1); ghost `Button` with `dropdown_menu` and a `PopupMenu` (row actions); `Input` with `InputEvent::PressEnter` and a QoS `Select` as suffix; `Popover` with `Switch` and `ToggleGroup` for the options (MQTT 5) |
+| Subscriptions list | `ListItem` rows (selected state = "Show only") in a `uniform_list`; a colour dot (`div` with a theme `chart_1`…`chart_5` colour); `Tag` (QoS 1); ghost `Button` with `dropdown_menu` and a `PopupMenu` (row actions); `Input` with `InputEvent::PressEnter` and a QoS `Select` as suffix; `Dialog` with `Switch` and `ToggleGroup` for the options (MQTT 5) |
 | Messages / Tree switch | `TabBar::segmented()` |
 | Direction menu | `Button::dropdown_menu` with checked `PopupMenuItem`s |
 | Jump to newest (N) | `Button` over the top of the list |
@@ -301,7 +301,7 @@ Every view designs these states: empty, loading, error with a recovery action, d
 
 Rules, in this order:
 
-1. An open layer (menu, popover, dialog, sheet, palette) gets `Esc` first, and `Esc` closes it.
+1. An open layer (menu, popover, dialog, sheet, palette) gets `Esc` first, and `Esc` closes it. In the palette, `Esc` first clears the search text.
 2. The focused control keeps `Esc` when it has a use: the filter clears its text, and the payload editor keeps its keys.
 3. Else `Esc` closes the area that has the focus: the composer (the draft stays) or the details pane. The focus moves to the message list.
 4. App shortcuts always use a modifier key, so they do not take text input.
