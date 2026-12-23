@@ -1725,7 +1725,7 @@ fn the_paused_tree_header_fits_a_360_px_centre_and_the_rows_stay_when_the_pane_o
     assert!(cx.debug_bounds("retained-only-check").is_some());
     fits(cx);
     // The hint of the composer wraps in the narrow centre: no text is cut off.
-    cx.simulate_keystrokes("ctrl-shift-n");
+    cx.simulate_keystrokes("secondary-shift-n");
     draw_twice(cx);
     click(cx, "retain");
     draw_twice(cx);
