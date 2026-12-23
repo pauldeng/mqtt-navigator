@@ -2570,6 +2570,10 @@ fn settle(cx: &mut VisualTestContext) {
 /// size in that frame. (The walks up and down run one after the other in one test, each in its
 /// own window, with few rows: the draw cost grows with the square of the row count.)
 #[gpui_kit::test]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: layout and focus detail"
+)]
 fn tab_walks_through_rows_that_are_not_built_and_the_area_follows(cx: &mut TestAppContext) {
     walk_up(cx);
     walk_down(cx);
@@ -2818,6 +2822,10 @@ fn shift_tab_to_a_hidden_remove_button_scrolls_to_its_row(cx: &mut TestAppContex
 /// the composer must not both scroll. Coming from above, the row bottom is at the viewport
 /// bottom. Coming from below, the row top is at the viewport top.
 #[gpui_kit::test]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: layout and focus detail"
+)]
 fn tab_to_a_middle_row_scrolls_the_least(cx: &mut TestAppContext) {
     const ROWS: usize = WALK_ROWS;
     let (mut cx, nav) = composer_with_user_rows(cx, ROWS);
@@ -3191,6 +3199,10 @@ fn escape_in_a_menu_returns_the_focus_to_its_button(
 /// stays in view through the resizes, and when a result line that wraps takes room from the
 /// Properties area.
 #[gpui_kit::test]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: layout and focus detail"
+)]
 fn the_composer_stacks_its_property_rows_from_its_own_width_and_keeps_the_focused_row_in_view(
     cx: &mut TestAppContext,
 ) {
@@ -5216,6 +5228,7 @@ fn the_fade_timer_replaces_keeps_and_drops_its_task(cx: &mut TestAppContext) {
 /// and not after Clear. The colour of a selected row has the contrast that the theme rule needs.
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
+#[ignore = "local tier: waits real seconds for the timers of the tree"]
 fn fresh_topics_turn_on_with_a_message_and_fade_with_one_timer(cx: &mut TestAppContext) {
     use std::cell::Cell;
     use std::rc::Rc;
@@ -5744,6 +5757,10 @@ fn a_new_topic_above_the_viewport_keeps_the_visible_rows_and_at_the_top_it_shows
 
 /// The same with a row height that is not a whole pixel (29.75 px).
 #[gpui_kit::test]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: layout and focus detail"
+)]
 fn the_tree_anchor_holds_with_a_fractional_row_height(cx: &mut TestAppContext) {
     scroll_anchor_checks(cx, 17.);
 }
@@ -6070,6 +6087,7 @@ fn reordered(
 /// the hold ends, the held step runs with no more traffic.
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
+#[ignore = "local tier: waits real seconds for the timers of the tree"]
 fn a_recency_step_waits_for_its_interval_and_for_every_hold(app: &mut TestAppContext) {
     use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
     let (mut cx, nav, root) = recency_tree(app, 1000);
@@ -6252,6 +6270,7 @@ fn instant_reorders_at_most_four_times_a_second(app: &mut TestAppContext) {
 /// opens runs the overdue step at once.
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
+#[ignore = "local tier: waits real seconds for the timers of the tree"]
 fn the_step_timer_runs_only_for_a_step_that_waits(app: &mut TestAppContext) {
     use navigator_core::store::TreeSort;
     use std::cell::Cell;
@@ -6403,6 +6422,7 @@ fn published(cx: &mut VisualTestContext, nav: &Entity<Navigator>, root: &str) ->
 /// deadline extends the hold. A step that has no timer when an input comes gets one.
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
+#[ignore = "local tier: waits real seconds for the timers of the tree"]
 fn a_held_dirty_tree_is_quiet_and_the_trailing_step_comes_from_app_frames(
     app: &mut TestAppContext,
 ) {

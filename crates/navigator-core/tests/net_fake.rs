@@ -282,6 +282,10 @@ async fn v5_tcp_stalled_write_ends_with_the_short_write_timeout() {
 /// The operation timeout alone, short: the write timeout is 10 s, so only the operation timeout
 /// (2 s) can end the attempt. This is the CI counterpart of the case with the real value.
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn v5_tcp_stalled_write_ends_with_the_short_operation_timeout() {
     let timers = Timers {
         write: Duration::from_secs(10),
@@ -295,6 +299,10 @@ async fn v5_tcp_stalled_write_ends_with_the_short_operation_timeout() {
 // the data through other layers (the TLS record buffer, the WebSocket frame sink), so the blocked
 // write must end there too. v3 and v5 differ in the codec (`wire.rs`, v3 and v5 sinks).
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn v3_tls_stalled_write() {
     stalled_write(Transport::Tls, Protocol::V311, 0, short()).await;
 }
@@ -314,6 +322,10 @@ async fn v3_wss_stalled_write() {
 /// With keep alive 2 s the PINGREQ sits behind the blocked data (the keep-alive timer and the
 /// write timeout meet; the same ends are right).
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn v5_stalled_write_with_keep_alive_2_s() {
     stalled_write(Transport::Tcp, Protocol::V5, 2, short()).await;
 }
@@ -514,7 +526,7 @@ async fn missing_pingresp_full(t: Transport, v: Protocol, keep_alive: u16, publi
 
 // The close of WS and WSS waits up to 1 s for the peer (`wire.rs`, WebSocket sink), so each
 // transport needs its own run; the versions differ in the keep-alive path of the two codecs.
-wires!(missing_pingresp: v5_tcp Tcp V5, v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
+wires!(missing_pingresp: v5_tcp Tcp V5, #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
 
 /// REAL VALUES of the keep alive: 60 s (v5) and 70 s (v3; 70 s is in the 8 s timer step range and
 /// checks the rounding). The plan bound 2 x keep alive x 1.125 + 1 s is 136 s and 158.5 s. These
@@ -531,6 +543,10 @@ macro_rules! long_keep_alive {
 
 /// Publishes do not hide a dead peer (the keep-alive timer sees only what the broker sends).
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn v5_missing_pingresp_with_publishes() {
     missing_pingresp_full(Transport::Tcp, Protocol::V5, 2, true).await;
 }
@@ -575,7 +591,7 @@ async fn half_frame(t: Transport, v: Protocol, first: Vec<u8>, timers: Timers) {
 async fn half_fixed_header(t: Transport, v: Protocol) {
     half_frame(t, v, vec![0x30, 0x80], short()).await;
 }
-wires!(half_fixed_header: v5_tcp Tcp V5, v3_tls Tls V311);
+wires!(half_fixed_header: #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v5_tcp Tcp V5, #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v3_tls Tls V311);
 
 /// A PUBLISH of 1000 bytes: the header and 10 bytes (topic "t/a" and 5 payload bytes). MQTT 5
 /// adds an empty property length (0x00) before the payload.
@@ -603,6 +619,10 @@ async fn v5_tcp_half_payload_with_the_real_frame_check() {
 
 /// The v3 payload has no property length: its own decoder path (`ntex-mqtt` v3 codec).
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn v3_tls_half_payload() {
     half_frame(
         Transport::Tls,
@@ -644,7 +664,7 @@ async fn half_binary_frame(t: Transport, v: Protocol) {
     net.disconnect();
     net.shutdown().await;
 }
-wires!(half_binary_frame: #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, v3_wss Wss V311);
+wires!(half_binary_frame: #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v3_wss Wss V311);
 
 /// A payload that arrives at more than 256 bytes in each check and never completes ends at the
 /// cap of the frame read rate (plan, same table row: at most (cap / check) x (check + 1) + 2 s).
@@ -704,6 +724,10 @@ async fn v5_tcp_trickle_with_the_real_cap() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn v3_tls_trickle() {
     trickle(Transport::Tls, Protocol::V311, short()).await;
 }
@@ -759,7 +783,7 @@ async fn ack_wait_cancelled_by_close(t: Transport, v: Protocol) {
     }
     net.shutdown().await;
 }
-wires!(ack_wait_cancelled_by_close: v5_tcp Tcp V5, v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
+wires!(ack_wait_cancelled_by_close: #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v5_tcp Tcp V5, #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
 
 /// REAL VALUE of the WebSocket upgrade timeout (5 s). A server that finishes the TLS handshake and
 /// never answers the WebSocket upgrade: ntex ends the upgrade after 5 s, a temporary timeout (plan,
@@ -774,6 +798,10 @@ async fn v5_wss_stalled_upgrade_is_a_temporary_timeout_with_the_real_timer() {
 /// The CI counterpart: the upgrade timeout is 2 s and the connect deadline is 6 s, so only the
 /// upgrade timer can end the attempt, in at most 4 s.
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn v5_wss_stalled_upgrade_is_a_temporary_timeout_with_the_short_timer() {
     let timers = Timers {
         connect: Duration::from_secs(6),
@@ -831,6 +859,10 @@ const CLIENT_CERT_TEXT: &str =
 /// vendored OpenSSL. With the client certificate the connect works; without it the attempt fails
 /// with the client-certificate text.
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: broker_matrix tests mTLS over WSS"
+)]
 async fn v5_mtls_over_wss() {
     let (t, v) = (Transport::Wss, Protocol::V5);
     let f = Fake::start(
@@ -900,7 +932,7 @@ async fn missing_cert_with_reset(t: Transport, v: Protocol) {
 }
 
 // TLS and WSS once each: the reset reaches the TLS set-up of both (`wire.rs`, `SETUP_CLOSE_TEXT`).
-wires!(missing_cert_with_reset: v5_tls Tls V5, v3_wss Wss V311);
+wires!(missing_cert_with_reset: #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v5_tls Tls V5, #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v3_wss Wss V311);
 
 /// A disconnect while a half frame waits is prompt: `Disconnected` in at most 3 s (graceful close,
 /// at most 2 s, then `force_close()`), and the attempt did not fail (plan, "Disconnect and stop are
@@ -958,7 +990,7 @@ async fn disconnect_while_a_half_frame_waits(t: Transport, v: Protocol) {
     assert!(!failed, "the attempt failed before it was disconnected");
     net.shutdown().await;
 }
-wires!(disconnect_while_a_half_frame_waits: v5_tcp Tcp V5, v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
+wires!(disconnect_while_a_half_frame_waits: v5_tcp Tcp V5, #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
 
 /// A PUBLISH whose Remaining Length is 2 MiB, with a 1 MiB limit: the connection ends at the fixed
 /// header, at once, before the payload arrives (plan, "Bounded memory"). The text is the size
@@ -1011,7 +1043,7 @@ async fn big_header(t: Transport, v: Protocol) {
     net.disconnect();
     net.shutdown().await;
 }
-wires!(big_header: v5_tcp Tcp V5, v3_tls Tls V311);
+wires!(big_header: v5_tcp Tcp V5, #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v3_tls Tls V311);
 
 /// WS and WSS framing. A packet in three frames (binary, continuation, continuation) is
 /// delivered. A Ping gets one Pong with the same payload; an unsolicited Pong is ignored. A Text
@@ -1087,7 +1119,7 @@ async fn websocket_frames(t: Transport, v: Protocol) {
     net.disconnect();
     net.shutdown().await;
 }
-wires!(websocket_frames: v5_ws Ws V5, v3_wss Wss V311);
+wires!(websocket_frames: #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v5_ws Ws V5, #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v3_wss Wss V311);
 
 /// Silent CONNACK: the broker reads CONNECT and never answers. Our connect deadline ends it in at
 /// most deadline + 1 s (plan, row "One deadline"), with the text for a late CONNACK, as a
@@ -1124,6 +1156,10 @@ async fn silent_connack(t: Transport, v: Protocol, timers: Timers) {
 
 /// Short connect deadline (the real value is `a_black_hole_dial_ends_with_the_real_connect_deadline`).
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn v5_tcp_silent_connack() {
     silent_connack(Transport::Tcp, Protocol::V5, short()).await;
 }
@@ -1183,6 +1219,10 @@ async fn v5_tls_stalled_handshake_with_the_real_timer() {
 /// connect deadline is 5 s, above the bound of the handshake timer (3 s), so only the handshake
 /// timer can end the attempt in time.
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn v3_wss_stalled_handshake() {
     let timers = Timers {
         connect: Duration::from_secs(5),
@@ -1288,6 +1328,10 @@ mod black_hole {
 /// (`broker_matrix::v5_server_keep_alive_5_s_is_followed`). The profile asks 1 s, so a client
 /// that ignored the broker would ping within 1.2 s.
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn v5_server_keep_alive_0_sends_no_ping() {
     let pings = Arc::new(Mutex::new(0usize));
     let seen = pings.clone();
@@ -1326,6 +1370,10 @@ async fn v5_server_keep_alive_0_sends_no_ping() {
 /// announces a Maximum Packet Size (2 000 000 bytes by default; the minimum for `max_packet_size`
 /// is 20), so Mosquitto cannot answer without one.
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn a_v5_publish_over_the_local_limit_is_sent_when_the_broker_announces_none() {
     let limit = NetLimits::default().max_packet;
     let (tx, rx) = mpsc::channel::<usize>();
@@ -1460,13 +1508,17 @@ async fn disconnect_during_a_blocked_write(t: Transport, v: Protocol) {
     );
     net.shutdown().await;
 }
-wires!(disconnect_during_a_blocked_write: v5_tcp Tcp V5, v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
+wires!(disconnect_during_a_blocked_write: #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v5_tcp Tcp V5, #[cfg_attr(feature = "broker-tests", ignore = "local tier: fault injection, run it on each ntex update")] v3_tls Tls V311, #[ignore = "local tier: twin of a case that CI runs on another transport"] v5_ws Ws V5, #[ignore = "local tier: twin of a case that CI runs on another transport"] v3_wss Wss V311);
 
 /// MQTT 5, Receive Maximum 2 in the CONNACK: 1000 QoS 1 publishes go out with at most 2 unanswered
 /// at any time, and the results come in the order of the sends (plan, row "Bounded outgoing").
 /// The fake counts the PUBLISH packets that it has read and not yet answered. The RSS part of the
 /// plan row is not measured here.
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn a_thousand_publishes_at_receive_maximum_2_keep_to_two_in_flight() {
     const COUNT: u64 = 1000;
     let max_in_flight = Arc::new(Mutex::new(0usize));
@@ -1603,6 +1655,10 @@ async fn invalid_topic_alias(topic: &'static str, alias: u16) -> (Status, Vec<St
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    feature = "broker-tests",
+    ignore = "local tier: fault injection, run it on each ntex update"
+)]
 async fn a_v5_publish_with_an_invalid_topic_alias_is_not_delivered() {
     for (name, topic, alias) in [
         ("alias 0", "a/zero", 0u16),

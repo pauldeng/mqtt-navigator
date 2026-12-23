@@ -7011,11 +7011,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "broker-tests", ignore = "local tier: long run")]
     fn long_run_with_ever_new_topics() {
         long_run(200_000, 100_000, false);
     }
 
     #[test]
+    #[cfg_attr(feature = "broker-tests", ignore = "local tier: long run")]
     fn long_run_with_a_tree_filter() {
         long_run(100_000, 50_000, true);
     }
