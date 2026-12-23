@@ -613,7 +613,7 @@ impl Navigator {
             .w(ui(DIALOG_W).to_pixels(window.rem_size()))
             // The top stays where it is when the content grows.
             .margin_top(ui(DIALOG_TOP).to_pixels(window.rem_size()))
-            // Confirm can only come from the ✕ of the header (the body has `DialogBody`): it
+            // Confirm can only come from the ✕ of the header (see `dialog_body`): it
             // closes the dialog and never submits. Start and the inputs call `submit` themselves.
             .on_ok(|_, _, _| true)
             .child(dialog.clone())
@@ -1701,9 +1701,8 @@ impl Render for ScheduleDialog {
             }))
             .child("Every")
             .child("Cron");
-        v_flex()
+        super::dialog_body(v_flex())
             // Enter submits from an input only, on its `PressEnter` (see `init` in ui.rs).
-            .key_context(super::DIALOG_BODY)
             .gap_3()
             .child(
                 div()
@@ -1783,8 +1782,7 @@ impl Render for ScheduleFooter {
         };
         let dialog = self.dialog.clone();
         let danger = cx.theme().danger;
-        v_flex()
-            .key_context(super::DIALOG_BODY)
+        super::dialog_body(v_flex())
             .gap_2()
             .children(problem.map(|p| div().text_xs().text_color(danger).child(p)))
             .child(

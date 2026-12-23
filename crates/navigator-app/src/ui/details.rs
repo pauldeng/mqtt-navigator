@@ -1321,8 +1321,7 @@ impl Navigator {
                         .child("The broker stops keeping a message for this topic."),
                 )
                 .footer(
-                    h_flex()
-                        .key_context(super::DIALOG_BODY)
+                    super::dialog_body(h_flex())
                         .gap_2()
                         .justify_end()
                         .child(

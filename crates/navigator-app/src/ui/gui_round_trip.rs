@@ -1837,7 +1837,7 @@ fn switch_connection_leaves_the_focus_on_the_menu_button(cx: &mut TestAppContext
     cx.run_until_parked();
     draw_twice(cx);
     assert!(cx.update(|w, cx| w.has_active_dialog(cx)), "no question");
-    cx.simulate_keystrokes("enter");
+    confirm_question(cx);
     for _ in 0..6 {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
@@ -3045,7 +3045,7 @@ fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_butto
         cx.simulate_input("x");
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
-        cx.simulate_keystrokes("enter");
+        confirm_question(cx);
         cx.executor().advance_clock(Duration::from_millis(600));
         cx.run_until_parked();
         let handle = nav.read_with(cx, |v, _| v.menu_focus.clone());
@@ -3075,7 +3075,7 @@ fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_butto
         cx.update(|w, cx| w.has_active_dialog(cx)),
         "no Discard question"
     );
-    cx.simulate_keystrokes("enter");
+    confirm_question(cx);
     settle_dialog(cx);
     let name = sheet.read_with(cx, |s, cx| s.focus_target(cx));
     let root = nav.read_with(cx, |v, _| v.root_focus.clone());
@@ -3096,7 +3096,7 @@ fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_butto
     click(cx, "sheet-delete");
     cx.run_until_parked();
     draw_twice(cx);
-    cx.simulate_keystrokes("enter");
+    confirm_question(cx);
     // A Tab while the closed question has not given the focus back yet starts from nothing, and
     // can go to a control of the window behind the sheet. The focus must go to the sheet at
     // once (no wait for the restore), so that Escape right after still closes the sheet.
@@ -3385,7 +3385,7 @@ fn enter_in_history_closes_it_at_once(cx: &mut VisualTestContext, nav: &Entity<N
         cx.update(|w, cx| w.has_active_dialog(cx)),
         "History is closed"
     );
-    cx.simulate_keystrokes("enter");
+    press(cx, "enter");
     // No clock advance: the close must not wait for the exit time.
     cx.run_until_parked();
     assert!(
@@ -4113,15 +4113,23 @@ fn clear_drops_what_came_before_it_and_keeps_the_rest(cx: &mut TestAppContext) {
         "the tick {fresh} is not the receive tick ({sent}..={queued})"
     );
 
-    // The button asks first. Cancel keeps the rows, and Enter chooses Clear.
+    // The button asks first. Escape keeps the rows, and also Enter: the focus is on Cancel.
+    for key in ["escape", "enter"] {
+        click(cx, "clear-messages");
+        cx.run_until_parked();
+        draw_twice(cx);
+        press(cx, key);
+        settle_dialog(cx);
+        assert!(
+            cx.debug_bounds("clear-messages").is_some()
+                && !cx.update(gpui_kit::component::WindowExt::has_active_dialog),
+            "{key} did not close the question"
+        );
+        assert!(nav.read_with(cx, |v, _| v.can_clear()), "{key} cleared");
+    }
     click(cx, "clear-messages");
     cx.run_until_parked();
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert!(nav.read_with(cx, |v, _| v.can_clear()));
-    click(cx, "clear-messages");
-    cx.run_until_parked();
-    cx.simulate_keystrokes("enter");
+    confirm_question(cx);
     wait(cx, "Clear", |cx| nav.read_with(cx, |v, _| !v.can_clear()));
 }
 
@@ -4400,7 +4408,8 @@ fn the_schedule_dialog_starts_a_job_that_shows_as_a_row_and_remove_all_ends_it(
     cx.simulate_input("Schedule: Remove all");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    cx.simulate_keystrokes("enter");
+    draw_twice(cx);
+    confirm_question(cx);
     cx.run_until_parked();
     draw_twice(cx);
     nav.read_with(cx, |v, _| {
@@ -4746,6 +4755,15 @@ fn the_details_sheet_keeps_a_live_focus_when_the_history_has_no_list(
     );
 }
 
+/// Answers a question dialog with its verb (Clear, Delete, Discard). The focus is on Cancel, and
+/// Enter does what the focused button does.
+fn confirm_question(cx: &mut VisualTestContext) {
+    // A palette or a menu that opened the question must close first.
+    settle_dialog(cx);
+    cx.simulate_keystrokes("tab");
+    press(cx, "enter");
+}
+
 /// Time for a closing dialog to leave and to give the focus back, with a draw in each step.
 fn settle_dialog(cx: &mut VisualTestContext) {
     for _ in 0..8 {
@@ -4985,12 +5003,12 @@ fn a_confirm_dialog_gives_the_focus_back_to_the_list(
     draw_twice(cx);
     let list = nav.read_with(cx, |v, _| v.list_focus.clone());
     cx.update(|w, cx| list.focus(w, cx));
-    // Clear asks first. Enter chooses it, and the app redraws while the dialog leaves.
+    // Clear asks first. Tab and Enter choose it, and the app redraws while the dialog leaves.
     click(cx, "clear-messages");
     cx.run_until_parked();
     draw_twice(cx);
     assert!(cx.update(|w, cx| w.has_active_dialog(cx)), "no dialog");
-    cx.simulate_keystrokes("enter");
+    confirm_question(cx);
     for _ in 0..6 {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
@@ -5029,7 +5047,9 @@ fn back_to_back_confirm_dialogs_give_the_focus_back_to_the_list(
             cx.executor().advance_clock(Duration::from_millis(170));
             cx.run_until_parked();
         }
-        cx.simulate_keystrokes("enter");
+        // Not `confirm_question`: its wait would change the times of this test.
+        cx.simulate_keystrokes("tab");
+        press(cx, "enter");
         // The app redraws while the dialog leaves, then the second dialog opens 100 ms later.
         nav.update(cx, |_, cx| cx.notify());
         cx.update(|w, cx| w.draw(cx).clear(cx));
@@ -5048,6 +5068,10 @@ fn back_to_back_confirm_dialogs_give_the_focus_back_to_the_list(
         cx.update(|w, _| list.is_focused(w)),
         "the list has no focus after the second dialog"
     );
+    assert!(
+        !cx.update(|w, cx| w.has_active_dialog(cx)) && !nav.read_with(cx, |v, _| v.can_clear()),
+        "Enter did not choose Clear"
+    );
 }
 
 /// The command palette runs "Messages: Clear…". The question gives the focus back to the list
@@ -5062,14 +5086,14 @@ fn clear_from_the_palette_gives_the_focus_back_to_the_list(
     let list = nav.read_with(cx, |v, _| v.list_focus.clone());
     cx.update(|w, cx| list.focus(w, cx));
     cx.simulate_keystrokes("secondary-k");
-    cx.run_until_parked();
-    draw_twice(cx);
+    // The palette opens fully before a person can choose an entry.
+    settle_dialog(cx);
     cx.simulate_input("Messages: Clear");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     draw_twice(cx);
     assert!(cx.update(|w, cx| w.has_active_dialog(cx)), "no question");
-    cx.simulate_keystrokes("enter");
+    confirm_question(cx);
     for _ in 0..8 {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
@@ -6893,7 +6917,7 @@ fn a_profile_switch_stops_the_old_logs_before_it_opens_the_new_ones(cx: &mut Tes
     cx.update(|w, cx| nav.update(cx, |v, cx| v.request_switch(other_id, true, w, cx)));
     cx.run_until_parked();
     draw_twice(cx);
-    cx.simulate_keystrokes("enter");
+    confirm_question(cx);
     settle_dialog(cx);
     wait(cx, "the new connection", |cx| {
         nav.read_with(cx, |v, _| {

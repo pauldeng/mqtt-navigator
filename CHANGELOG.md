@@ -11,9 +11,15 @@ All notable changes to this project are in this file. The format follows [Keep a
 - A **Retained** filter: the toggle after the filter field, or "Show retained only" in the command palette. The Tree shows only topics with a retained message. The Messages view shows only messages with the retain flag.
 - The composer says that Publish clears the retained message when the payload is empty and **Retain** is on.
 
+### Changed
+
+- gpui-kit 1.1. In a question (for example Clear or Discard changes), Enter now does what the focused button does. The focus starts on **Cancel**, so Enter cancels. To confirm, press Tab and then Enter.
+- **Windows and Linux:** Ctrl+Insert, Shift+Insert and Shift+Delete copy, paste and cut in the text fields.
+
 ### Fixed
 
 - **Windows:** after a self-update, Settings > Apps > Installed apps showed the old version. The app now writes the running version there at each start. It does this only for the install that it runs from.
+- A screen reader keeps the controls of the subscriptions, the scheduled jobs, the details pane and the composer.
 
 ## [0.2.15] - 2026-12-18
 

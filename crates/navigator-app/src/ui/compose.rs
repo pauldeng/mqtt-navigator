@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
+use gpui_kit::base::cached_unless_a11y;
 use gpui_kit::component::InteractiveElementExt as _;
 use gpui_kit::component::button::{Toggle, ToggleGroup};
 use gpui_kit::component::input::{Editor, EditorState};
@@ -2005,11 +2006,11 @@ impl Navigator {
                 h if h > px(0.) => h,
                 _ => composer_max_height(window.viewport_size().height, window.rem_size()),
             };
-            return self
-                .comp
-                .clone()
-                .cached(StyleRefinement::default().w_full().h(height))
-                .into_any_element();
+            return cached_unless_a11y(
+                self.comp.clone().into(),
+                StyleRefinement::default().w_full().h(height),
+                window,
+            );
         }
         let theme = cx.theme();
         h_flex()

@@ -16,7 +16,7 @@ anyhow = "1.0.104"
 bytes = "1.12.2"
 croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
 dirs = "7.0.0"
-gpui-kit = { version = "1.0.0", features = ["tree-sitter"] }
+gpui-kit = { version = "1.1.0", features = ["tree-sitter"] }
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }  # local UTC offset, read once in the background
 keyring-core = "1.0.1"
 navigator-core = { path = "../navigator-core" }
