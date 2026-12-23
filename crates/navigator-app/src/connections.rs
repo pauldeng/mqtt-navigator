@@ -512,17 +512,6 @@ impl ConnectionSheet {
         cx.notify();
     }
 
-    /// For the window tests: the transport, as the user picks it in the tab bar.
-    #[cfg(all(test, debug_assertions))]
-    pub(crate) fn use_transport(
-        &mut self,
-        t: Transport,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_transport(t, window, cx);
-    }
-
     /// "New connection", or "Edit lab". It follows the draft.
     fn title(&self) -> String {
         if self.is_new {

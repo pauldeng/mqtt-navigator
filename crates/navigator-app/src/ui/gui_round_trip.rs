@@ -902,58 +902,28 @@ fn clear_kept(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topics: &[&st
     }
 }
 
-/// The broker keeps a message with Retain and sends it to a later subscription, and again after
-/// a reconnect.
+/// The broker keeps one message for each topic: the newest one with Retain. It sends it to a
+/// later subscription and again after a reconnect. A message without Retain arrives live, and the
+/// broker still keeps the old one. An empty message with Retain clears the topic.
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
-fn a_retained_message_comes_to_a_later_subscription(cx: &mut TestAppContext) {
+fn the_broker_keeps_the_newest_retained_message_until_an_empty_one_clears_it(
+    cx: &mut TestAppContext,
+) {
     let (mut cx, nav, topic, control) = start_with_retained(cx);
     let cx = &mut cx;
-    assert_eq!(
-        kept_after_reconnect(cx, &nav, &control),
-        [kept(&topic, "one"), kept(&control, "control")]
-    );
-    clear_kept(cx, &nav, &[&topic, &control]);
-}
-
-/// The broker keeps one message for each topic: the newest one with Retain.
-#[cfg(feature = "broker-tests")]
-#[gpui_kit::test]
-fn a_second_retained_message_replaces_the_first(cx: &mut TestAppContext) {
-    let (mut cx, nav, topic, control) = start_with_retained(cx);
-    let cx = &mut cx;
-    send_composed(cx, &topic, "two", false);
-    wait_live(cx, &nav, &topic, "two");
-    assert_eq!(
-        kept_after_reconnect(cx, &nav, &control),
-        [kept(&topic, "two"), kept(&control, "control")]
-    );
-    clear_kept(cx, &nav, &[&topic, &control]);
-}
-
-/// A message without Retain arrives live, and the broker still keeps the old one.
-#[cfg(feature = "broker-tests")]
-#[gpui_kit::test]
-fn a_message_without_retain_does_not_replace_the_retained_one(cx: &mut TestAppContext) {
-    let (mut cx, nav, topic, control) = start_with_retained(cx);
-    let cx = &mut cx;
+    let want = |text| [kept(&topic, text), kept(&control, "control")];
+    assert_eq!(kept_after_reconnect(cx, &nav, &control), want("one"));
+    // Without Retain.
     click(cx, "retain");
     send_composed(cx, &topic, "live", false);
     wait_live(cx, &nav, &topic, "live");
-    assert_eq!(
-        kept_after_reconnect(cx, &nav, &control),
-        [kept(&topic, "one"), kept(&control, "control")]
-    );
+    assert_eq!(kept_after_reconnect(cx, &nav, &control), want("one"));
+    // With Retain again: the second message replaces the first.
     click(cx, "retain");
-    clear_kept(cx, &nav, &[&topic, &control]);
-}
-
-/// An empty message with Retain from the composer: the broker keeps nothing for the topic.
-#[cfg(feature = "broker-tests")]
-#[gpui_kit::test]
-fn an_empty_retained_message_clears_the_topic_at_the_broker(cx: &mut TestAppContext) {
-    let (mut cx, nav, topic, control) = start_with_retained(cx);
-    let cx = &mut cx;
+    send_composed(cx, &topic, "two", false);
+    wait_live(cx, &nav, &topic, "two");
+    assert_eq!(kept_after_reconnect(cx, &nav, &control), want("two"));
     clear_kept(cx, &nav, &[&topic]);
     assert_eq!(
         kept_after_reconnect(cx, &nav, &control),
@@ -1446,47 +1416,34 @@ fn parent_tree(
     (u, b)
 }
 
-fn key_of(cx: &mut VisualTestContext, nav: &Entity<Navigator>, t: &str) -> String {
-    let id = nav.read_with(cx, |v, _| v.store.find(t).expect("topic"));
-    super::node_key(id).to_string()
+/// Presses and click sequences on a parent topic. One window, with the real broker.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_click_sequence_on_a_parent_topic_toggles_once_and_keeps_off_the_pane(cx: &mut TestAppContext) {
+    let (mut cx, nav) = start(cx);
+    let cx = &mut cx;
+    let (u, _b) = parent_tree(cx, &nav, "pp");
+    canceled_press_checks(cx, &nav, &u);
+    close_details(cx, &nav);
+    second_press_checks(cx, &nav, &u);
+    close_details(cx, &nav);
+    chevron_checks(cx, &nav, &u);
 }
 
-fn is_expanded(cx: &mut VisualTestContext, nav: &Entity<Navigator>, t: &str) -> bool {
-    nav.read_with(cx, |v, _| {
-        v.store
-            .get(v.store.find(t).expect("topic"))
-            .expect("node")
-            .expanded
-    })
-}
-
-fn press_at(cx: &mut VisualTestContext, at: gpui_kit::Point<gpui_kit::Pixels>, n: usize) {
-    cx.simulate_event(gpui_kit::MouseDownEvent {
-        button: gpui_kit::MouseButton::Left,
-        position: at,
-        click_count: n,
-        ..Default::default()
-    });
-    cx.simulate_event(gpui_kit::MouseUpEvent {
-        button: gpui_kit::MouseButton::Left,
-        position: at,
-        click_count: n,
-        ..Default::default()
-    });
+#[cfg(feature = "broker-tests")]
+fn close_details(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
+    if nav.read_with(cx, |v, _| v.details_open) {
+        click(cx, "close-details");
+        draw_twice(cx);
+    }
 }
 
 /// A far-right double click on a closed-pane row: the second press can land on a control of the
 /// new pane (the History tab). The pane takes no press that continues the sequence.
 #[cfg(feature = "broker-tests")]
-#[gpui_kit::test]
-fn the_second_press_of_the_opening_sequence_does_not_act_on_a_pane_control(
-    cx: &mut TestAppContext,
-) {
+fn second_press_checks(cx: &mut VisualTestContext, nav: &Entity<Navigator>, u: &str) {
     use super::details::DetailTab;
-    let (mut cx, nav) = start(cx);
-    let cx = &mut cx;
-    let (u, _b) = parent_tree(cx, &nav, "gd");
-    let ru: &'static str = format!("tree-{}", key_of(cx, &nav, &u)).leak();
+    let ru: &'static str = format!("tree-{}", key_of(cx, nav, u)).leak();
     // The row of `u` is the top row. Find the History tab in the open pane.
     click(cx, ru);
     draw_twice(cx);
@@ -1559,14 +1516,10 @@ fn the_second_press_of_the_opening_sequence_does_not_act_on_a_pane_control(
 /// A press that is canceled (released outside the row) does not arm a later double click: the
 /// next click with a count of 2 does not toggle the parent.
 #[cfg(feature = "broker-tests")]
-#[gpui_kit::test]
-fn a_canceled_press_does_not_make_the_next_click_toggle_a_parent(cx: &mut TestAppContext) {
-    let (mut cx, nav) = start(cx);
-    let cx = &mut cx;
-    let (u, _b) = parent_tree(cx, &nav, "cp");
-    let ru: &'static str = format!("tree-{}", key_of(cx, &nav, &u)).leak();
+fn canceled_press_checks(cx: &mut VisualTestContext, nav: &Entity<Navigator>, u: &str) {
+    let ru: &'static str = format!("tree-{}", key_of(cx, nav, u)).leak();
     let body = cx.debug_bounds(ru).expect("row").center();
-    let before = is_expanded(cx, &nav, &u);
+    let before = is_expanded(cx, nav, u);
     click(cx, ru);
     let away = cx.debug_bounds("view-switch").expect("switch").center();
     cx.simulate_event(gpui_kit::MouseDownEvent {
@@ -1584,48 +1537,44 @@ fn a_canceled_press_does_not_make_the_next_click_toggle_a_parent(cx: &mut TestAp
     press_at(cx, body, 2);
     cx.run_until_parked();
     draw_twice(cx);
-    assert_eq!(is_expanded(cx, &nav, &u), before);
+    assert_eq!(is_expanded(cx, nav, u), before);
     // A real double click still toggles once.
     double_click(cx, ru);
     draw_twice(cx);
-    assert_ne!(is_expanded(cx, &nav, &u), before);
+    assert_ne!(is_expanded(cx, nav, u), before);
 }
 
 /// The chevron: no Tab stop, the keys work from the list, one toggle for each sequence.
 #[cfg(feature = "broker-tests")]
-#[gpui_kit::test]
-fn the_chevron_is_no_tab_stop_and_toggles_once_for_each_click_sequence(cx: &mut TestAppContext) {
-    let (mut cx, nav) = start(cx);
-    let cx = &mut cx;
-    let (u, _b) = parent_tree(cx, &nav, "cv");
-    let ru: &'static str = format!("tree-{}", key_of(cx, &nav, &u)).leak();
-    let chev: &'static str = format!("tree-chevron-{}", key_of(cx, &nav, &u)).leak();
+fn chevron_checks(cx: &mut VisualTestContext, nav: &Entity<Navigator>, u: &str) {
+    let ru: &'static str = format!("tree-{}", key_of(cx, nav, u)).leak();
+    let chev: &'static str = format!("tree-chevron-{}", key_of(cx, nav, u)).leak();
     // One press on the chevron toggles. Its second press (click count 2) does nothing.
     let at = cx.debug_bounds(chev).expect("chevron").center();
-    let before = is_expanded(cx, &nav, &u);
+    let before = is_expanded(cx, nav, u);
     press_at(cx, at, 1);
     press_at(cx, at, 2);
     cx.run_until_parked();
     draw_twice(cx);
-    assert_ne!(is_expanded(cx, &nav, &u), before);
+    assert_ne!(is_expanded(cx, nav, u), before);
     // A pair that is on the chevron and then on the row body: no second toggle.
-    let before = is_expanded(cx, &nav, &u);
+    let before = is_expanded(cx, nav, u);
     let at = cx.debug_bounds(chev).expect("chevron").center();
     press_at(cx, at, 1);
     let body = cx.debug_bounds(ru).expect("row").center();
     press_at(cx, body, 2);
     cx.run_until_parked();
     draw_twice(cx);
-    assert_ne!(is_expanded(cx, &nav, &u), before);
+    assert_ne!(is_expanded(cx, nav, u), before);
     // The same on the row body and then on the chevron.
-    let before = is_expanded(cx, &nav, &u);
+    let before = is_expanded(cx, nav, u);
     let body = cx.debug_bounds(ru).expect("row").center();
     press_at(cx, body, 1);
     let at = cx.debug_bounds(chev).expect("chevron").center();
     press_at(cx, at, 2);
     cx.run_until_parked();
     draw_twice(cx);
-    assert_eq!(is_expanded(cx, &nav, &u), before);
+    assert_eq!(is_expanded(cx, nav, u), before);
     // The list focus: Right and Left expand and collapse. Tab leaves the tree.
     click(cx, ru);
     draw_twice(cx);
@@ -1635,10 +1584,10 @@ fn the_chevron_is_no_tab_stop_and_toggles_once_for_each_click_sequence(cx: &mut 
     assert!(list_has_focus(cx));
     cx.simulate_keystrokes("right");
     draw_twice(cx);
-    assert!(is_expanded(cx, &nav, &u));
+    assert!(is_expanded(cx, nav, u));
     cx.simulate_keystrokes("left");
     draw_twice(cx);
-    assert!(!is_expanded(cx, &nav, &u));
+    assert!(!is_expanded(cx, nav, u));
     // Enter opens the pane again after the close button.
     click(cx, "close-details");
     draw_twice(cx);
@@ -1652,6 +1601,35 @@ fn the_chevron_is_no_tab_stop_and_toggles_once_for_each_click_sequence(cx: &mut 
     cx.simulate_keystrokes("tab");
     draw_twice(cx);
     assert!(!list_has_focus(cx), "Tab stayed in the tree");
+}
+
+fn key_of(cx: &mut VisualTestContext, nav: &Entity<Navigator>, t: &str) -> String {
+    let id = nav.read_with(cx, |v, _| v.store.find(t).expect("topic"));
+    super::node_key(id).to_string()
+}
+
+fn is_expanded(cx: &mut VisualTestContext, nav: &Entity<Navigator>, t: &str) -> bool {
+    nav.read_with(cx, |v, _| {
+        v.store
+            .get(v.store.find(t).expect("topic"))
+            .expect("node")
+            .expanded
+    })
+}
+
+fn press_at(cx: &mut VisualTestContext, at: gpui_kit::Point<gpui_kit::Pixels>, n: usize) {
+    cx.simulate_event(gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: at,
+        click_count: n,
+        ..Default::default()
+    });
+    cx.simulate_event(gpui_kit::MouseUpEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: at,
+        click_count: n,
+        ..Default::default()
+    });
 }
 
 /// With the paused count shown and a centre of 360 px (1100 px window, 380 px and 360 px side
@@ -2167,23 +2145,24 @@ fn show_more_comes_with_a_finished_render_and_applies_to_the_newest_message_of_a
     });
 }
 
-/// Publish while disconnected must not store an error: it would hide a recorded result and stay
-/// after a reconnect. It needs no broker.
+/// With no connection, the publish key stores no error and records no message. Remove drops the
+/// row at once (also one that is stuck in NotRemoved) and saves the list. It needs no broker.
 #[gpui_kit::test]
-fn publish_while_disconnected_stores_no_error(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    cx.update(|_, cx| nav.update(cx, |v, cx| v.send(cx)));
-    assert!(nav.read_with(cx, |v, c| v.comp.read(c).error.is_none()));
-}
-
-/// With no connection, Remove drops the row at once (also one that is stuck in NotRemoved) and
-/// saves the list. It needs no broker.
-#[gpui_kit::test]
-fn remove_while_disconnected_drops_the_row_and_saves(cx: &mut TestAppContext) {
+fn offline_the_publish_key_stores_no_error_and_remove_drops_the_row(cx: &mut TestAppContext) {
     use navigator_core::model::Qos;
     let (mut cx, nav) = open(cx);
     let cx = &mut cx;
+    cx.simulate_keystrokes("secondary-shift-n");
+    cx.simulate_input("off/line");
+    cx.simulate_keystrokes("secondary-enter");
+    cx.run_until_parked();
+    nav.read_with(cx, |v, c| {
+        let comp = v.comp.read(c);
+        assert!(comp.vis.open, "the composer is closed");
+        assert_eq!(comp.read_draft(c).topic, "off/line");
+        assert!(comp.error.is_none());
+        assert!(rows(v).is_empty());
+    });
     cx.update(|_, cx| {
         nav.update(cx, |v, cx| {
             let id = v.profile.as_ref().expect("profile").id;
@@ -2400,11 +2379,18 @@ fn new_sheet(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
     assert_eq!(sheet_probe(cx, nav).0, Some("port"));
 }
 
+/// The checks of the connection sheet with the keyboard. It needs no broker.
+#[gpui_kit::test]
+fn the_connection_sheet_checks_its_fields_saves_and_connects(cx: &mut TestAppContext) {
+    wrong_field_checks(cx);
+    certificate_checks(cx);
+    password_removal_checks(cx);
+}
+
 /// Enter in a text field checks the form like "Save and connect": a wrong Will delay in the
 /// closed Advanced section opens it and takes the focus, and the field below the visible part of
 /// the sheet scrolls into view.
-#[gpui_kit::test]
-fn enter_in_a_field_shows_the_wrong_field_and_focuses_it(cx: &mut TestAppContext) {
+fn wrong_field_checks(cx: &mut TestAppContext) {
     let (mut cx, nav) = open(cx);
     let cx = &mut cx;
     new_sheet(cx, &nav);
@@ -2431,6 +2417,83 @@ fn enter_in_a_field_shows_the_wrong_field_and_focuses_it(cx: &mut TestAppContext
         field.top() > px(40.) && field.bottom() < window.height - px(60.),
         "the field is outside the visible part of the sheet: {field:?}"
     );
+}
+
+/// A certificate without a key blocks Save with TLS: the section opens and the "Choose…" of the
+/// key has the focus.
+/// TCP does not use the certificate: the same draft then saves, and Enter starts the connect
+/// (without a broker it ends in a failure; the test checks the save and the start).
+fn certificate_checks(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    new_sheet(cx, &nav);
+    let sheet = open_sheet(cx, &nav);
+    cx.update(|w, cx| sheet.update(cx, |s, cx| s.make_invalid(false, w, cx)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let (focus, errors, open, _) = sheet_probe(cx, &nav);
+    assert_eq!(errors, ["client_cert"]);
+    assert!(open[1], "the Client certificate section must open");
+    assert_eq!(focus, Some("client_key"));
+    // The handle belongs to a rendered button: Enter presses it and opens the file prompt.
+    press(cx, "enter");
+    assert!(
+        cx.did_prompt_for_paths(),
+        "the focused handle is not the Choose button"
+    );
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    assert!(nav.read_with(cx, |v, _| {
+        !v.settings.profiles.iter().any(|p| p.name == "n")
+            && !v.connecting()
+            && v.status.state == ConnState::Disconnected
+    }));
+    // The sheet slides in: a click needs the buttons in their place.
+    settle_dialog(cx);
+    click(cx, "transport-TCP");
+    settle_dialog(cx);
+    click(cx, "field:name");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let saved = nav.read_with(cx, |v, _| {
+        v.settings
+            .profiles
+            .iter()
+            .any(|p| p.name == "n" && p.host == "localhost" && p.transport == Transport::Tcp)
+    });
+    assert!(saved, "a half certificate blocked a TCP save");
+    assert!(
+        nav.read_with(cx, |v, _| v.connecting()
+            || v.status.state != ConnState::Disconnected),
+        "Enter saved but did not start the connect"
+    );
+}
+
+/// New text in the password field cancels "Remove the saved password". The box is off while
+/// the field has text, so the text never wins in silence.
+fn password_removal_checks(cx: &mut TestAppContext) {
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    let id = nav.read_with(cx, |v, _| v.settings.profiles[0].id);
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.open_sheet(Some(id), false, w, cx)));
+    cx.run_until_parked();
+    let sheet = open_sheet(cx, &nav);
+    let boxes = |cx: &mut VisualTestContext| cx.update(|_, cx| sheet.read(cx).removal_boxes());
+    let hint = |cx: &mut VisualTestContext| cx.update(|_, cx| sheet.read(cx).password_hint());
+    assert_eq!(hint(cx), "Empty: keep the saved password");
+    click(cx, "clear-password");
+    assert_eq!(boxes(cx), [true, false]);
+    assert_eq!(hint(cx), "Empty: remove the saved password");
+    cx.update(|w, cx| sheet.update(cx, |s, cx| s.focus_password(w, cx)));
+    cx.simulate_input("x");
+    assert_eq!(
+        boxes(cx),
+        [false, false],
+        "the new text must cancel the removal"
+    );
+    // The box is off now. A click on it does nothing.
+    click(cx, "clear-password");
+    assert_eq!(boxes(cx), [false, false]);
 }
 
 /// One main key for each platform: Cmd on macOS, Ctrl elsewhere. On Windows and Linux the Cmd
@@ -2894,101 +2957,6 @@ fn tab_to_a_middle_row_scrolls_the_least(cx: &mut TestAppContext) {
         );
         scrolled = [None; ROWS];
     }
-}
-
-/// New text in the password field cancels "Remove the saved password". The box is off while
-/// the field has text, so the text never wins in silence.
-#[gpui_kit::test]
-fn new_password_text_cancels_the_removal_of_the_saved_password(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    let id = nav.read_with(cx, |v, _| v.settings.profiles[0].id);
-    cx.update(|w, cx| nav.update(cx, |v, cx| v.open_sheet(Some(id), false, w, cx)));
-    cx.run_until_parked();
-    let sheet = open_sheet(cx, &nav);
-    let boxes = |cx: &mut VisualTestContext| cx.update(|_, cx| sheet.read(cx).removal_boxes());
-    let hint = |cx: &mut VisualTestContext| cx.update(|_, cx| sheet.read(cx).password_hint());
-    assert_eq!(hint(cx), "Empty: keep the saved password");
-    click(cx, "clear-password");
-    assert_eq!(boxes(cx), [true, false]);
-    assert_eq!(hint(cx), "Empty: remove the saved password");
-    cx.update(|w, cx| sheet.update(cx, |s, cx| s.focus_password(w, cx)));
-    cx.simulate_input("x");
-    assert_eq!(
-        boxes(cx),
-        [false, false],
-        "the new text must cancel the removal"
-    );
-    // The box is off now. A click on it does nothing.
-    click(cx, "clear-password");
-    assert_eq!(boxes(cx), [false, false]);
-}
-
-/// A certificate without a key blocks Save with TLS: the section opens and the "Choose…" of the
-/// key has the focus.
-#[gpui_kit::test]
-fn a_certificate_without_a_key_opens_its_section_and_takes_the_focus(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    new_sheet(cx, &nav);
-    let sheet = open_sheet(cx, &nav);
-    cx.update(|w, cx| sheet.update(cx, |s, cx| s.make_invalid(false, w, cx)));
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    let (focus, errors, open, _) = sheet_probe(cx, &nav);
-    assert_eq!(errors, ["client_cert"]);
-    assert!(open[1], "the Client certificate section must open");
-    assert_eq!(focus, Some("client_key"));
-    // The handle belongs to a rendered button: Enter presses it and opens the file prompt.
-    press(cx, "enter");
-    assert!(
-        cx.did_prompt_for_paths(),
-        "the focused handle is not the Choose button"
-    );
-}
-
-/// TCP does not use the certificate: the same draft saves.
-#[gpui_kit::test]
-fn a_certificate_without_a_key_does_not_block_a_tcp_save(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    new_sheet(cx, &nav);
-    let sheet = open_sheet(cx, &nav);
-    cx.update(|w, cx| {
-        sheet.update(cx, |s, cx| {
-            s.make_invalid(false, w, cx);
-            s.use_transport(Transport::Tcp, w, cx);
-        })
-    });
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    assert!(
-        nav.read_with(cx, |v, _| v.settings.profiles.iter().any(|p| p.name == "n")),
-        "a half certificate blocked a TCP save"
-    );
-}
-
-/// Enter in a valid form saves the profile and starts the connect (without a broker it ends
-/// in a failure; the test checks the save and the start).
-#[gpui_kit::test]
-fn enter_in_a_valid_form_saves_and_connects(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    new_sheet(cx, &nav);
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    let saved = nav.read_with(cx, |v, _| {
-        v.settings
-            .profiles
-            .iter()
-            .any(|p| p.name == "n" && p.host == "localhost")
-    });
-    assert!(saved, "Enter did not save the profile");
-    assert!(
-        nav.read_with(cx, |v, _| v.connecting()
-            || v.status.state != ConnState::Disconnected),
-        "Enter saved but did not start the connect"
-    );
 }
 
 /// The rows of the saved connections are in the Tab order. Enter presses the row with the focus
@@ -5831,16 +5799,34 @@ fn name_ordered_tree(cx: &mut VisualTestContext, nav: &Entity<Navigator>) -> f32
     h
 }
 
-/// A wheel scroll that is not painted yet, and an insert between the painted top row and the
-/// row that the wheel reached: the viewport shows the row that the wheel reached.
+/// Wheel scrolls, inserts, a pause and a zoom in one Tree of 80 topics. It needs no broker.
 #[gpui_kit::test]
-fn an_insert_between_the_anchor_and_a_pending_wheel_keeps_the_row_the_wheel_reached(
-    cx: &mut TestAppContext,
-) {
+fn the_tree_keeps_its_viewport_through_wheels_inserts_a_pause_and_a_zoom(cx: &mut TestAppContext) {
     let (mut cx, nav) = open(cx);
     let cx = &mut cx;
     let h = name_ordered_tree(cx, &nav);
-    assert_eq!(tree_topics(cx, &nav)[tree_top(cx, &nav).0 + 10], "t50");
+    // Each check starts at row 40 and 9 px.
+    let back = |cx: &mut VisualTestContext| scroll_tree_to(cx, &nav, 40. * h + 9.);
+    pending_wheel_check(cx, &nav, h);
+    back(cx);
+    small_scroll_up_check(cx, &nav, h);
+    back(cx);
+    bottom_wheel_check(cx, &nav, h);
+    back(cx);
+    paused_root_check(cx, &nav, h);
+    nav.update(cx, |v, _| v.store.set_paused(false));
+    wait(cx, "the walk after the pause", |cx| {
+        draw_twice(cx);
+        nav.read_with(cx, |v, _| !v.store.pending_publish())
+    });
+    back(cx);
+    zoom_check(cx, &nav);
+}
+
+/// A wheel scroll that is not painted yet, and an insert between the painted top row and the
+/// row that the wheel reached: the viewport shows the row that the wheel reached.
+fn pending_wheel_check(cx: &mut VisualTestContext, nav: &Entity<Navigator>, h: f32) {
+    assert_eq!(tree_topics(cx, nav)[tree_top(cx, nav).0 + 10], "t50");
     nav.update(cx, |v, _| {
         v.tree_scroll
             .0
@@ -5849,11 +5835,11 @@ fn an_insert_between_the_anchor_and_a_pending_wheel_keeps_the_row_the_wheel_reac
             .set_offset(gpui_kit::point(px(0.), px(-(50. * h + 9.))));
     });
     // "t42x" sorts between t42 and t43: below the old top row, above the row of the wheel.
-    insert_topics(cx, &nav, &["t42x".to_owned()]);
+    insert_topics(cx, nav, &["t42x".to_owned()]);
     draw_twice(cx);
-    let (i, above) = tree_top(cx, &nav);
+    let (i, above) = tree_top(cx, nav);
     assert_eq!(
-        tree_topics(cx, &nav)[i],
+        tree_topics(cx, nav)[i],
         "t50",
         "another row after the wheel"
     );
@@ -5862,28 +5848,74 @@ fn an_insert_between_the_anchor_and_a_pending_wheel_keeps_the_row_the_wheel_reac
 
 /// Pause with the live rows still on screen (the snapshot is not built yet): a new topic above
 /// the viewport does not move it.
-#[gpui_kit::test]
-fn pause_with_live_rows_and_a_new_root_keeps_the_viewport(cx: &mut TestAppContext) {
+fn paused_root_check(cx: &mut VisualTestContext, nav: &Entity<Navigator>, h: f32) {
     use navigator_core::store::TreeSort;
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    let h = name_ordered_tree(cx, &nav);
     nav.update(cx, |v, cx| {
         // The first paused snapshot is not built: the Tree shows the live rows.
         v.store.set_paused(true);
         v.set_tree_sort(TreeSort::NameAsc, cx);
     });
     let (before, seen) = (
-        tree_top(cx, &nav),
-        tree_topics(cx, &nav)[tree_top(cx, &nav).0].clone(),
+        tree_top(cx, nav),
+        tree_topics(cx, nav)[tree_top(cx, nav).0].clone(),
     );
-    insert_topics(cx, &nav, &["a-root".to_owned()]);
+    insert_topics(cx, nav, &["b-root".to_owned()]);
     draw_twice(cx);
-    let top = tree_top(cx, &nav);
-    assert_eq!(tree_topics(cx, &nav)[top.0], seen, "another topic on top");
+    let top = tree_top(cx, nav);
+    assert_eq!(tree_topics(cx, nav)[top.0], seen, "another topic on top");
     assert!(
         (top.1 - before.1).abs() < 0.6 && top.0 >= before.0,
         "{top:?} {before:?} {h}"
+    );
+}
+
+/// A small wheel scroll up (the row above the painted top) and then an insert above the viewport
+/// keep the topic under the pointer.
+fn small_scroll_up_check(cx: &mut VisualTestContext, nav: &Entity<Navigator>, h: f32) {
+    let want = tree_topics(cx, nav)[38].clone();
+    wheel_tree_to(cx, nav, 38. * h + 9.);
+    insert_topics(cx, nav, &["a-root".to_owned()]);
+    draw_twice(cx);
+    let (i, above) = tree_top(cx, nav);
+    assert_eq!(
+        tree_topics(cx, nav)[i],
+        want,
+        "another topic after the wheel"
+    );
+    assert!((above - 9.).abs() < 0.6, "pixels {above}");
+}
+
+/// A viewport at the bottom with a wheel down that is not painted, and a row appended below:
+/// the excess of the wheel does not scroll into the new row.
+fn bottom_wheel_check(cx: &mut VisualTestContext, nav: &Entity<Navigator>, h: f32) {
+    let max = nav.read_with(cx, |v, _| {
+        f32::from(v.tree_scroll.0.borrow().base_handle.max_offset().y)
+    });
+    scroll_tree_to(cx, nav, max);
+    let (before, want) = (
+        tree_top(cx, nav),
+        tree_topics(cx, nav)[tree_top(cx, nav).0].clone(),
+    );
+    wheel_tree_to(cx, nav, max + 5. * h);
+    // "zz" sorts last: it goes below the viewport.
+    insert_topics(cx, nav, &["zz".to_owned()]);
+    draw_twice(cx);
+    let top = tree_top(cx, nav);
+    assert_eq!(tree_topics(cx, nav)[top.0], want, "the viewport moved");
+    assert!((top.1 - before.1).abs() < 0.6, "{top:?} {before:?}");
+}
+
+/// A change of the zoom while the Tree is scrolled deep keeps the topic at the top.
+fn zoom_check(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
+    let want = tree_topics(cx, nav)[tree_top(cx, nav).0].clone();
+    cx.update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(24.));
+    draw_twice(cx);
+    draw_twice(cx);
+    let top = tree_top(cx, nav).0;
+    assert_eq!(
+        tree_topics(cx, nav)[top],
+        want,
+        "another topic after the zoom"
     );
 }
 
@@ -5896,68 +5928,6 @@ fn wheel_tree_to(cx: &mut VisualTestContext, nav: &Entity<Navigator>, top: f32) 
             .base_handle
             .set_offset(gpui_kit::point(px(0.), px(-top)));
     });
-}
-
-/// A small wheel scroll up (the row above the painted top) and then an insert above the viewport
-/// keep the topic under the pointer.
-#[gpui_kit::test]
-fn a_small_scroll_up_and_an_insert_above_keep_the_topic(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    let h = name_ordered_tree(cx, &nav);
-    let want = tree_topics(cx, &nav)[38].clone();
-    wheel_tree_to(cx, &nav, 38. * h + 9.);
-    insert_topics(cx, &nav, &["a-root".to_owned()]);
-    draw_twice(cx);
-    let (i, above) = tree_top(cx, &nav);
-    assert_eq!(
-        tree_topics(cx, &nav)[i],
-        want,
-        "another topic after the wheel"
-    );
-    assert!((above - 9.).abs() < 0.6, "pixels {above}");
-}
-
-/// A viewport at the bottom with a wheel down that is not painted, and a row appended below:
-/// the excess of the wheel does not scroll into the new row.
-#[gpui_kit::test]
-fn a_wheel_at_the_bottom_and_an_appended_row_do_not_move_the_viewport(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    let h = name_ordered_tree(cx, &nav);
-    let max = nav.read_with(cx, |v, _| {
-        f32::from(v.tree_scroll.0.borrow().base_handle.max_offset().y)
-    });
-    scroll_tree_to(cx, &nav, max);
-    let (before, want) = (
-        tree_top(cx, &nav),
-        tree_topics(cx, &nav)[tree_top(cx, &nav).0].clone(),
-    );
-    wheel_tree_to(cx, &nav, max + 5. * h);
-    // "zz" sorts last: it goes below the viewport.
-    insert_topics(cx, &nav, &["zz".to_owned()]);
-    draw_twice(cx);
-    let top = tree_top(cx, &nav);
-    assert_eq!(tree_topics(cx, &nav)[top.0], want, "the viewport moved");
-    assert!((top.1 - before.1).abs() < 0.6, "{top:?} {before:?}");
-}
-
-/// A change of the zoom while the Tree is scrolled deep keeps the topic at the top.
-#[gpui_kit::test]
-fn a_zoom_change_keeps_the_top_topic(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open(cx);
-    let cx = &mut cx;
-    name_ordered_tree(cx, &nav);
-    let want = tree_topics(cx, &nav)[tree_top(cx, &nav).0].clone();
-    cx.update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(24.));
-    draw_twice(cx);
-    draw_twice(cx);
-    let top = tree_top(cx, &nav).0;
-    assert_eq!(
-        tree_topics(cx, &nav)[top],
-        want,
-        "another topic after the zoom"
-    );
 }
 
 /// Publishes `topic` through the net thread (no composer), like a second client.
@@ -6558,29 +6528,41 @@ fn show_details(cx: &mut VisualTestContext, nav: &Entity<Navigator>, open: bool)
     draw_twice(cx);
 }
 
+/// The widths of the details pane: default, expanded, dragged and saved. It needs no broker.
+#[gpui_kit::test]
+fn the_details_pane_keeps_its_default_expanded_dragged_and_saved_widths(cx: &mut TestAppContext) {
+    {
+        let (mut cx, nav) = open_empty(cx);
+        let cx = &mut cx;
+        default_width_check(cx, &nav);
+        expanded_width_check(cx, &nav);
+        show_details(cx, &nav, false);
+        drag_saves_check(cx, &nav);
+        run(cx, &nav, super::Cmd::ResetLayout);
+        fits_after_drag_check(cx, &nav);
+    }
+    saved_width_check(cx);
+}
+
 /// With no saved widths, the details pane opens at its default width and the centre keeps the
 /// rest. Hide and show keep the width. It needs no broker.
-#[gpui_kit::test]
-fn the_details_pane_opens_at_its_default_width_and_keeps_it(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open_empty(cx);
-    let cx = &mut cx;
+fn default_width_check(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
     // No resize: gpui-kit squeezed a panel that was hidden since the first frame.
     draw_twice(cx);
     let want = cx.update(|w, _| f32::from(super::ui(360.).to_pixels(w.rem_size())));
-    insert_msg(cx, &nav, "pw/a", "aa");
+    insert_msg(cx, nav, "pw/a", "aa");
     let (right, centre) = pane_widths(cx);
     near(right, want, "right pane at first open");
     let left = cx.update(|w, _| f32::from(super::ui(260.).to_pixels(w.rem_size())));
     near(left + centre + right, 1400., "the centre keeps the rest");
-    show_details(cx, &nav, false);
-    show_details(cx, &nav, true);
+    show_details(cx, nav, false);
+    show_details(cx, nav, true);
     near(pane_widths(cx).0, want, "right pane after hide and show");
     assert!(nav.read_with(cx, |v, _| v.settings.ui.pane_widths.is_empty()));
 }
 
 /// A saved width is the width at the first open and after hide and show.
-#[gpui_kit::test]
-fn a_saved_details_width_is_restored(cx: &mut TestAppContext) {
+fn saved_width_check(cx: &mut TestAppContext) {
     let (mut cx, nav) = open_empty_with(cx, vec![260., 500.]);
     let cx = &mut cx;
     cx.simulate_resize(size(px(1600.), px(1000.)));
@@ -6597,44 +6579,81 @@ fn a_saved_details_width_is_restored(cx: &mut TestAppContext) {
     );
 }
 
-fn run(cx: &mut VisualTestContext, nav: &Entity<Navigator>, cmd: super::Cmd) {
-    cx.update(|w, cx| nav.update(cx, |v, cx| v.run_cmd(cmd, w, cx)));
-    draw_twice(cx);
-}
-
 /// A pane that closes and opens again while expanded is expanded again, and Restore returns it
 /// to the normal width. "Reset layout" ends Expand. It needs no broker.
-#[gpui_kit::test]
-fn the_details_pane_opens_expanded_again_and_restore_returns_to_the_normal_width(
-    cx: &mut TestAppContext,
-) {
+fn expanded_width_check(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
     use super::Cmd;
-    let (mut cx, nav) = open_empty(cx);
-    let cx = &mut cx;
     draw_twice(cx);
     let normal = cx.update(|w, _| f32::from(super::ui(360.).to_pixels(w.rem_size())));
-    insert_msg(cx, &nav, "pw/c", "cc");
+    insert_msg(cx, nav, "pw/c", "cc");
     near(pane_widths(cx).0, normal, "normal width");
-    run(cx, &nav, Cmd::ToggleExpand);
+    run(cx, nav, Cmd::ToggleExpand);
     let wide = pane_widths(cx).0;
     assert!(wide > normal + 100., "expanded width {wide}");
-    show_details(cx, &nav, false);
-    show_details(cx, &nav, true);
+    show_details(cx, nav, false);
+    show_details(cx, nav, true);
     near(
         pane_widths(cx).0,
         wide,
         "expanded width after close and open",
     );
     assert!(nav.read_with(cx, |v, _| v.expanded));
-    run(cx, &nav, Cmd::ToggleExpand);
+    run(cx, nav, Cmd::ToggleExpand);
     near(pane_widths(cx).0, normal, "restored width");
     // Reset layout while closed: the next open is normal.
-    run(cx, &nav, Cmd::ToggleExpand);
-    show_details(cx, &nav, false);
-    run(cx, &nav, Cmd::ResetLayout);
-    show_details(cx, &nav, true);
+    run(cx, nav, Cmd::ToggleExpand);
+    show_details(cx, nav, false);
+    run(cx, nav, Cmd::ResetLayout);
+    show_details(cx, nav, true);
     assert!(nav.read_with(cx, |v, _| !v.expanded));
     near(pane_widths(cx).0, normal, "width after reset layout");
+}
+
+/// A drag of the left handle with the details pane closed saves the widths and ends Expand,
+/// also when no width was saved before.
+fn drag_saves_check(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
+    draw_twice(cx);
+    nav.update(cx, |v, _| v.expanded = true);
+    let edge = cx.update(|w, _| f32::from(super::ui(260.).to_pixels(w.rem_size())));
+    drag_handle(cx, edge, edge + 100.);
+    nav.read_with(cx, |v, _| {
+        assert!(!v.expanded, "the drag did not end Expand");
+        let saved = &v.settings.ui.pane_widths;
+        assert_eq!(saved.len(), 2, "widths not saved: {saved:?}");
+        assert!(saved[0] > 300., "left width {}", saved[0]);
+    });
+}
+
+/// The left pane at its widest while the details are closed, in a narrow window: the details
+/// pane opens inside the window, and the centre keeps its least width.
+fn fits_after_drag_check(cx: &mut VisualTestContext, nav: &Entity<Navigator>) {
+    cx.simulate_resize(size(px(1100.), px(900.)));
+    draw_twice(cx);
+    let edge = cx.update(|w, _| f32::from(super::ui(260.).to_pixels(w.rem_size())));
+    drag_handle(cx, edge, 1000.);
+    show_details(cx, nav, true);
+    draw_twice(cx);
+    let (left, centre_min) = cx.update(|w, _| {
+        let rem = w.rem_size();
+        (
+            f32::from(super::ui(420.).to_pixels(rem)),
+            f32::from(super::ui(360.).to_pixels(rem)),
+        )
+    });
+    let (right, centre) = pane_widths(cx);
+    let pane = cx.debug_bounds("details-pane").expect("details pane");
+    assert!(
+        f32::from(pane.right()) <= 1100.5,
+        "the pane ends at {} in a 1100 px window",
+        f32::from(pane.right())
+    );
+    assert!(centre >= centre_min - 1., "centre {centre}");
+    assert!(left + centre + right <= 1101., "{left} {centre} {right}");
+}
+
+fn run(cx: &mut VisualTestContext, nav: &Entity<Navigator>, cmd: super::Cmd) {
+    cx.update(|w, cx| nav.update(cx, |v, cx| v.run_cmd(cmd, w, cx)));
+    draw_twice(cx);
 }
 
 /// Drags the handle at `edge` (x) to `to` with the left mouse button.
@@ -6662,54 +6681,6 @@ fn drag_handle(cx: &mut VisualTestContext, edge: f32, to: f32) {
         click_count: 1,
     });
     draw_twice(cx);
-}
-
-/// A drag of the left handle with the details pane closed saves the widths and ends Expand,
-/// also when no width was saved before.
-#[gpui_kit::test]
-fn a_drag_with_the_details_closed_saves_the_widths_and_ends_expand(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open_empty(cx);
-    let cx = &mut cx;
-    draw_twice(cx);
-    nav.update(cx, |v, _| v.expanded = true);
-    let edge = cx.update(|w, _| f32::from(super::ui(260.).to_pixels(w.rem_size())));
-    drag_handle(cx, edge, edge + 100.);
-    nav.read_with(cx, |v, _| {
-        assert!(!v.expanded, "the drag did not end Expand");
-        let saved = &v.settings.ui.pane_widths;
-        assert_eq!(saved.len(), 2, "widths not saved: {saved:?}");
-        assert!(saved[0] > 300., "left width {}", saved[0]);
-    });
-}
-
-/// The left pane at its widest while the details are closed, in a narrow window: the details
-/// pane opens inside the window, and the centre keeps its least width.
-#[gpui_kit::test]
-fn the_details_pane_fits_the_window_after_the_left_pane_is_dragged_wide(cx: &mut TestAppContext) {
-    let (mut cx, nav) = open_empty(cx);
-    let cx = &mut cx;
-    cx.simulate_resize(size(px(1100.), px(900.)));
-    draw_twice(cx);
-    let edge = cx.update(|w, _| f32::from(super::ui(260.).to_pixels(w.rem_size())));
-    drag_handle(cx, edge, 1000.);
-    insert_msg(cx, &nav, "pw/d", "dd");
-    draw_twice(cx);
-    let (left, centre_min) = cx.update(|w, _| {
-        let rem = w.rem_size();
-        (
-            f32::from(super::ui(420.).to_pixels(rem)),
-            f32::from(super::ui(360.).to_pixels(rem)),
-        )
-    });
-    let (right, centre) = pane_widths(cx);
-    let pane = cx.debug_bounds("details-pane").expect("details pane");
-    assert!(
-        f32::from(pane.right()) <= 1100.5,
-        "the pane ends at {} in a 1100 px window",
-        f32::from(pane.right())
-    );
-    assert!(centre >= centre_min - 1., "centre {centre}");
-    assert!(left + centre + right <= 1101., "{left} {centre} {right}");
 }
 
 /// A saved profile for the test Mosquitto. Each spec becomes a valid log rule.
@@ -6814,7 +6785,7 @@ fn a_log_of_the_profile_writes_the_messages_and_off_stops_the_file(cx: &mut Test
     let ts = line["ts"].as_str().expect("ts").to_string();
     assert_eq!(ts.len(), 29, "{ts}");
     // Off: the next message is not in the file.
-    nav.update(cx, |v, cx| v.set_log_on(rule, false, cx));
+    click_log_switch(cx, &format!("gl/{id}/#"));
     wait(cx, "the stop", |cx| {
         nav.read_with(cx, |v, _| {
             v.log_snapshot()
@@ -6953,10 +6924,12 @@ fn a_profile_switch_stops_the_old_logs_before_it_opens_the_new_ones(cx: &mut Tes
     assert_eq!(records(&file)[0]["payload"], "kept");
 }
 
-/// A log that cannot open turns the rule off and keeps its error on the row.
+/// A log that cannot open turns the rule off and keeps its error on the row. Then the user
+/// removes the cause and turns the log on in the popover. A manual disconnect closes the file,
+/// and a moved file does not get the records of the next connection.
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
-fn a_failed_open_turns_the_rule_off_and_keeps_the_error(cx: &mut TestAppContext) {
+fn a_failed_log_turns_off_and_a_disconnect_closes_the_log_file(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().expect("dir");
     // The file path is a folder: the writer cannot open it.
     std::fs::create_dir(dir.path().join("a.jsonl")).expect("folder");
@@ -6974,6 +6947,53 @@ fn a_failed_open_turns_the_rule_off_and_keeps_the_error(cx: &mut TestAppContext)
             "{stat:?}"
         );
     });
+
+    std::fs::remove_dir(dir.path().join("a.jsonl")).expect("remove the folder");
+    // The toast of the failure covers the Connect button until it ends.
+    settle_dialog(cx);
+    cx.executor().advance_clock(Duration::from_secs(10));
+    settle_dialog(cx);
+    click(cx, "connect");
+    wait(cx, "the disconnect", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
+    });
+    click_log_switch(cx, &format!("gl/{id}/#"));
+    assert!(nav.read_with(cx, |v, _| v.any_log_on()));
+    let connect = |cx: &mut VisualTestContext| {
+        click(cx, "connect");
+        wait(cx, "connection", |cx| {
+            nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+        });
+        subscribe(cx, &nav, &format!("gl/{id}/#"));
+    };
+    connect(cx);
+    publish(cx, &format!("gl/{id}/a"), "one", true);
+    wait(cx, "the first record", |_| {
+        records(&dir.path().join("a.jsonl")).len() == 1
+    });
+    click(cx, "connect");
+    wait(cx, "the disconnect", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
+    });
+    let moved = dir.path().join("old.jsonl");
+    std::fs::rename(dir.path().join("a.jsonl"), &moved).expect("rename");
+    connect(cx);
+    publish(cx, &format!("gl/{id}/a"), "two", false);
+    wait(cx, "the record in the new file", |_| {
+        records(&dir.path().join("a.jsonl")).len() == 1
+    });
+    let old = std::fs::read_to_string(&moved).expect("old file");
+    assert_eq!(old.lines().count(), 1, "the moved file got a record");
+}
+
+/// Opens the Logs popover of the status bar, clicks the switch of the rule and closes it.
+#[cfg(feature = "broker-tests")]
+fn click_log_switch(cx: &mut VisualTestContext, filter: &str) {
+    click(cx, "logs-button");
+    draw_twice(cx);
+    click(cx, format!("log-switch-{filter}").leak());
+    cx.simulate_keystrokes("escape");
+    draw_twice(cx);
 }
 
 /// The failure of an old attempt does not turn off a newer attempt of the rule. This is a
@@ -7005,42 +7025,6 @@ fn a_failure_of_an_old_attempt_does_not_turn_off_a_newer_attempt(cx: &mut TestAp
         v.log_reports(cx);
         assert!(!v.any_log_on());
     });
-}
-
-/// A manual disconnect closes the log files. A moved file does not get the records of the next
-/// connection: the log opens the configured path again.
-#[cfg(feature = "broker-tests")]
-#[gpui_kit::test]
-fn a_manual_disconnect_closes_the_log_and_connect_opens_the_path_again(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().expect("dir");
-    let id = rid();
-    let (mut cx, nav, _rule) = open_logging(cx, &id, dir.path());
-    let cx = &mut cx;
-    let connect = |cx: &mut VisualTestContext| {
-        click(cx, "connect");
-        wait(cx, "connection", |cx| {
-            nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
-        });
-        subscribe(cx, &nav, &format!("gl/{id}/#"));
-    };
-    connect(cx);
-    publish(cx, &format!("gl/{id}/a"), "one", true);
-    wait(cx, "the first record", |_| {
-        records(&dir.path().join("a.jsonl")).len() == 1
-    });
-    click(cx, "connect");
-    wait(cx, "the disconnect", |cx| {
-        nav.read_with(cx, |v, _| v.status.state == ConnState::Disconnected)
-    });
-    let moved = dir.path().join("old.jsonl");
-    std::fs::rename(dir.path().join("a.jsonl"), &moved).expect("rename");
-    connect(cx);
-    publish(cx, &format!("gl/{id}/a"), "two", false);
-    wait(cx, "the record in the new file", |_| {
-        records(&dir.path().join("a.jsonl")).len() == 1
-    });
-    let old = std::fs::read_to_string(&moved).expect("old file");
-    assert_eq!(old.lines().count(), 1, "the moved file got a record");
 }
 
 /// A rule that the user adds to a command line profile stays after a disconnect and a connect.
