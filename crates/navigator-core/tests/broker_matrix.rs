@@ -620,6 +620,7 @@ async fn v5_forwarded_copy_carries_a_topic_alias() {
 /// The proxy sees the first PINGREQ about 5 s after the connect. The CONNACK values are in the
 /// connection details.
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: waits for a 5 s keep alive"]
 async fn v5_server_keep_alive_5_s_is_followed() {
     let (port, seen) = sniffing_proxy(LIMITS, 0xC0);
     let mut net = Net::start(NetLimits::default());

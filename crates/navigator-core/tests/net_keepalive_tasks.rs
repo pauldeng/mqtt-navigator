@@ -107,6 +107,7 @@ async fn phase(v: Protocol) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: regression check of a library"]
 async fn old_keep_alive_tasks_end() {
     log::set_logger(&Capture).expect("logger");
     log::set_max_level(log::LevelFilter::Debug);

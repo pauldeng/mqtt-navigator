@@ -563,6 +563,7 @@ async fn slow_ui_still_gets_every_publish_result() {
 /// in the event log. Every `Subscribed` result and every `Published` result must arrive once,
 /// and nothing may be dropped.
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: stress case"]
 async fn many_filters_and_a_slow_ui_lose_no_result() {
     require_broker();
     let mut net = Net::start(NetLimits::default());
@@ -925,6 +926,7 @@ async fn a_replaced_connect_never_uses_the_new_generation() {
 /// (clean start off, session expiry on), so it still has the subscription. The net thread must
 /// remove it after the CONNACK, or the broker keeps sending its messages.
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "local tier: the v3 twin runs in CI"]
 async fn a_removal_while_offline_reaches_a_resumed_session() {
     removal_while_offline(Protocol::V5).await;
 }

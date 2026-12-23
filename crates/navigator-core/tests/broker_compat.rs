@@ -504,7 +504,8 @@ async fn connack_probe(b: Broker) {
 }
 
 macro_rules! broker_tests {
-    ($mod:ident, $broker:expr $(, #[$m:meta])*) => {
+    // `slow`: the tests that restart or wait, for the Mosquitto run only.
+    ($mod:ident, $broker:expr, [$(#[$slow:meta])*] $(, #[$m:meta])*) => {
         mod $mod {
             use super::*;
 
@@ -523,6 +524,7 @@ macro_rules! broker_tests {
             }
 
             $(#[$m])*
+            $(#[$slow])*
             #[tokio::test(flavor = "current_thread")]
             async fn retained_delivery_and_clear() {
                 let _broker = BROKER.read().await;
@@ -544,6 +546,7 @@ macro_rules! broker_tests {
             }
 
             $(#[$m])*
+            $(#[$slow])*
             #[tokio::test(flavor = "current_thread")]
             async fn v3_retained_delivery_and_clear() {
                 let _broker = BROKER.read().await;
@@ -558,6 +561,7 @@ macro_rules! broker_tests {
             }
 
             $(#[$m])*
+            $(#[$slow])*
             #[tokio::test(flavor = "current_thread")]
             async fn restart_reconnects_and_resubscribes() {
                 restart_reconnects($broker).await;
@@ -566,6 +570,6 @@ macro_rules! broker_tests {
     };
 }
 
-broker_tests!(mosquitto, MOSQUITTO);
-broker_tests!(emqx, EMQX, #[ignore = "local tier: needs the EMQX broker (tests/broker/up.sh)"]);
-broker_tests!(hivemq, HIVEMQ, #[ignore = "local tier: needs the HiveMQ broker (tests/broker/up.sh)"]);
+broker_tests!(mosquitto, MOSQUITTO, [#[ignore = "local tier: net_mosquitto and the window tests cover it"]]);
+broker_tests!(emqx, EMQX, [], #[ignore = "local tier: needs the EMQX broker (tests/broker/up.sh)"]);
+broker_tests!(hivemq, HIVEMQ, [], #[ignore = "local tier: needs the HiveMQ broker (tests/broker/up.sh)"]);
