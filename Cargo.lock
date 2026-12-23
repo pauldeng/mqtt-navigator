@@ -4681,7 +4681,7 @@ dependencies = [
 
 [[package]]
 name = "navigator-app"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -4711,7 +4711,7 @@ dependencies = [
 
 [[package]]
 name = "navigator-core"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4739,7 +4739,7 @@ dependencies = [
 
 [[package]]
 name = "navigator-update"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "dirs 7.0.0",
  "minisign",

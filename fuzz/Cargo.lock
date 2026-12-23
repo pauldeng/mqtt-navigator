@@ -731,7 +731,7 @@ checksum = "bc0287524726960e07b119cebd01678f852f147742ae0d925e6a520dca956126"
 
 [[package]]
 name = "navigator-core"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "base64",
  "bytes",
@@ -800,9 +800,9 @@ dependencies = [
 
 [[package]]
 name = "ntex"
-version = "4.9.2"
+version = "4.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aacd2b5350aaa6be51f3f5fefccd2072c80046e01c6fb1f39f8d1ecb64ee0f84"
+checksum = "46f5a491de858ef34f70692bf5df6f1475d9c7fb43e1dac4e9ee53c158843e66"
 dependencies = [
  "atoi_simd",
  "base64",
@@ -814,6 +814,7 @@ dependencies = [
  "httparse",
  "httpdate",
  "log",
+ "memchr",
  "mime",
  "ntex-bytes",
  "ntex-codec",
@@ -837,6 +838,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "simdutf8",
+ "slab",
  "thiserror",
  "urly",
  "uuid",
@@ -845,9 +847,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-bytes"
-version = "1.15.4"
+version = "1.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cdda494c2768eb94bcbe248d874ec433f828f44f5bff112c4609104ae3e6631"
+checksum = "d45eb65dd12b423b6aa05c6523921a278805df647b6d2eeaa65de73fee272948"
 dependencies = [
  "bytes",
  "serde",
@@ -865,9 +867,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-dispatcher"
-version = "4.5.0"
+version = "4.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7935537f0976378641da25069cfe2f8fdc5e604800c68b38669ed7847bec148"
+checksum = "5ab4a0be6b1d82b8ccdc35e066be6146f08cf85ba0b3c48dd269d7dbed04d0da"
 dependencies = [
  "log",
  "ntex-codec",
@@ -890,13 +892,14 @@ dependencies = [
 
 [[package]]
 name = "ntex-h2"
-version = "4.6.0"
+version = "4.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35bd7bb2f70692d1ac33d5f84cf2296c1a4e8452ad6efb67ee4b2115b9259129"
+checksum = "a15fac7722db3ce05b00bde15facc0b05468c059ca491068e52f2cc739b3fbce"
 dependencies = [
  "bitflags",
  "fastrand",
  "foldhash",
+ "hashbrown",
  "log",
  "ntex-bytes",
  "ntex-codec",
@@ -913,9 +916,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-http"
-version = "2.2.0"
+version = "2.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52f5c2916347dfb81fcfb87df76d650197781a4fe54501acc7c7ecec1ade9714"
+checksum = "7420907018dce3632769f3382a19c9d12ae61ab67600defe6b25f4e11c84f45e"
 dependencies = [
  "foldhash",
  "futures-core",
@@ -929,18 +932,18 @@ dependencies = [
 
 [[package]]
 name = "ntex-httparse"
-version = "2.4.2"
+version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97cb46332c754436d816a71b875d6e4b85c5c5335b062bbc51e76528289e8196"
+checksum = "1284cc52c7ffe8546f9cc7ba558634d31b04ad4793f0b03ac89a16f936392d1a"
 dependencies = [
  "simdutf8",
 ]
 
 [[package]]
 name = "ntex-io"
-version = "4.8.0"
+version = "4.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6189bbc3da76e1aec3139199d02140d7c18840b9713be04d1b9ff4c17517e4db"
+checksum = "ab897ba03f63793a9306975c014bcf175e70b996edffb8ca70bea6e5cabcca2c"
 dependencies = [
  "bitflags",
  "log",
@@ -1001,9 +1004,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-net"
-version = "4.12.3"
+version = "4.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce38ec56a25537b1b2571be081fe139a4f7c21b75f229b0aebccf027d695112b"
+checksum = "dd2ac05056fbf8839e41e5b97b2938a7d9de11bd0c7df595b1d6faff78ae1d14"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -1029,9 +1032,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-polling"
-version = "4.3.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9e543f337adfb0bf486062939da559d6a68774845039cc6f470ddbc7e987200"
+checksum = "07d6c01cf3c91969e1515487bc4d3752e209acd504625964bc31abfb666b05b0"
 dependencies = [
  "cfg-if",
  "concurrent-queue",
@@ -1055,9 +1058,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-rt"
-version = "4.10.0"
+version = "4.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc2c29c66306ef35d91aa390859e7fd48887833bf4a131616de93f498e25812a"
+checksum = "fc91d05a264987a6ba26a26555f0abab40494d01c2d12c2b82711850f73c1484"
 dependencies = [
  "async-channel",
  "atomic-waker",
@@ -1083,9 +1086,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-server"
-version = "4.6.2"
+version = "4.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd14afabb015192704ff79dc2bcaf50e1deb35e0cf6ccc2482662d18302560a1"
+checksum = "e3139cd71ebbaa9ac3f6ee5a396a8d7f4acd1a76fd73f76fff837ec9ad9beb59"
 dependencies = [
  "async-channel",
  "event-listener",
@@ -1107,9 +1110,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-service"
-version = "5.8.0"
+version = "5.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6d942109caac3b8c3f21332fb35d842aca3ad60a6c97cedc707eabb6a70a96f"
+checksum = "f4417dd94507a9e8cd6a477eef2d244bad429a084a2f0a91e858225ff48a8ccf"
 dependencies = [
  "foldhash",
  "log",
@@ -1119,9 +1122,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-tls"
-version = "4.8.0"
+version = "4.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94890868264e04ba1d63fcc810e317340e474541e091b83fd985e0bba9e7b37b"
+checksum = "a2ce8188301a93409560bd9b61882d5cfc62e7ccb62851b25e586041bbad794d"
 dependencies = [
  "base64",
  "foreign-types-shared",
@@ -1136,6 +1139,7 @@ dependencies = [
  "ntex-util",
  "openssl",
  "openssl-sys",
+ "pin-project-lite",
  "thiserror",
  "windows-sys",
  "x509-parser",
@@ -1144,9 +1148,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-util"
-version = "4.11.0"
+version = "4.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ccfbc525b3b9db6f5be352f75ceb42febf1234ab97b01e8d2fd85f37275cbec"
+checksum = "2136d415222a1f7a6b9ab8c7f7c3ab7ae0c14e374e211acd344062a968f5b1cc"
 dependencies = [
  "backoff",
  "bitflags",
@@ -1253,9 +1257,9 @@ checksum = "cfe21416a02c693fb9f980befcb230ecc70b0b3d1cc4abf88b9675c4c1457f0c"
 
 [[package]]
 name = "openssl"
-version = "0.10.82"
+version = "0.10.83"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4de8111e94a56adca7ebfe6c365b6d42f99deb69b74b6becacd4204e2f193aa2"
+checksum = "5afbb421262f92493420c49d81f59a59357241666f42859ed77403785685df51"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -1267,13 +1271,13 @@ dependencies = [
 
 [[package]]
 name = "openssl-macros"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
+checksum = "69b95b14a57dba1226deefbd9a1199f14bd1e8fbe47f87166ce2af627c8f7842"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1284,18 +1288,18 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "openssl-src"
-version = "300.6.1+3.6.3"
+version = "400.1.0+4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
+checksum = "beb32669a3bd9a4c093f25e7a91a39e6ccc8cf66f60e5acc3c6e1dbd5140ee0e"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.118"
+version = "0.9.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
+checksum = "22848cd05d6e4ca75458b03a9723dfec6c9d8827032e53a0d1dc32f2a6e06608"
 dependencies = [
  "cc",
  "libc",
@@ -1797,9 +1801,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -1807,7 +1811,7 @@ dependencies = [
  "pin-project-lite",
  "socket2",
  "tokio-macros",
- "windows-sys",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -1823,9 +1827,9 @@ dependencies = [
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
  "tracing-attributes",
@@ -1834,13 +1838,13 @@ dependencies = [
 
 [[package]]
 name = "tracing-attributes"
-version = "0.1.31"
+version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1912,9 +1916,9 @@ dependencies = [
 
 [[package]]
 name = "urly"
-version = "1.4.1"
+version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "073de4d561f3a66a8cab95efe5e9ddcaad55b665a6fcd8636baf74e24dd2cf0e"
+checksum = "b72dab80f8eae440625ffdec3f784c391a1ab84745ad80cd130e81127aa8e3dd"
 dependencies = [
  "http",
  "ntex-bytes",
@@ -1923,9 +1927,9 @@ dependencies = [
 
 [[package]]
 name = "uuid"
-version = "1.29.3"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
@@ -2052,6 +2056,12 @@ name = "windows-link"
 version = "0.100.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
+
+[[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
 
 [[package]]
 name = "windows-result"

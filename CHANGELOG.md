@@ -4,6 +4,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.16] - 2026-12-23
+
 ### Added
 
 - An About dialog (Settings > About MQTT Navigator…, or "Help: About…" in the command palette). It shows the version, links, the licences, the system, the graphics adapter and the display scale. It replaces the renderer and version lines of the settings menu.
@@ -398,7 +400,8 @@ First version.
 - The `ms-mqtt-client` library has no limit for the packet size. The app uses a local patch.
 - Software rendering is only partly tested. On Linux the app starts with the Mesa lavapipe driver. Windows WARP, virtual machines and remote desktops are not tested.
 
-[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.15...HEAD
+[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.16...HEAD
+[0.2.16]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.15...v0.2.16
 [0.2.15]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.14...v0.2.15
 [0.2.14]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.13...v0.2.14
 [0.2.13]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.12...v0.2.13
