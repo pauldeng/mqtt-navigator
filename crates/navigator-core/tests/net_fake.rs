@@ -117,7 +117,8 @@ async fn drain_until_quiet(
 /// Makes the tests of one case, each for one transport and one version. The cases are the
 /// diagonal: every transport and every version is used, and the code that differs between the
 /// two versions or the four transports is reached at least once. A twin can carry an `#[ignore]`
-/// attribute: the CI tier runs one or two twins of a case, the local tier runs all of them.
+/// attribute: CI runs one or two twins of a case, the local tier runs all of them. A `cfg_attr`
+/// ignore keeps a case in the Windows and macOS jobs, but not in the Linux job.
 macro_rules! wires {
     ($case:ident: $($(#[$m:meta])* $name:ident $t:ident $v:ident),+ $(,)?) => {
         mod $case {
