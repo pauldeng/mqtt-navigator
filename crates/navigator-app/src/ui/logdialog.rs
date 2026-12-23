@@ -733,8 +733,7 @@ impl Render for LogDialog {
         let weak = cx.entity().downgrade();
         let f = self.fields;
         let example = example_line(&f, self.protocol);
-        v_flex()
-            .key_context(super::DIALOG_BODY)
+        super::dialog_body(v_flex())
             .gap_3()
             .child(
                 v_flex()
@@ -937,8 +936,7 @@ impl Render for LogFooter {
         };
         let dialog = self.dialog.clone();
         let danger = cx.theme().danger;
-        v_flex()
-            .key_context(super::DIALOG_BODY)
+        super::dialog_body(v_flex())
             .gap_2()
             .children(problem.map(|p| {
                 div()

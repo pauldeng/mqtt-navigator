@@ -486,8 +486,7 @@ impl Navigator {
                     .child(div().flex_1().min_w_0().child(value))
             };
             let w = weak.clone();
-            let body = v_flex()
-                .key_context(DIALOG_BODY)
+            let body = dialog_body(v_flex())
                 .gap_3()
                 .text_sm()
                 .child(
@@ -568,8 +567,7 @@ impl Navigator {
                 .w(ui(420.).to_pixels(window.rem_size()))
                 .child(body)
                 .footer(
-                    h_flex()
-                        .key_context(DIALOG_BODY)
+                    dialog_body(h_flex())
                         .gap_2()
                         .justify_end()
                         .child(

@@ -19,13 +19,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+// A cached view loses its controls for a screen reader. This one draws again while one is on.
+use gpui_kit::base::cached_unless_a11y;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::{
     Button, ButtonVariants, DropdownButton, Toggle, ToggleGroup, ToggleVariants,
 };
 use gpui_kit::component::command::{Command as PaletteList, CommandItem, CommandState};
 use gpui_kit::component::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Enter as InputEnter, Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::DropdownMenu;
@@ -109,6 +111,25 @@ const LIST_CONTEXT: &str = "NavigatorList";
 const HIST_CONTEXT: &str = "NavigatorHistory";
 /// The key context of the body and the footer of a dialog of the app (see `init`).
 pub(crate) const DIALOG_BODY: &str = "DialogBody";
+
+/// The body or the footer of a dialog of the app. It keeps Enter for the control that has the
+/// focus. gpui-kit confirms, and so closes, a dialog on each Enter that no control claims: Enter
+/// in an input with a wrong value would lose the form.
+pub(crate) fn dialog_body<E: InteractiveElement>(element: E) -> E {
+    element
+        .key_context(DIALOG_BODY)
+        // The dialog turns this action of an input into its confirm.
+        .on_action(|enter: &InputEnter, _, cx| {
+            if enter.secondary || enter.shift {
+                cx.propagate();
+            }
+        })
+        .on_key_down(|event, window, _| {
+            if event.keystroke.key == "enter" && !event.keystroke.modifiers.modified() {
+                window.prevent_default();
+            }
+        })
+}
 
 /// A key binding. `secondary-` is the main key of the platform: Cmd on macOS, Ctrl on Windows
 /// and Linux. (`KeyBinding::new` panics on `secondary-`.)
@@ -3437,14 +3458,14 @@ impl Navigator {
                         .text_color(muted)
                         .child(options_text(&options)),
                 )
-                .child(div().key_context(DIALOG_BODY).child(Self::options_form(
+                .child(dialog_body(div()).child(Self::options_form(
                     weak.clone(),
                     filter.clone(),
                     options,
                     locked,
                 )))
                 .footer(
-                    h_flex().key_context(DIALOG_BODY).justify_end().child(
+                    dialog_body(h_flex()).justify_end().child(
                         Button::new("sub-options-close")
                             .label("Close")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
@@ -3624,11 +3645,11 @@ impl Navigator {
                     .w_full()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        self.sub_list
-                            .clone()
-                            .cached(StyleRefinement::default().size_full()),
-                    )
+                    .child(cached_unless_a11y(
+                        self.sub_list.clone().into(),
+                        StyleRefinement::default().size_full(),
+                        window,
+                    ))
                     .vertical_scrollbar(&self.subs_scroll),
             )
             .when(show_remove_hash_hint(&self.subs), |d| {
@@ -3663,9 +3684,11 @@ impl Navigator {
             // The jobs, under the subscriptions. Their height is the rows, up to a part of the
             // window: a cached view takes no height from its content.
             .children(self.sched_height(window).map(|h| {
-                self.sched_view
-                    .clone()
-                    .cached(StyleRefinement::default().w_full().h(h))
+                cached_unless_a11y(
+                    self.sched_view.clone().into(),
+                    StyleRefinement::default().w_full().h(h),
+                    window,
+                )
             }))
     }
 
@@ -5249,9 +5272,11 @@ impl Render for Navigator {
         // The pane keeps its last frame until an input of it changes (see `sync_details`).
         self.sync_details(cx);
         let details = show_details.then(|| {
-            self.pane
-                .clone()
-                .cached(StyleRefinement::default().size_full())
+            cached_unless_a11y(
+                self.pane.clone().into(),
+                StyleRefinement::default().size_full(),
+                window,
+            )
         });
         if std::mem::take(&mut self.pane_reset) {
             cx.defer_in(window, |v, window, cx| v.reset_panes(window, cx));
