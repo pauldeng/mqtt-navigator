@@ -24,7 +24,7 @@ ntex-net = { version = "4.15.2", features = ["tokio"] }
 ntex-service = "5.10.3"
 ntex-tls = { version = "4.13.0", features = ["openssl"] }
 ntex-util = "4.12.1"
-openssl = { version = "0.10.82", features = ["vendored"] }
+openssl = { version = "0.10.83", features = ["vendored"] }
 # The OS trust store (Windows store, macOS keychain, Linux files) for the default TLS trust. OpenSSL
 # reads none of them from a vendored build. Not rustls: it adds only rustls-pki-types.
 rustls-native-certs = "0.8.5"
