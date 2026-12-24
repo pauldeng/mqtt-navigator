@@ -1,5 +1,6 @@
-//! Colour theme presets. Each preset names one light and one dark theme. The theme files are
-//! the gpui-kit JSON files in `assets/themes/`, embedded in the binary (see THIRD-PARTY-NOTICES.md).
+//! Colour theme presets. Each preset names one light and one dark theme. The theme files are the
+//! JSON files in `assets/themes/`, embedded in the binary. "Joe" is our own theme. The others come
+//! from gpui-kit (see THIRD-PARTY-NOTICES.md).
 //! Pattern: based (`theme/presets.rs`, MIT) and Zedis (`window_setup.rs`, Apache-2.0).
 
 use gpui_kit::component::{Theme, ThemeMode as ComponentMode, ThemeRegistry};
@@ -64,6 +65,7 @@ pub static PRESETS: &[Preset] = &[
     ),
     // Tokyo Night has no light theme: its light side is the gpui-kit default.
     preset("tokyo-night", "Tokyo Night", "Default Light", "Tokyo Night"),
+    preset("joe", "Joe", "Joe Light", "Joe Dark"),
 ];
 
 /// The preset with this id. An unknown id gives the default.
@@ -72,7 +74,7 @@ pub fn preset_by_id(id: &str) -> &'static Preset {
 }
 
 /// The embedded theme files.
-const FILES: [(&str, &str); 7] = [
+const FILES: [(&str, &str); 8] = [
     (
         "catppuccin",
         include_str!("../../../assets/themes/catppuccin.json"),
@@ -101,6 +103,7 @@ const FILES: [(&str, &str); 7] = [
         "tokyonight",
         include_str!("../../../assets/themes/tokyonight.json"),
     ),
+    ("joe", include_str!("../../../assets/themes/joe.json")),
 ];
 
 /// Loads the embedded theme files into the registry. A file that fails is logged and skipped.
@@ -471,7 +474,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(FILES.len(), 7);
+        assert_eq!(FILES.len(), 8);
     }
 
     #[test]
@@ -482,6 +485,139 @@ mod tests {
         assert_eq!(ids.len(), PRESETS.len());
         assert_eq!(preset_by_id("nope").id, "default");
         assert_eq!(preset_by_id("flexoki").label, "Flexoki");
+    }
+
+    /// Joe is our own theme, so we own its contrast (`docs/ui-design.md` section 5). The colours
+    /// are the ones that the app paints: after `apply`, with each tint on its real surface.
+    #[gpui_kit::test]
+    fn joe_is_readable_in_both_modes(cx: &mut gpui_kit::TestAppContext) {
+        use super::composite;
+        use crate::ui::{contrast, row_look};
+        use navigator_core::settings::ThemeMode;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::load_embedded(ThemeRegistry::global_mut(cx));
+        });
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let t = cx.update(|cx| {
+                super::apply("joe", mode, None, cx);
+                Theme::global(cx).clone()
+            });
+            let input = composite(t.input_background(), t.background);
+            let mut weak = Vec::new();
+            let mut check = |what: String, fg, bg, least: f32| {
+                let c = contrast(composite(fg, bg), bg);
+                if c < least {
+                    weak.push(format!("{what}: {c:.2}, needs {least}"));
+                }
+            };
+
+            let texts = [
+                ("text", t.foreground),
+                ("muted", t.muted_foreground),
+                ("danger", t.danger),
+                ("warning", t.warning),
+                ("success", t.success),
+                ("link", t.link),
+            ];
+            for (on, bg) in [
+                ("content", t.background),
+                ("title bar", t.title_bar),
+                ("popup", t.popover),
+            ] {
+                for (name, fg) in texts {
+                    check(format!("{name} on {on}"), fg, bg, 4.5);
+                }
+                check(format!("focus border on {on}"), t.ring, bg, 3.);
+            }
+            // A button with no border (a red one) shows only the halo: the ring colour at 50%, as
+            // gpui-kit paints it.
+            for (on, bg) in [("content", t.background), ("title bar", t.title_bar)] {
+                check(format!("focus halo on {on}"), t.ring.alpha(0.5), bg, 3.);
+            }
+
+            // Rows: hover, selected with the list focus, selected without it.
+            for (state, selected, focused) in [
+                ("hover", false, true),
+                ("selected", true, true),
+                ("selected without focus", true, false),
+            ] {
+                let look = row_look(&t, selected, focused);
+                let tint = look.bg.or(look.hover_bg.map(|h| h.color));
+                let bg = composite(tint.expect("each state has a tint"), t.background);
+                for (name, fg) in [
+                    ("text", look.fg.unwrap_or(t.foreground)),
+                    ("muted", look.muted.unwrap_or(t.muted_foreground)),
+                    ("danger", t.danger),
+                    ("warning", t.warning),
+                ] {
+                    check(format!("{name} on a {state} row"), fg, bg, 4.5);
+                }
+            }
+
+            for (state, bg) in [
+                ("normal", t.primary),
+                ("hover", t.primary_hover),
+                ("pressed", t.primary_active),
+            ] {
+                check(format!("primary {state}"), t.primary_foreground, bg, 4.5);
+            }
+            // The connection button shows the address of the broker in the muted colour.
+            for (state, bg) in [
+                ("normal", t.button),
+                ("hover", t.button_hover),
+                ("pressed", t.button_active),
+            ] {
+                check(
+                    format!("muted, button {state}"),
+                    t.muted_foreground,
+                    bg,
+                    4.5,
+                );
+            }
+            for (state, tint) in [
+                ("normal", t.button_danger),
+                ("hover", t.button_danger_hover),
+                ("pressed", t.button_danger_active),
+            ] {
+                let bg = composite(tint, t.background);
+                check(
+                    format!("danger {state}"),
+                    t.button_danger_foreground,
+                    bg,
+                    4.5,
+                );
+            }
+
+            check("input border".into(), t.input, input, 3.);
+            check("placeholder".into(), t.muted_foreground, input, 4.5);
+            check("switch thumb, off".into(), t.switch_thumb, t.switch, 3.);
+            check("switch thumb, on".into(), t.switch_thumb, t.primary, 3.);
+            check("scrollbar".into(), t.scrollbar_thumb, t.background, 3.);
+            for (i, dot) in [
+                t.chart_1, t.chart_2, t.chart_3, t.chart_4, t.chart_5, t.blue, t.green, t.yellow,
+                t.magenta, t.cyan,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                check(format!("subscription dot {i}"), dot, t.background, 3.);
+            }
+
+            // JSON text, also while it is selected.
+            for name in ["property", "string", "number", "boolean", "constant"] {
+                let fg = t
+                    .highlight_theme
+                    .style(name)
+                    .and_then(|s| s.color)
+                    .expect("the theme sets the JSON colours");
+                check(format!("JSON {name}"), fg, t.background, 4.5);
+                check(format!("selected JSON {name}"), fg, t.selection, 4.5);
+            }
+            check("selected text".into(), t.foreground, t.selection, 4.5);
+
+            assert!(weak.is_empty(), "{mode:?}: {weak:#?}");
+        }
     }
 
     /// The theme of each preset in each mode is applied as the app applies it (`apply`), so the

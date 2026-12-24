@@ -242,7 +242,7 @@ Not used yet: `Spinner`, `Button::loading`, `Popover` with `TextView` (update no
 
 ## 5. Theme
 
-- Light and dark come from gpui-kit theme files. The app bundles seven theme families (JSON files in `assets/themes/`, notices in [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)) and the gpui-kit default.
+- Light and dark come from theme files. The app bundles eight theme families (JSON files in `assets/themes/`) and the gpui-kit default. "Joe" is our own theme. The other seven come from gpui-kit (notices in [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)).
 - A **preset** pairs one light and one dark theme:
 
   | Preset | Light | Dark |
@@ -255,7 +255,9 @@ Not used yet: `Spinner`, `Button::loading`, `Popover` with `TextView` (update no
   | Mellifluous | Mellifluous Light | Mellifluous Dark |
   | macOS Classic | macOS Classic Light | macOS Classic Dark |
   | Tokyo Night | Default Light | Tokyo Night |
+  | Joe | Joe Light | Joe Dark |
 
+- **Joe** has warm neutral surfaces and one orange accent. The orange is for the main button, the selection, the focus and the caret. It never shows a status: warnings are yellow, errors are a cool red and links are blue. Text on orange is near-black, because white has a contrast of only 2.5:1. Many tokens are set because their gpui-kit fallback is weak with this accent. The unit test `joe_is_readable_in_both_modes` checks the contrast.
 - Setting "Appearance": **System** (default), Light, Dark. The settings menu of the title bar has two submenus, "Appearance" and "Theme". The command palette has "Appearance: …" and "Theme: …" entries. The app saves `ui.theme_mode` and `ui.theme_preset`. An unknown preset id means "default".
 - The app applies the saved preset before the first window opens, so the first frame has the right colours. After each change it sets the font size, the font families and the caret blink again, because a theme change resets them.
 - System mode follows the OS. Use `cx.observe_window_appearance` and `Theme::sync_system_appearance`. This is an event; there is no polling.

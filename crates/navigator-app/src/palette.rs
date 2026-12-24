@@ -808,6 +808,9 @@ pub static COMMANDS: &[Entry] = &[
         Cmd::ThemePreset("tokyo-night"),
         |f| preset_not(f, "tokyo-night"),
     ),
+    e("theme-joe", "Theme: Joe", Cmd::ThemePreset("joe"), |f| {
+        preset_not(f, "joe")
+    }),
     e(
         "memory-64",
         "Memory limit: 64 MiB",

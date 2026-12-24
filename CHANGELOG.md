@@ -4,6 +4,10 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- The colour theme **Joe**, light and dark: warm neutral surfaces with one orange accent. Choose it in Settings > Theme, or with "Theme: Joe" in the command palette.
+
 ### Changed
 
 - The CI tier of the tests is smaller. Slow, layout and most fault-injection tests moved to the local tier, and several window tests are merged. New window tests connect with TLS and with a password, and check Follow and a wrong subscription filter. The Linux CI job runs clippy once, with all features.

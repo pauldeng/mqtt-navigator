@@ -4,7 +4,7 @@ This file covers the files that live in the repository. The release workflow app
 
 ## Bundled colour themes
 
-The JSON files in [`assets/themes/`](assets/themes/) come unchanged from [gpui-kit](https://github.com/longbridge/gpui-kit/tree/main/themes). They are embedded in the app. gpui-kit is licensed under Apache-2.0 (Copyright 2024 - 2026 Longbridge). Each theme keeps the licence of its upstream project.
+The JSON files in [`assets/themes/`](assets/themes/) come unchanged from [gpui-kit](https://github.com/longbridge/gpui-kit/tree/main/themes), except `joe.json`. That file is part of this project and has its licence. They are embedded in the app. gpui-kit is licensed under Apache-2.0 (Copyright 2024 - 2026 Longbridge). Each theme keeps the licence of its upstream project.
 
 | Theme | Upstream | Licence | Copyright |
 |---|---|---|---|
