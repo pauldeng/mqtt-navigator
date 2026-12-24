@@ -32,13 +32,13 @@ Status: `done`, `dropped` (with a reason), `better` (we do more than the referen
 | Publish | topic, payload, QoS, retain, Ctrl+Enter | Always-visible composer, Text and Hex, acknowledgement result, Drafts and Sent recall, Format | P1, P5 | better |
 | Clear retained | single topic, confirm | Same | P5 | done |
 | Broker statistics (`$SYS`) | special view | Normal topics in the tree | — | dropped (YAGNI) |
-| Theme | light/dark | System, Light, Dark override, plus 8 colour presets (see below) | P5 | better |
+| Theme | light/dark | System, Light, Dark override, plus 9 colour presets (see below) | P5 | better |
 | Drop counter, memory use | buffer fill percent when paused | Always in the status bar | P1, P3 | better |
 | Profile import/export | none | JSON, connection profiles only, no secrets | P4 | better |
 | Auto update | none | Signed GitHub Releases updates. Not run on Windows and macOS yet. | P6 | better |
 | macOS build | none | One universal DMG (arm64 and x64), macOS 15 or later. Built by the release workflow. | P6 | better |
 | Memory limit | fixed buffer | One limit, 32 MiB to 2 GiB, default 128 MiB. Soft limit: batch eviction | P5 | better |
-| Theme presets | none | Default, Catppuccin, Solarized, Everforest, Flexoki, Mellifluous, macOS Classic, Tokyo Night. Ayu and Gruvbox wait for a licence check. | P5 | better |
+| Theme presets | none | Default, Catppuccin, Solarized, Everforest, Flexoki, Mellifluous, macOS Classic, Joe, Tokyo Night. Ayu and Gruvbox wait for a licence check. | P5 | better |
 | Command palette | none | `Ctrl/Cmd+K`. Most actions are in it. | P5 | better |
 | Diagnostics | none | "Open the log folder" and "Copy diagnostics" (no secrets) | P5 | better |
 | Update check | none | Once at start, no timer, can be turned off; notice for deb and read-only installs | P6 | better |
