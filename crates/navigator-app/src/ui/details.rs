@@ -290,7 +290,7 @@ pub(super) struct DetailsPane {
 struct Inputs {
     shown: Option<Shown>,
     topic: Option<(String, Option<NodeId>)>,
-    /// "Clear retained" is on offer.
+    /// "Delete retained message" is on offer.
     retained: bool,
     /// The details are in the sheet of a narrow window.
     sheet: bool,
@@ -615,6 +615,8 @@ impl Navigator {
                     .is_some_and(|t| !t.is_empty())
             }),
             has_retained: self.has_retained() && !stats,
+            delete_below: self.delete_below_target().is_some() && !stats,
+            deleting: self.clear_batch.is_some(),
             can_copy: pane.can_copy(shown.as_ref()),
             wrap: pane.insp.wrap,
             number: (pane.insp.choice.pick == DecoderPick::Number)
@@ -1234,7 +1236,7 @@ impl Navigator {
     }
 
     /// The sheet closes before an action fills the composer.
-    fn close_details_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_details_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stats_open = false;
         if self.sheet_open {
             self.sheet_open = false;
@@ -1317,7 +1319,7 @@ impl Navigator {
             let (weak, topic) = (weak.clone(), topic.clone());
             dialog
                 .title(format!(
-                    "Clear the retained message on {}?",
+                    "Delete the retained message on \"{}\"?",
                     display_safe(&topic)
                 ))
                 .child(
@@ -1337,7 +1339,7 @@ impl Navigator {
                         .child(
                             Button::new("clear-retained-ok")
                                 .danger()
-                                .label("Clear retained message")
+                                .label("Delete from broker")
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let topic = topic.clone();
@@ -2147,7 +2149,7 @@ impl DetailsPane {
     }
 
     /// The `⋯` menu of the header: Copy topic, Copy payload, Publish to this topic, Reply,
-    /// Decoder, Wrap, Expand and, last, Clear retained….
+    /// Decoder, Wrap, Expand and, last, Delete retained message….
     fn render_details_menu(&self, inputs: &Inputs, cx: &mut Context<Self>) -> impl IntoElement {
         let nav = self.nav.clone();
         let pane = cx.entity().downgrade();
@@ -2243,7 +2245,7 @@ impl DetailsPane {
                 }
                 if retained {
                     menu = menu.separator().item(
-                        item("Clear retained…", |_, w, cx| {
+                        item("Delete retained message…", |_, w, cx| {
                             // The menu closes first and gives the focus to its button. The
                             // dialog then gives it back there.
                             cx.defer_in(w, |v, w, cx| v.confirm_clear_retained(w, cx));

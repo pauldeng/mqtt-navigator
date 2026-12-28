@@ -54,6 +54,7 @@ pub enum Cmd {
     EditAndPublish,
     Reply,
     ClearRetained,
+    DeleteRetainedBelow,
     FocusPublishTopic,
     Send,
     PayloadMode(PayloadMode),
@@ -122,6 +123,10 @@ pub struct Facts {
     pub paused: bool,
     /// There is a list row, a topic or a dropped count to clear.
     pub can_clear: bool,
+    /// The selected topic has topics below it, and broker statistics do not show.
+    pub delete_below: bool,
+    /// A delete of retained messages runs.
+    pub deleting: bool,
     pub follow: bool,
     pub two_lines: bool,
     pub details_open: bool,
@@ -431,7 +436,7 @@ pub static COMMANDS: &[Entry] = &[
     e("resume", "Resume", Cmd::Resume, |f| f.paused),
     e(
         "clear-messages",
-        "Messages: Clear…",
+        "Messages: Clear local…",
         Cmd::ClearMessages,
         |f| f.can_clear,
     ),
@@ -621,9 +626,15 @@ pub static COMMANDS: &[Entry] = &[
     e("reply", "Reply", Cmd::Reply, |f| f.has_reply),
     e(
         "clear-retained",
-        "Clear the retained message…",
+        "Broker: Delete retained message…",
         Cmd::ClearRetained,
         |f| f.has_retained && f.connected,
+    ),
+    e(
+        "delete-retained-below",
+        "Broker: Delete retained below…",
+        Cmd::DeleteRetainedBelow,
+        |f| f.delete_below && f.connected,
     ),
     e(
         "focus-publish-topic",
@@ -976,6 +987,7 @@ pub fn available(f: &Facts) -> Vec<&'static Entry> {
 pub fn disabled_reason(e: &Entry, f: &Facts) -> Option<&'static str> {
     const SELECT: &str = "Select a subscription first.";
     match (e.cmd, f.sub_qos) {
+        (Cmd::DeleteRetainedBelow, _) if f.deleting => Some("A retained delete is running."),
         (Cmd::SubQos(_) | Cmd::SubOptions | Cmd::SubRetry | Cmd::SubRemove, None) => Some(SELECT),
         (Cmd::SubRemove, Some(_)) if f.sub_removing && !f.sub_remove_failed => {
             Some("Wait for the broker to confirm the removal.")

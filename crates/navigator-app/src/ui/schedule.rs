@@ -134,6 +134,7 @@ impl Navigator {
     /// A user action ends the connection: no publish goes out from now on, before the status
     /// comes.
     pub(super) fn sched_block(&mut self, cx: &mut Context<Self>) {
+        self.batch_disconnect(cx);
         self.sched.blocked_gen = Some(self.gate.generation());
         if self.sched.wave.take().is_some() {
             self.sched.jobs.connection_changed(false, Instant::now());

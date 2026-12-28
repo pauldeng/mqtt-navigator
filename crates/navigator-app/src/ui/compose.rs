@@ -1486,7 +1486,7 @@ impl ComposerPane {
                         .debug_selector(|| "clear-hint-text".into())
                         .flex_1()
                         .min_w_0()
-                        .child("The payload is empty. Publish clears the retained message of this topic."),
+                        .child("The payload is empty. Publish deletes the retained message from the broker."),
                 )
         });
 

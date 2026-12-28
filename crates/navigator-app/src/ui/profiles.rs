@@ -501,13 +501,14 @@ impl Navigator {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let weak = weak.clone();
             alert
-                .title("Clear all messages of this connection?")
+                .title("Clear local messages?")
                 .description(
-                    "This removes the message list, the topic tree and the topic History. \
-                     Subscriptions and the composer stay.",
+                    "This removes the message list, the topic tree and the topic History in \
+                     this window. Subscriptions and the composer stay. The broker keeps its \
+                     retained messages.",
                 )
                 .confirm()
-                .ok_text("Clear")
+                .ok_text("Clear local")
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text("Cancel")
                 .on_ok(move |_, _, cx| {
