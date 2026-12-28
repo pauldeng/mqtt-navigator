@@ -8,7 +8,8 @@ use std::sync::atomic::AtomicBool;
 use gpui_kit::base::cached_unless_a11y;
 use gpui_kit::component::InteractiveElementExt as _;
 use gpui_kit::component::button::{Toggle, ToggleGroup};
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
+use gpui_kit::component::input::{Editor, EditorState, Position};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -438,6 +439,7 @@ impl ComposerPane {
         self.format_task = None;
         self.json_warning = None;
         self.json_task = None;
+        self.mark_json_error(None, cx);
         if self.json_lang {
             self.json_lang = false;
             self.payload
@@ -743,6 +745,7 @@ impl ComposerPane {
             self.json_task = None;
             self.json_warning = None;
             self.set_json_lang(false, cx);
+            self.mark_json_error(None, cx);
             return;
         }
         let snapshot = self.payload.read(cx).value();
@@ -750,18 +753,46 @@ impl ComposerPane {
         self.json_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { decode::json_valid(text.as_bytes()) })
+                .spawn(async move {
+                    decode::json_valid(text.as_bytes())
+                        .map_err(|e| (decode::json_error_spot(&text, &e), e.message))
+                })
                 .await;
             this.update(cx, |v, cx| {
                 if v.mode != PayloadMode::Json || v.payload.read(cx).value() != snapshot {
                     return;
                 }
-                v.json_warning = result.as_ref().err().cloned();
                 v.set_json_lang(result.is_ok(), cx);
+                let error = result.err();
+                // After the language: an editor setting can clear the diagnostics.
+                v.mark_json_error(
+                    error.as_ref().and_then(|(s, m)| Some(((*s)?, m.clone()))),
+                    cx,
+                );
+                v.json_warning = error.map(|(_, message)| message);
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    /// Underlines the character of a JSON error in the editor, with `message` on pointer hover.
+    /// `None` removes the mark. An open hover message of the old mark goes too.
+    fn mark_json_error(&mut self, error: Option<((u32, u32), String)>, cx: &mut Context<Self>) {
+        self.payload.update(cx, |e, cx| {
+            e.clear_diagnostic_popover(cx);
+            let Some(diagnostics) = e.diagnostics_mut() else {
+                return;
+            };
+            diagnostics.clear();
+            if let Some(((line, column), message)) = error {
+                let range = Position::new(line, column)..Position::new(line, column + 1);
+                diagnostics.push(
+                    Diagnostic::new(range, message).with_severity(DiagnosticSeverity::Warning),
+                );
+            }
+            cx.notify();
+        });
     }
 
     /// Changes the highlighting only when it changes, so typing keeps a stable editor.
@@ -1407,11 +1438,23 @@ impl ComposerPane {
             div().text_xs().text_color(theme.danger).child(e)
         } else if let Some(w) = self.json_warning.clone().filter(|_| !self.clear_hint) {
             // An empty payload that clears a retained message is right: only the hint shows.
-            div()
+            // Normal text: the warning colour is hard to read as small text on a light
+            // background. The icon has the colour.
+            h_flex()
                 .debug_selector(|| "json-warning".into())
+                .gap_1()
                 .text_xs()
-                .text_color(theme.warning)
-                .child(format!("{w} Publish still sends it as is."))
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .xsmall()
+                        .text_color(theme.warning),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(format!("{w} Publish still sends it as is.")),
+                )
         } else {
             div()
                 .text_xs()
