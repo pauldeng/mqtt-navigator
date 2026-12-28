@@ -4,6 +4,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.17] - 2026-12-29
+
 ### Added
 
 - The colour theme **Joe**, light and dark: warm neutral surfaces with one orange accent. Choose it in Settings > Theme, or with "Theme: Joe" in the command palette.
@@ -420,7 +422,8 @@ First version.
 - The `ms-mqtt-client` library has no limit for the packet size. The app uses a local patch.
 - Software rendering is only partly tested. On Linux the app starts with the Mesa lavapipe driver. Windows WARP, virtual machines and remote desktops are not tested.
 
-[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.16...HEAD
+[Unreleased]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.17...HEAD
+[0.2.17]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.16...v0.2.17
 [0.2.16]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.15...v0.2.16
 [0.2.15]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.14...v0.2.15
 [0.2.14]: https://github.com/pauldeng/mqtt-navigator/compare/v0.2.13...v0.2.14
