@@ -558,6 +558,9 @@ impl Navigator {
                 } else {
                     "Switch connection"
                 })
+                // gpui-kit 1.2 focuses a Primary OK, so Enter would switch. The switch removes the
+                // messages: Danger keeps the focus on Cancel (docs/ui-design.md, "Copy").
+                .ok_variant(ButtonVariant::Danger)
                 .cancel_text("Cancel")
                 .on_ok(move |_, window, cx| {
                     weak.update(cx, |v, cx| {
