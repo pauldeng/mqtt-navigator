@@ -1162,6 +1162,25 @@ mod tests {
     }
 
     #[test]
+    fn delete_below_needs_a_connection_and_a_parent_topic_and_no_running_delete() {
+        let id = "delete-retained-below";
+        let mut f = Facts {
+            delete_below: true,
+            ..Facts::default()
+        };
+        assert!(!ids(&f).contains(&id));
+        f.connected = true;
+        assert!(ids(&f).contains(&id));
+        let e = COMMANDS.iter().find(|e| e.id == id).expect("entry");
+        assert_eq!(disabled_reason(e, &f), None);
+        f.deleting = true;
+        assert_eq!(
+            disabled_reason(e, &f),
+            Some("A retained delete is running.")
+        );
+    }
+
+    #[test]
     fn details_open_is_listed_while_the_details_are_closed() {
         let closed = Facts::default();
         assert!(ids(&closed).contains(&"details-open"));
