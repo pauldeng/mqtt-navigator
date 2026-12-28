@@ -349,7 +349,10 @@ impl Navigator {
             None => "Not connected.",
             Some(wave) => {
                 // The sheet of a narrow window covers the status bar.
-                self.close_details_sheet(window, cx);
+                // Not in a wide window: it would also close the broker statistics.
+                if self.sheet_open {
+                    self.close_details_sheet(window, cx);
+                }
                 self.clear_batch = Some(ClearBatch::new(topics, wave));
                 self.batch_flush(cx);
                 cx.notify();
