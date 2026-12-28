@@ -9,9 +9,11 @@ All notable changes to this project are in this file. The format follows [Keep a
 - The colour theme **Joe**, light and dark: warm neutral surfaces with one orange accent. Choose it in Settings > Theme, or with "Theme: Joe" in the command palette.
 - Import from MQTT Explorer: the **Import** menu of the connection sheet reads the connections of MQTT Explorer. Passwords and certificate files are not imported.
 - The composer underlines the place of a JSON error. The message shows on pointer hover.
+- **Delete retained below…** deletes all known retained messages below the selected topic, with a confirmation, progress and **Cancel** in the status bar. It is in the new header menu **⋯ Message actions** and in the command palette ("Broker: Delete retained below…").
 
 ### Changed
 
+- **Clear** now means this app only, and **Delete** means the broker. The trash button in the header is now the **⋯ Message actions** menu with **Clear local messages…**. **Clear retained…** is now **Delete retained message…**.
 - The **Import…** button of the connection sheet is now the **Import** menu.
 - The JSON warning under the payload has normal text and a warning icon, so it is easy to read in a light theme.
 - gpui-kit 1.2. A menu opens with its checked item highlighted, and the arrow keys start there. Home and End go to the first and the last item. A typed letter highlights an item.
