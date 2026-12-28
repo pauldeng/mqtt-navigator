@@ -1249,6 +1249,7 @@ impl ConnectionSheet {
                 let id = p.id;
                 let active = !self.is_new && self.origin.id == id;
                 row(format!("profile:{id}").into())
+                    .debug_selector(move || format!("profile-row-{id}"))
                     .selected(active)
                     .accessibility_label(p.name.clone())
                     .child(

@@ -1137,8 +1137,9 @@ impl Navigator {
                         )
                         .child("Passwords are not imported. Type them again after the import."),
                 )
+                // Enter runs the focused button. It never closes the dialog by itself.
                 .footer(
-                    h_flex()
+                    dialog_body(h_flex())
                         .justify_end()
                         .gap_2()
                         .child(
@@ -1234,12 +1235,7 @@ impl Navigator {
             .filter(|p| without_certificates.contains(&p.id))
             .map(|p| p.name.clone())
             .collect();
-        self.needs_password.extend(
-            profiles
-                .iter()
-                .filter(|p| p.username.is_some())
-                .map(|p| p.id),
-        );
+        self.needs_password.extend(&ids);
         self.settings.profiles.extend(profiles);
         self.profiles_changed(window, cx);
         if let Some(sheet) = self.sheet.as_ref().and_then(WeakEntity::upgrade) {
