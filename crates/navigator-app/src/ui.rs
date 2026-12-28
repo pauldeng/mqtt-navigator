@@ -8,6 +8,7 @@ mod logdialog;
 mod logs;
 pub(crate) use logs::quit_app;
 mod profiles;
+mod retained;
 mod schedule;
 mod step;
 use profiles::{choose_text, display_name, host_port};
@@ -185,7 +186,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("enter", NoAction, Some("JumpStrip")),
         // In a dialog of the app, Enter submits only from a text input. Any other control (a
         // button, a switch, a tab) takes its own Enter: without this the dialog takes it as
-        // "confirm" (Clear retained would close without a clear, Cancel of Schedule would start
+        // "confirm" (Delete retained message would close without a delete, Cancel of Schedule would start
         // the job). An input of the dialog submits on its own `PressEnter` event.
         KeyBinding::new("enter", NoAction, Some(DIALOG_BODY)),
         // In a narrow window, Enter opens the details sheet of the selected row.
@@ -1091,6 +1092,10 @@ pub struct Navigator {
     tree_reveal: Option<TreeReveal>,
     /// The Sort button of the Tree header. Escape in its menu returns the focus here.
     sort_focus: FocusHandle,
+    /// The "Message actions" button of the header. A closed menu or dialog gives it the focus.
+    actions_focus: FocusHandle,
+    /// The running delete of retained messages (see `ui/retained.rs`).
+    clear_batch: Option<retained::ClearBatch>,
     /// The message log writer (see `logs.rs`).
     logs: crate::logwriter::LogWriter,
     /// The last snapshot of the writer.
@@ -1467,6 +1472,8 @@ impl Navigator {
             tree_paint: None,
             tree_reveal: None,
             sort_focus: cx.focus_handle(),
+            actions_focus: cx.focus_handle(),
+            clear_batch: None,
             tz,
             logs,
             log_snap: crate::logwriter::Snapshot::default(),
@@ -2515,6 +2522,7 @@ impl Navigator {
                     // One pane sync, one scheduler restart and one redraw for the whole batch.
                     v.sync_details(cx);
                     v.sched_flush(cx);
+                    v.batch_flush(cx);
                     cx.notify();
                 });
                 // The events left the log: the net thread may have room to send more.
@@ -2533,6 +2541,7 @@ impl Navigator {
         self.apply_event(ev, cx);
         self.sync_details(cx);
         self.sched_flush(cx);
+        self.batch_flush(cx);
         cx.notify();
     }
 
@@ -2564,6 +2573,7 @@ impl Navigator {
             }
             // Also a result of an older connection: its publish was in flight.
             self.sched_result(*op_id, result, cx);
+            self.batch_result(*op_id, result);
             // The line shows the newest send only. A late result of an older send is ignored.
             if self.last_result.as_ref().is_some_and(|(id, _)| id == op_id) {
                 self.last_result = Some((*op_id, text));
@@ -2630,6 +2640,7 @@ impl Navigator {
                         }
                         v.status = status;
                         v.sched_connection(cx);
+                        v.batch_flush(cx);
                         cx.notify();
                     }
                 });
@@ -3973,16 +3984,7 @@ impl Navigator {
                     .accessibility_label(if paused { "Resume" } else { "Pause" })
                     .on_click(cx.listener(|v, _, _, cx| v.toggle_pause(cx))),
             )
-            .child(
-                Button::new("clear-messages")
-                    .debug_selector(|| "clear-messages".into())
-                    .small()
-                    .ghost()
-                    .icon(gpui_kit::assets::IconName::Trash)
-                    .tooltip("Clear messages")
-                    .disabled(!self.can_clear())
-                    .on_click(cx.listener(|v, _, window, cx| v.confirm_clear_messages(window, cx))),
-            )
+            .child(self.render_message_actions(cx))
     }
 
     /// Active filters as small chips, each with a clear button. The text filter has its own
@@ -5003,6 +5005,7 @@ impl Navigator {
         let s = self.store.stats();
         let drops = self.shown_drops();
         let details_button = self.details_button(drops, cx);
+        let progress = self.batch_status(cx);
         let show = status_items(&StatusFacts {
             encrypted: self.profile.as_ref().map(|p| p.transport.is_encrypted()),
             verify_tls: self.profile.as_ref().is_none_or(|p| p.verify_tls),
@@ -5049,6 +5052,7 @@ impl Navigator {
             h_flex()
                 .gap_3()
                 .text_xs()
+                .children(progress)
                 .child(
                     h_flex()
                         .gap_1()

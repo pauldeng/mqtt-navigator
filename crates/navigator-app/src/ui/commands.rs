@@ -74,6 +74,7 @@ impl Navigator {
             Cmd::EditAndPublish => self.edit_and_publish(window, cx),
             Cmd::Reply => self.reply(window, cx),
             Cmd::ClearRetained => self.confirm_clear_retained(window, cx),
+            Cmd::DeleteRetainedBelow => self.confirm_delete_below(window, cx),
             Cmd::FocusPublishTopic => self
                 .comp
                 .update(cx, |c, cx| c.focus_publish_topic(window, cx)),
@@ -251,6 +252,7 @@ impl Navigator {
             Cmd::CopyTopic
             | Cmd::PublishToTopic
             | Cmd::ClearRetained
+            | Cmd::DeleteRetainedBelow
             | Cmd::ShowAll
             | Cmd::ShowMore => now.topic != at_open.topic,
             Cmd::SubQos(_) | Cmd::SubOptions | Cmd::SubRetry | Cmd::SubRemove => {
@@ -320,9 +322,12 @@ impl Navigator {
                     *current,
                     *reason,
                 );
+                // The usual MQTT words find the broker actions too.
+                let broker = matches!(id.as_ref(), "clear-retained" | "delete-retained-below");
                 CommandItem::new()
                     .label(label.clone())
                     .keywords([id])
+                    .keywords(broker.then_some("clear retained"))
                     .child(move |_, cx| {
                         let muted = cx.theme().muted_foreground;
                         h_flex()

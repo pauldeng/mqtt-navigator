@@ -283,7 +283,7 @@ fn a_message_goes_through_the_broker_and_comes_back_as_received_and_in_the_pane(
         nav.read_with(cx, |v, cx| v.pane.read(cx).insp.full == "two")
     });
 
-    // "Clear retained…" in the `⋯` menu of the pane: the menu closes first, and Cancel gives the
+    // "Delete retained message…" in the `⋯` menu of the pane: the menu closes first, and Cancel gives the
     // focus back to the button, not to the root.
     insert_msg_retained(cx, &nav, &topic);
     draw_twice(cx);
@@ -304,7 +304,7 @@ fn a_message_goes_through_the_broker_and_comes_back_as_received_and_in_the_pane(
         cx.update(|w, _| more.is_focused(w)),
         "the button of the pane has no focus after Cancel"
     );
-    // Tab to "Clear retained message" and Enter presses that button (the dialog does not take
+    // Tab to "Delete from broker" and Enter presses that button (the dialog does not take
     // the Enter as its own confirm and close).
     click(cx, "details-more");
     cx.run_until_parked();
@@ -1261,7 +1261,7 @@ fn the_broker_keeps_the_newest_retained_message_until_an_empty_one_clears_it(
     clear_kept(cx, &nav, &[&control]);
 }
 
-/// "Clear retained…" in the `⋯` menu of the details pane, for a message that the broker keeps:
+/// "Delete retained message…" in the `⋯` menu of the details pane, for a message that the broker keeps:
 /// after the confirmation the broker keeps nothing for the topic.
 #[cfg(feature = "broker-tests")]
 #[gpui_kit::test]
@@ -1285,11 +1285,11 @@ fn clear_retained_in_the_details_menu_clears_the_topic_at_the_broker(cx: &mut Te
     click(cx, "details-more");
     cx.run_until_parked();
     draw_twice(cx);
-    // "Clear retained…" is the last item.
+    // "Delete retained message…" is the last item.
     cx.simulate_keystrokes("end enter");
     cx.run_until_parked();
     draw_twice(cx);
-    // Cancel has the focus. Tab goes to "Clear retained message".
+    // Cancel has the focus. Tab goes to "Delete from broker".
     cx.simulate_keystrokes("tab");
     press(cx, "enter");
     settle_dialog(cx);
@@ -2084,7 +2084,7 @@ fn the_paused_tree_header_fits_a_360_px_centre_and_the_rows_stay_when_the_pane_o
             "retained-only",
             "sort-topics",
             "pause",
-            "clear-messages",
+            "message-actions",
         ] {
             let b = cx.debug_bounds(s).expect(s);
             assert!(
@@ -2202,7 +2202,7 @@ fn tab_reaches_the_message_list(cx: &mut TestAppContext) {
     assert!(!focused(&mut cx));
     // Some controls (the QoS list and the buttons of the header) come before the list in the Tab
     // order, so the test presses Tab until the list has the focus. No row is selected.
-    for _ in 0..7 {
+    for _ in 0..8 {
         if focused(&mut cx) {
             break;
         }
@@ -3908,7 +3908,7 @@ fn insert_msg(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topic: &str, 
     });
 }
 
-/// Stores a retained message of `topic` and selects it (the retained flag makes "Clear retained…"
+/// Stores a retained message of `topic` and selects it (the retained flag makes "Delete retained message…"
 /// show while connected).
 #[cfg(feature = "broker-tests")]
 fn insert_msg_retained(cx: &mut VisualTestContext, nav: &Entity<Navigator>, topic: &str) {
@@ -4513,20 +4513,17 @@ fn clear_drops_what_came_before_it_and_keeps_the_rest(cx: &mut TestAppContext) {
 
     // The button asks first. Escape keeps the rows, and also Enter: the focus is on Cancel.
     for key in ["escape", "enter"] {
-        click(cx, "clear-messages");
-        cx.run_until_parked();
-        draw_twice(cx);
+        choose_clear_local(cx);
         press(cx, key);
         settle_dialog(cx);
         assert!(
-            cx.debug_bounds("clear-messages").is_some()
+            cx.debug_bounds("message-actions").is_some()
                 && !cx.update(gpui_kit::component::WindowExt::has_active_dialog),
             "{key} did not close the question"
         );
         assert!(nav.read_with(cx, |v, _| v.can_clear()), "{key} cleared");
     }
-    click(cx, "clear-messages");
-    cx.run_until_parked();
+    choose_clear_local(cx);
     confirm_question(cx);
     wait(cx, "Clear", |cx| nav.read_with(cx, |v, _| !v.can_clear()));
 }
@@ -5162,6 +5159,16 @@ fn confirm_question(cx: &mut VisualTestContext) {
     press(cx, "enter");
 }
 
+/// "Clear local messages…", the first item of the header "⋯" menu.
+fn choose_clear_local(cx: &mut VisualTestContext) {
+    click(cx, "message-actions");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+}
+
 /// Time for a closing dialog to leave and to give the focus back, with a draw in each step.
 fn settle_dialog(cx: &mut VisualTestContext) {
     for _ in 0..8 {
@@ -5383,16 +5390,16 @@ fn a_cron_job_every_second_publishes_about_once_a_second(cx: &mut TestAppContext
 /// The focus returns to the list when a confirm dialog closes: one dialog, two in a row, and one
 /// from the palette. One window. It needs no broker.
 #[gpui_kit::test]
-fn a_confirm_dialog_gives_the_focus_back_to_the_list_in_every_flow(cx: &mut TestAppContext) {
+fn a_confirm_dialog_gives_the_focus_back_in_every_flow(cx: &mut TestAppContext) {
     let (mut cx, nav) = open(cx);
-    a_confirm_dialog_gives_the_focus_back_to_the_list(&mut cx, &nav);
-    back_to_back_confirm_dialogs_give_the_focus_back_to_the_list(&mut cx, &nav);
+    a_confirm_dialog_gives_the_focus_back_to_the_menu_button(&mut cx, &nav);
+    back_to_back_confirm_dialogs_give_the_focus_back_to_the_menu_button(&mut cx, &nav);
     clear_from_the_palette_gives_the_focus_back_to_the_list(&mut cx, &nav);
 }
 
 /// A confirm dialog gives the focus back to the control that had it, after its exit. The window
 /// has no focus for a moment, and the root must not take it then. It needs no broker.
-fn a_confirm_dialog_gives_the_focus_back_to_the_list(
+fn a_confirm_dialog_gives_the_focus_back_to_the_menu_button(
     cx: &mut VisualTestContext,
     nav: &Entity<Navigator>,
 ) {
@@ -5400,11 +5407,10 @@ fn a_confirm_dialog_gives_the_focus_back_to_the_list(
     insert_msg(cx, nav, "a/b", "x");
     draw_twice(cx);
     let list = nav.read_with(cx, |v, _| v.list_focus.clone());
+    let actions = nav.read_with(cx, |v, _| v.actions_focus.clone());
     cx.update(|w, cx| list.focus(w, cx));
     // Clear asks first. Tab and Enter choose it, and the app redraws while the dialog leaves.
-    click(cx, "clear-messages");
-    cx.run_until_parked();
-    draw_twice(cx);
+    choose_clear_local(cx);
     assert!(cx.update(|w, cx| w.has_active_dialog(cx)), "no dialog");
     confirm_question(cx);
     for _ in 0..6 {
@@ -5417,27 +5423,26 @@ fn a_confirm_dialog_gives_the_focus_back_to_the_list(
         "Enter did not choose Clear"
     );
     assert!(
-        cx.update(|w, _| list.is_focused(w)),
-        "the list has no focus after the dialog"
+        cx.update(|w, _| actions.is_focused(w)),
+        "the menu button has no focus after the dialog"
     );
 }
 
 /// Two confirm dialogs one after the other: the wait after the first close must not take the
 /// focus while the second one leaves. It needs no broker.
-fn back_to_back_confirm_dialogs_give_the_focus_back_to_the_list(
+fn back_to_back_confirm_dialogs_give_the_focus_back_to_the_menu_button(
     cx: &mut VisualTestContext,
     nav: &Entity<Navigator>,
 ) {
     use gpui_kit::component::WindowExt as _;
     draw_twice(cx);
     let list = nav.read_with(cx, |v, _| v.list_focus.clone());
+    let actions = nav.read_with(cx, |v, _| v.actions_focus.clone());
     for round in 0..2 {
         insert_msg(cx, nav, &format!("a/{round}"), "x");
         draw_twice(cx);
         cx.update(|w, cx| list.focus(w, cx));
-        click(cx, "clear-messages");
-        cx.run_until_parked();
-        draw_twice(cx);
+        choose_clear_local(cx);
         assert!(cx.update(|w, cx| w.has_active_dialog(cx)), "no dialog");
         if round == 1 {
             // The second dialog stays open past 250 ms after the first close (the restore of
@@ -5463,8 +5468,8 @@ fn back_to_back_confirm_dialogs_give_the_focus_back_to_the_list(
         cx.update(|w, cx| w.draw(cx).clear(cx));
     }
     assert!(
-        cx.update(|w, _| list.is_focused(w)),
-        "the list has no focus after the second dialog"
+        cx.update(|w, _| actions.is_focused(w)),
+        "the menu button has no focus after the second dialog"
     );
     assert!(
         !cx.update(|w, cx| w.has_active_dialog(cx)) && !nav.read_with(cx, |v, _| v.can_clear()),
