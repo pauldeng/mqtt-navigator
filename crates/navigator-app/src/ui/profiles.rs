@@ -1023,9 +1023,17 @@ impl Navigator {
             );
             return;
         }
-        let dir = dirs::home_dir().unwrap_or_default();
-        let picked = cx.prompt_for_new_path(&dir, Some("mqtt-navigator-connections.json"));
         cx.spawn_in(window, async move |this, cx| {
+            // The home folder lookup can block (directory services), so it runs in the background.
+            let dir = cx
+                .background_executor()
+                .spawn(async { dirs::home_dir().unwrap_or_default() })
+                .await;
+            let Ok(picked) = cx.update(|_, cx| {
+                cx.prompt_for_new_path(&dir, Some("mqtt-navigator-connections.json"))
+            }) else {
+                return;
+            };
             let Ok(Ok(Some(path))) = picked.await else {
                 return;
             };
