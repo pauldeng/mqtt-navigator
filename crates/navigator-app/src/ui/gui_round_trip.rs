@@ -735,6 +735,16 @@ fn an_import_keeps_a_changed_draft_and_choose_file_opens_the_picker(cx: &mut Tes
         v.settings.profiles.iter().map(|p| p.name.clone()).collect()
     });
     assert!(names.contains(&format!("{name} (2)")), "{names:?}");
+
+    // Export: the home folder lookup runs in the background, then the save picker opens.
+    let out = file.with_file_name("export.json");
+    click(cx, "sheet-export");
+    wait(cx, "the save picker", |cx| cx.did_prompt_for_new_path());
+    let target = out.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    wait(cx, "the export file", |_| out.exists());
+    let text = std::fs::read_to_string(&out).expect("read the export");
+    assert!(text.contains(&format!("{name} (2)")), "{text}");
     std::fs::remove_dir_all(file.parent().expect("dir")).expect("remove");
 }
 
