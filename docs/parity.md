@@ -30,7 +30,7 @@ Status: `done`, `dropped` (with a reason), `better` (we do more than the referen
 | MQTT 5 properties (publish) | none | content-type, response topic, correlation data, expiry, user properties | P5 | better |
 | History | 100 messages or 20 kB per topic | 100 messages per topic (64 KiB each); global budget | P3, P5 | better |
 | Publish | topic, payload, QoS, retain, Ctrl+Enter | Always-visible composer, Text and Hex, acknowledgement result, Drafts and Sent recall, Format | P1, P5 | better |
-| Clear retained | single topic, confirm | Same | P5 | done |
+| Clear retained | single topic, confirm | Same, and all known retained topics below a topic | P5 | done |
 | Broker statistics (`$SYS`) | special view | Normal topics in the tree | — | dropped (YAGNI) |
 | Theme | light/dark | System, Light, Dark override, plus 9 colour presets (see below) | P5 | better |
 | Drop counter, memory use | buffer fill percent when paused | Always in the status bar | P1, P3 | better |

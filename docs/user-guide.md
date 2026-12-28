@@ -236,7 +236,7 @@ The centre pane has two views. Switch with **Messages | Tree**, `Ctrl/Cmd+1` or 
 
 ### Messages
 
-- The header has one row: **Messages | Tree**, the filter field, the direction menu, **Pause** and **Clear messages** (the trash button).
+- The header has one row: **Messages | Tree**, the filter field, the direction menu, **Pause** and **⋯** (**Message actions**).
 - The newest message is at the top. The order is always by time. There is no sorting.
 - Each message has two lines. Line 1 shows the topic, **R** if the message is retained, and the time. Line 2 shows a preview of the payload. QoS and size are in the details pane. If you have more than one subscription, a colour edge at the left shows the subscription.
 - Sent messages show in the same list, with an arrow. A sent message shows its result only when the result is not routine: "Sending…", "Rejected: <reason>", "Timed out" or "Connection closed". "Sent" and "Acknowledged" show in the details and in the composer.
@@ -279,15 +279,44 @@ Each active Show only or direction filter is a tag under the header. Its **×** 
 - A filter change while you pause refreshes the paused message list to the messages of that moment, and it sets the new-message counter to 0. The tree and the Value and History of a topic keep the state of the original **Pause**. This includes the order of the tree in a "Recently updated" sort.
 - The app keeps the values of the pause in memory, inside the memory limit. If more messages than the History size arrive on one topic while you pause, the oldest History rows of the pause go.
 
-### Clear messages
+### Clear and Delete
 
-**Clear messages** (the trash button after **Pause**, or **Messages: Clear…** in the command palette) removes all received and sent messages of the connection. It asks first. It removes the message list, the topic tree, the topic History, the selection and the details, the "Reconnected" markers and the dropped count on screen. A message that the app received before you chose **Clear** does not show, also when it was still in the receive queue.
+Two verbs keep two actions apart:
+
+- **Clear** acts on this app only: the message list, the topic tree and the topic History.
+- **Delete** acts on the broker: retained messages.
+
+The **⋯** button after **Pause** (**Message actions**) has **Clear local messages…**. While you are connected, it also has the **Broker** items.
+
+### Clear local messages
+
+**Clear local messages…** (in **⋯**, or **Messages: Clear local…** in the command palette) removes all received and sent messages of the connection. It asks first. It removes the message list, the topic tree, the topic History, the selection and the details, the "Reconnected" markers and the dropped count on screen. A message that the app received before you chose **Clear** does not show, also when it was still in the receive queue.
 
 These stay: the connection, the subscriptions, the filters, **Pause** (a paused view is empty at once), the composer with its Drafts and Sent, and the message rate. **Follow** turns on again.
 
-The button is off when there is nothing to clear.
+The item is off when there is nothing to clear.
 
-Limit: the app learns which topics have a retained message from the messages that the broker sends and from your own retained publishes. If another client clears a retained message, the broker sends the empty message without the retain flag (unless Retain As Published is on). The app then keeps the **R** mark until you clear the messages and subscribe again. **Clear** removes this knowledge with the topics. **Clear retained…** shows for a topic again when the broker sends its retained message again. The broker keeps its retained messages. **Clear** does not change them.
+Limit: the app learns which topics have a retained message from the messages that the broker sends and from your own retained publishes. If another client clears a retained message, the broker sends the empty message without the retain flag (unless Retain As Published is on). The app then keeps the **R** mark until you clear the messages and subscribe again. **Clear** removes this knowledge with the topics. **Delete retained message…** shows for a topic again when the broker sends its retained message again. The broker keeps its retained messages. **Clear** does not change them.
+
+### Delete retained messages
+
+To delete the retained message of one topic, select the topic and choose **Delete retained message…** in the **⋯** menu of the details pane.
+
+To delete the retained messages below a topic:
+
+1. Select a parent topic, for example `site/a` in the Tree.
+2. Open **⋯** (**Message actions**) and choose **Delete retained below "site/a"…**. The command palette has **Broker: Delete retained below…**. A search for "clear retained" also finds it.
+3. Read the count and the first five topics. Press **Tab** and then **Enter**, or select **Delete from broker**. The delete cannot be undone.
+
+The app sends an empty retained message at QoS 1 to each topic. The status bar shows the progress and a **Cancel** button. **Cancel** stops the sends. Requests that are on their way still finish. A delete adds no rows to the message list. A notification shows the result.
+
+Limits:
+
+- The app deletes only the topics that it knows. To include more, subscribe to `site/a/#` first.
+- It deletes the topics strictly below the selected topic. The selected topic keeps its retained message.
+- The filter and **Pause** do not change the set. A topic that only you published to, and that no subscription matches, is not included.
+- The app does not continue the delete after a reconnect.
+- The app reads the list when you open the question. If a device publishes a new retained value to a listed topic while the delete runs, the delete removes that value too.
 
 ### Details pane
 
@@ -296,7 +325,7 @@ The right pane has two tabs: **Message** and **History**.
 - In a window that is 1 100 px wide or more, the pane opens when you select a message or a topic. Its close button closes it. It stays closed until the next selection. To open it again, use "Details: Open" in the command palette.
 - In a narrower window, a click opens the details as a sheet. If you select with the keyboard, the focus stays in the list. Press **Enter** to open the sheet for the selected row. When you close the sheet, the focus returns to the list.
 - The header shows the full topic (you can select the text) and a **⋯** menu. **Edit and publish** is the one action button.
-- The **⋯** menu has: **Copy topic**, **Copy payload**, **Publish to this topic**, **Reply** (only when the message has a Response Topic), **Decoder**, **Wrap**, **Expand** and **Clear retained…**. Use **Expand** to widen the pane.
+- The **⋯** menu has: **Copy topic**, **Copy payload**, **Publish to this topic**, **Reply** (only when the message has a Response Topic), **Decoder**, **Wrap**, **Expand** and **Delete retained message…**. Use **Expand** to widen the pane.
 - **Message:** the full payload. Choose a **decoder** in the **⋯** menu: Auto, Text, JSON, Hex, Base64, Base64URL, Base64 → Hex, Base64URL → Hex or Number. Auto decides in this order:
   1. JSON, if the content type is `application/json` or ends with `+json`, or if the payload starts and ends like `{…}` or `[…]` (spaces around it do not count).
   2. Text, if the payload format flag says UTF-8, or if the payload is valid UTF-8.
@@ -328,7 +357,7 @@ The composer stays open after Publish. To close it, select **✕** at the end of
 The result shows below the payload and, if it is not routine, in the list row. A long result uses a maximum of three lines. A short result is: "Sending…", "Sent" (QoS 0), "Acknowledged" (QoS 1), or "Rejected: <ReasonName>", for example "Rejected: NotAuthorized". If the broker sent a reason string, the text is "Rejected: <ReasonName>: <reason string>". The app shows no hex code. A message can also end with "No acknowledgement after 10 s." or "Unknown: the connection closed before the result." (a closed connection does not show whether the broker got the message) The app checks the message before it sends it. An error then shows under the composer, for example "Connect to a broker first." When you are not connected, Publish is off. The 10 s timeout also ends the session (see [Troubleshooting](#other-connection-problems)).
 
 - **Text, Hex or JSON:** the switch is always visible. A Hex payload sends exact bytes. Write the bytes as hex digits. Spaces are ignored.
-- **Clear a retained message:** turn **Retain** on, leave the payload empty and select **Publish**. The composer then says "The payload is empty. Publish clears the retained message of this topic."
+- **Delete a retained message:** turn **Retain** on, leave the payload empty and select **Publish**. The composer then says "The payload is empty. Publish deletes the retained message from the broker."
 - **JSON** sends the same bytes as Text. The composer checks the payload: valid JSON gets syntax colours. Invalid JSON shows a warning under the payload, for example "The payload is not valid JSON: … Publish still sends it as is." The editor underlines the place of the error. Put the pointer on the underline to see the message. You can still publish it. Text and JSON keep the same text when you switch between them.
 - The **⋯** menu of the composer has: **Beautify JSON**, **Minify JSON**, **Convert to Base64**, **Convert to Base64URL**, **Schedule…**, **History…** and **Properties** (MQTT 5).
 - **Beautify JSON** indents the JSON payload. **Minify JSON** removes all spaces and line breaks outside strings. Both keep the key order. They work up to 1 MiB, in Text and JSON mode.
@@ -339,14 +368,15 @@ The result shows below the payload and, if it is not routine, in the list row. A
 - Drafts and Sent share a budget of 1 MiB. The app removes the oldest entries first.
 - The command palette entry **Publish** opens the composer first when it is closed. It does not send a draft that you cannot see.
 
-**Publish to this topic**, **Edit and publish** and **Reply** open the composer and fill it. They never send. **Clear retained…** is different: after you confirm, it publishes an empty retained message at QoS 1.
+**Publish to this topic**, **Edit and publish** and **Reply** open the composer and fill it. They never send. **Delete retained message…** is different: after you confirm, it publishes an empty retained message at QoS 1.
 
 | Action | Effect |
 |---|---|
 | Publish to this topic | In the details **⋯** menu. Sets the topic. Keeps the payload. |
 | Edit and publish | The button in the details pane. Copies topic, exact payload bytes, QoS, retain and properties (MQTT 3.1.1: no properties). A payload that is not valid UTF-8 opens in Hex mode. Off when the full payload is not stored ("The full payload is not stored."). |
 | Reply | In the details **⋯** menu. Shows only when the message has a Response Topic. Sets that topic and copies the correlation data (MQTT 3.1.1: no correlation data). The payload is empty. |
-| Clear retained… | In the details **⋯** menu. Shows only while you are connected and the topic has a retained message. After you confirm, it sends an empty retained message at QoS 1. |
+| Delete retained message… | In the details **⋯** menu. Shows only while you are connected and the topic has a retained message. After you confirm, it sends an empty retained message at QoS 1. |
+| Delete retained below… | In the header **⋯** menu. Shows the topic. Shows only while you are connected and the selected topic has topics below it. After you confirm, it deletes each known retained message below the topic. |
 
 ### Publish on a schedule
 
