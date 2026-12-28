@@ -143,7 +143,19 @@ QoS 1 does not guarantee that the app shows each message. If the app queue or th
 ### Other actions
 
 - **Export…** saves the connection profiles as JSON. The file has no secrets.
-- **Import…** reads such a file. The app never overwrites a connection. It adds a suffix such as " (2)" to a name that exists.
+- **Import > Import Navigator connections…** reads such a file. The app never overwrites a connection. It adds a suffix such as " (2)" to a name that exists.
+- **Import > Import from MQTT Explorer…** reads the connections of MQTT Explorer. See below.
+
+### Import from MQTT Explorer
+
+The app looks for the `settings.json` file of MQTT Explorer in its usual folder. If it finds the file, it shows the path and asks. **Choose file…** reads another file. If it finds no file, the file picker opens. The Microsoft Store version of MQTT Explorer uses another folder: choose the file yourself.
+
+The import takes the name, host, port, transport, WebSocket path, certificate check, user name, client ID and subscriptions. It uses MQTT 3.1.1. A client ID that MQTT Explorer made by itself gets a new one, so the two apps do not disconnect each other.
+
+- Passwords are not imported. Type each one again. After the import, the sheet shows the first imported connection that has a user name, if the sheet has no unsaved change.
+- Certificate and key files are not imported. A notification names these connections. Add the files again.
+- A QoS 2 subscription becomes QoS 1.
+- A connection that is not valid is skipped, and the notification says so.
 - **Delete connection…** also removes the saved password.
 - If you save a connection that is active, the status bar shows "Reconnect to apply your changes." Select **Reconnect**.
 - If you choose another connection while you are not connected, the app only selects it. Select **Connect** to connect. If you choose another connection while connected, the app asks first. Messages of the old connection are removed.
@@ -317,7 +329,7 @@ The result shows below the payload and, if it is not routine, in the list row. A
 
 - **Text, Hex or JSON:** the switch is always visible. A Hex payload sends exact bytes. Write the bytes as hex digits. Spaces are ignored.
 - **Clear a retained message:** turn **Retain** on, leave the payload empty and select **Publish**. The composer then says "The payload is empty. Publish clears the retained message of this topic."
-- **JSON** sends the same bytes as Text. The composer checks the payload: valid JSON gets syntax colours. Invalid JSON shows a warning under the payload, for example "The payload is not valid JSON: … Publish still sends it as is." You can still publish it. Text and JSON keep the same text when you switch between them.
+- **JSON** sends the same bytes as Text. The composer checks the payload: valid JSON gets syntax colours. Invalid JSON shows a warning under the payload, for example "The payload is not valid JSON: … Publish still sends it as is." The editor underlines the place of the error. Put the pointer on the underline to see the message. You can still publish it. Text and JSON keep the same text when you switch between them.
 - The **⋯** menu of the composer has: **Beautify JSON**, **Minify JSON**, **Convert to Base64**, **Convert to Base64URL**, **Schedule…**, **History…** and **Properties** (MQTT 5).
 - **Beautify JSON** indents the JSON payload. **Minify JSON** removes all spaces and line breaks outside strings. Both keep the key order. They work up to 1 MiB, in Text and JSON mode.
 - **Convert to Base64** and **Convert to Base64URL** (in the composer **⋯** menu) encode the bytes that Publish would send now. For example, Hex `48 65 6c 6c 6f` becomes `SGVsbG8=` (Base64) or `SGVsbG8` (Base64URL, no padding). The text goes in the payload box, and the mode changes to Text. The focus returns to the payload box. The old draft goes to Drafts if it is unsent and not empty (a payload that you sent stays in Sent). The two items are off when the payload has no bytes, or when the Hex text is not valid. To go back, open the old draft in **History…**. The items work up to 256 KiB of text in the payload box (spaces in Hex count).
