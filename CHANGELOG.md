@@ -7,9 +7,13 @@ All notable changes to this project are in this file. The format follows [Keep a
 ### Added
 
 - The colour theme **Joe**, light and dark: warm neutral surfaces with one orange accent. Choose it in Settings > Theme, or with "Theme: Joe" in the command palette.
+- Import from MQTT Explorer: the **Import** menu of the connection sheet reads the connections of MQTT Explorer. Passwords and certificate files are not imported.
+- The composer underlines the place of a JSON error. The message shows on pointer hover.
 
 ### Changed
 
+- The **Import…** button of the connection sheet is now the **Import** menu.
+- The JSON warning under the payload has normal text and a warning icon, so it is easy to read in a light theme.
 - gpui-kit 1.2. A menu opens with its checked item highlighted, and the arrow keys start there. Home and End go to the first and the last item. A typed letter highlights an item.
 - The Switch connection question has a danger button. Cancel keeps the focus, so Enter cancels, as in the other questions.
 - The CI tier of the tests is smaller. Slow, layout and most fault-injection tests moved to the local tier, and several window tests are merged. New window tests connect with TLS and with a password, and check Follow and a wrong subscription filter. The Linux CI job runs clippy once, with all features.
