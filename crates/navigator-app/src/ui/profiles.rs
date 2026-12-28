@@ -1,9 +1,12 @@
 //! Profiles, settings and secrets of the main window. All file and keyring work runs in the
 //! background. Its result comes back as an event that calls one of these methods.
 
+use std::path::{Path, PathBuf};
+
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::notification::Notification;
+use navigator_core::mqtt_explorer::{self, Imported};
 use navigator_core::net::Transport;
 use navigator_core::profile::{dedupe_names, export_profiles, import_profiles};
 use navigator_core::settings::Load;
@@ -29,6 +32,63 @@ fn count_text(n: usize, verb: &str) -> String {
         1 => format!("{verb} 1 connection."),
         n => format!("{verb} {n} connections."),
     }
+}
+
+/// The places where MQTT Explorer keeps `settings.json`. `os` is `std::env::consts::OS`. The app
+/// looks only at these files. The last entry of macOS and Linux is for the store packages.
+fn explorer_candidates(os: &str, config: Option<PathBuf>, home: Option<PathBuf>) -> Vec<PathBuf> {
+    let store = match os {
+        "macos" => {
+            Some("Library/Containers/de.t7n.apps.mqtt-explorer/Data/Library/Application Support")
+        }
+        "linux" => Some("snap/mqtt-explorer/current/.config"),
+        _ => None,
+    };
+    let store = store.zip(home).map(|(dir, home)| home.join(dir));
+    [config, store]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("MQTT-Explorer").join("settings.json"))
+        .collect()
+}
+
+pub(super) fn explorer_paths() -> Vec<PathBuf> {
+    explorer_candidates(std::env::consts::OS, dirs::config_dir(), dirs::home_dir())
+}
+
+/// Reads an import file. `Err` is the reason for the user.
+fn read_import(path: &Path) -> Result<String, String> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_IMPORT_BYTES) {
+        return Err("The file is too large for a list of connections.".to_string());
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("The file cannot be read ({e})."))
+}
+
+/// The success text of an MQTT Explorer import. `certificates` has the names of the connections
+/// that had certificate files.
+fn explorer_summary(
+    n: usize,
+    certificates: &[String],
+    qos_lowered: bool,
+    skipped: usize,
+) -> String {
+    let mut text = format!(
+        "{} Enter passwords again where required.",
+        count_text(n, "Imported")
+    );
+    if !certificates.is_empty() {
+        let names = certificates.join(", ");
+        text.push_str(&format!(" Add the certificate files again: {names}."));
+    }
+    if qos_lowered {
+        text.push_str(" QoS 2 subscriptions now use QoS 1.");
+    }
+    match skipped {
+        0 => {}
+        1 => text.push_str(" 1 connection is not valid and was skipped."),
+        n => text.push_str(&format!(" {n} connections are not valid and were skipped.")),
+    }
+    text
 }
 
 /// True if `a` and `b` give the same connection. The name and the subscriptions do not count:
@@ -754,7 +814,10 @@ impl Navigator {
         .detach();
         let active = self.profile.as_ref().map(|p| p.id);
         let jobs = self.sched.jobs.list.len();
-        sheet.update(cx, |s, _| s.set_jobs(active, jobs));
+        sheet.update(cx, |s, cx| {
+            s.set_jobs(active, jobs);
+            s.set_needs_password(self.needs_password.clone(), window, cx);
+        });
         self.sheet = Some(sheet.downgrade());
         ConnectionSheet::open(&sheet, true, window, cx);
     }
@@ -770,6 +833,7 @@ impl Navigator {
             SheetEvent::Delete(id) => self.delete_profile(id, window, cx),
             SheetEvent::Export => self.export(window, cx),
             SheetEvent::Import => self.import(window, cx),
+            SheetEvent::ImportExplorer => self.import_explorer(window, cx),
         }
     }
 
@@ -831,6 +895,9 @@ impl Navigator {
                 self.profile = Some(profile);
                 self.reconnect_pending = false;
             }
+        }
+        if matches!(password, Edit::Set(_)) {
+            self.needs_password.remove(&id);
         }
         // The session keeps the secret even if the keyring refuses it.
         self.secret_cache
@@ -907,6 +974,7 @@ impl Navigator {
             self.settings.last_profile_id = None;
         }
         self.secret_cache.remove(&id);
+        self.needs_password.remove(&id);
         if self.secret_req.is_some_and(|(_, req)| req == id) {
             self.secret_req = None;
         }
@@ -997,16 +1065,7 @@ impl Navigator {
             };
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let too_big =
-                        std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_IMPORT_BYTES);
-                    if too_big {
-                        return Err("The file is too large for a list of connections.".to_string());
-                    }
-                    let text = std::fs::read_to_string(&path)
-                        .map_err(|e| format!("The file cannot be read ({e})."))?;
-                    import_profiles(&text, &existing)
-                })
+                .spawn(async move { import_profiles(&read_import(&path)?, &existing) })
                 .await;
             cx.update(|window, cx| {
                 this.update(cx, |v, cx| match result {
@@ -1028,6 +1087,172 @@ impl Navigator {
             .ok();
         })
         .detach();
+    }
+
+    /// "Import from MQTT Explorer…": asks about the file at a known place, else opens the file
+    /// picker (it has no start folder, and these folders are hidden).
+    fn import_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.explorer_paths.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { paths.into_iter().find(|p| p.is_file()) })
+                .await;
+            cx.update(|window, cx| {
+                this.update(cx, |v, cx| match found {
+                    Some(path) => v.ask_explorer_import(path, window, cx),
+                    None => v.pick_explorer(window, cx),
+                })
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn ask_explorer_import(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        let cancel = cx.focus_handle();
+        // Cancel has the focus: Enter must not read a file that the user did not choose.
+        let first = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                cancel.focus(window, cx);
+            }
+            let (pick, import, path_read) = (weak.clone(), weak.clone(), path.clone());
+            dialog
+                .title("Import connections from MQTT Explorer?")
+                .on_ok(|_, window, cx| {
+                    window.close_dialog(cx);
+                    false
+                })
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            div()
+                                .debug_selector(|| "explorer-path".into())
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(path.display().to_string()),
+                        )
+                        .child("Passwords are not imported. Type them again after the import."),
+                )
+                .footer(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("explorer-cancel")
+                                .debug_selector(|| "explorer-cancel".into())
+                                .label("Cancel")
+                                .track_focus(&cancel)
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("explorer-choose")
+                                .debug_selector(|| "explorer-choose".into())
+                                .label("Choose file…")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    pick.update(cx, |v, cx| v.pick_explorer(window, cx)).ok();
+                                }),
+                        )
+                        .child(
+                            Button::new("explorer-import")
+                                .debug_selector(|| "explorer-import".into())
+                                .primary()
+                                .label("Import")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let path = path_read.clone();
+                                    import
+                                        .update(cx, |v, cx| v.read_explorer(path, window, cx))
+                                        .ok();
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn pick_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            cx.update(|window, cx| this.update(cx, |v, cx| v.read_explorer(path, window, cx)))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn read_explorer(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self.settings.profiles.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mqtt_explorer::import(&read_import(&path)?, &existing)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            cx.update(|window, cx| {
+                this.update(cx, |v, cx| match result {
+                    Ok(imported) => v.add_explorer(imported, window, cx),
+                    Err(why) => v.notify(
+                        Notification::error(format!("The import failed. {why}")),
+                        window,
+                        cx,
+                    ),
+                })
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn add_explorer(&mut self, imported: Imported, window: &mut Window, cx: &mut Context<Self>) {
+        let Imported {
+            mut profiles,
+            without_certificates,
+            skipped,
+            qos_lowered,
+        } = imported;
+        // The list can have changed while the file was read.
+        dedupe_names(&mut profiles, &self.settings.profiles);
+        let ids: Vec<Uuid> = profiles.iter().map(|p| p.id).collect();
+        let certificates: Vec<String> = profiles
+            .iter()
+            .filter(|p| without_certificates.contains(&p.id))
+            .map(|p| p.name.clone())
+            .collect();
+        self.needs_password.extend(
+            profiles
+                .iter()
+                .filter(|p| p.username.is_some())
+                .map(|p| p.id),
+        );
+        self.settings.profiles.extend(profiles);
+        self.profiles_changed(window, cx);
+        if let Some(sheet) = self.sheet.as_ref().and_then(WeakEntity::upgrade) {
+            let needs = self.needs_password.clone();
+            sheet.update(cx, |s, cx| {
+                s.set_needs_password(needs, window, cx);
+                s.show_imported(&ids, window, cx);
+            });
+        }
+        let text = explorer_summary(ids.len(), &certificates, qos_lowered, skipped);
+        // A long text with work for the user stays until the user closes it.
+        let note = Notification::success(text).autohide(certificates.is_empty() && skipped == 0);
+        self.notify(note, window, cx);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1095,10 +1320,14 @@ impl Navigator {
 
 #[cfg(test)]
 mod tests {
-    use super::{choose_text, clamp_size, count_text, host_port, same_connection, save_selects};
+    use super::{
+        choose_text, clamp_size, count_text, explorer_candidates, explorer_summary, host_port,
+        same_connection, save_selects,
+    };
     use crate::ui::ConnState;
     use navigator_core::net::Transport;
     use navigator_core::profile::Profile;
+    use std::path::PathBuf;
 
     #[test]
     fn name_and_subscriptions_are_not_a_connection_change() {
@@ -1126,6 +1355,44 @@ mod tests {
     fn counts_read_well() {
         assert_eq!(count_text(1, "Imported"), "Imported 1 connection.");
         assert_eq!(count_text(3, "Imported"), "Imported 3 connections.");
+    }
+
+    #[test]
+    fn explorer_paths_per_system() {
+        let list = |os| explorer_candidates(os, Some("/c".into()), Some("/h".into()));
+        let config = PathBuf::from("/c/MQTT-Explorer/settings.json");
+        assert_eq!(list("windows"), std::slice::from_ref(&config));
+        assert_eq!(
+            list("macos"),
+            [
+                config.clone(),
+                PathBuf::from(
+                    "/h/Library/Containers/de.t7n.apps.mqtt-explorer/Data/Library/Application Support/MQTT-Explorer/settings.json"
+                )
+            ]
+        );
+        assert_eq!(
+            list("linux"),
+            [
+                config,
+                PathBuf::from("/h/snap/mqtt-explorer/current/.config/MQTT-Explorer/settings.json")
+            ]
+        );
+        assert!(explorer_candidates("linux", None, None).is_empty());
+    }
+
+    #[test]
+    fn explorer_summary_says_what_applies() {
+        assert_eq!(
+            explorer_summary(3, &[], false, 0),
+            "Imported 3 connections. Enter passwords again where required."
+        );
+        assert_eq!(
+            explorer_summary(1, &["lab".into(), "prod".into()], true, 1),
+            "Imported 1 connection. Enter passwords again where required. Add the certificate \
+             files again: lab, prod. QoS 2 subscriptions now use QoS 1. 1 connection is not valid \
+             and was skipped."
+        );
     }
 
     #[test]

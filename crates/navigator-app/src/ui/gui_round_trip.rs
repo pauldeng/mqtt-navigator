@@ -570,6 +570,159 @@ fn the_sheet_connects_with_tls_and_the_test_ca_and_with_a_password(cx: &mut Test
     connected(cx, 18831, Transport::Tcp);
 }
 
+/// A hand-written MQTT Explorer file in a new folder, with a password that must not come along.
+#[cfg(feature = "broker-tests")]
+fn explorer_file(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("nav-explorer-{}", rid()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("settings.json");
+    let json = format!(
+        r#"{{"ConnectionManager_connections": {{
+            "a": {{"type":"mqtt","protocol":"mqtt","name":"{name}","host":"localhost",
+                   "port":18831,"username":"test","password":"not-imported",
+                   "subscriptions":[]}},
+            "b": {{"type":"mqtt","protocol":"mqtt","name":"{name}-z","host":"localhost",
+                   "port":18830,"subscriptions":[]}}
+        }}}}"#
+    );
+    std::fs::write(&path, json).expect("write the file");
+    path
+}
+
+/// Clicks "Import" in the sheet and chooses the MQTT Explorer item with the keyboard.
+#[cfg(feature = "broker-tests")]
+fn import_from_explorer(cx: &mut VisualTestContext) {
+    click(cx, "sheet-import");
+    settle_dialog(cx);
+    cx.simulate_keystrokes("down down enter");
+    settle_dialog(cx);
+}
+
+/// The file at a known place: the dialog asks, the import shows the first connection with a user
+/// name, the user types the password, and the connection works with the broker.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn a_found_mqtt_explorer_file_is_imported_and_the_typed_password_connects(cx: &mut TestAppContext) {
+    let name = format!("imp-{}", rid());
+    let file = explorer_file(&name);
+    let (mut cx, nav) = open_empty(cx);
+    let cx = &mut cx;
+    nav.update(cx, |v, _| v.explorer_paths = vec![file.clone()]);
+    let count = |cx: &mut VisualTestContext| nav.read_with(cx, |v, _| v.settings.profiles.len());
+    let hint = |cx: &mut VisualTestContext| {
+        let sheet = open_sheet(cx, &nav);
+        sheet.read_with(cx, |s, _| s.password_hint())
+    };
+
+    click(cx, "new-connection");
+    settle_dialog(cx);
+    import_from_explorer(cx);
+    wait(cx, "the question", |cx| {
+        draw_twice(cx);
+        cx.debug_bounds("explorer-path").is_some()
+    });
+    // Cancel has the focus: Enter imports nothing.
+    settle_dialog(cx);
+    press(cx, "enter");
+    settle_dialog(cx);
+    assert!(cx.debug_bounds("explorer-path").is_none());
+    assert_eq!(count(cx), 0);
+
+    import_from_explorer(cx);
+    wait(cx, "the question", |cx| {
+        draw_twice(cx);
+        cx.debug_bounds("explorer-import").is_some()
+    });
+    settle_dialog(cx);
+    click(cx, "explorer-import");
+    wait(cx, "the import", |cx| count(cx) == 2);
+    settle_dialog(cx);
+    let (focused, _, _, title) = sheet_probe(cx, &nav);
+    assert_eq!((focused, title), (Some("password"), format!("Edit {name}")));
+    assert_eq!(hint(cx), "Type the password");
+    assert!(cx.debug_bounds("clear-password").is_none());
+
+    cx.simulate_input("test-pass");
+    click(cx, "sheet-save-connect");
+    wait(cx, "the connection", |cx| {
+        nav.read_with(cx, |v, _| v.status.state == ConnState::Connected)
+    });
+    // The saved connection has the usual hint and the box again.
+    settle_dialog(cx);
+    click(cx, "connection-menu");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end up up enter");
+    settle_dialog(cx);
+    assert_eq!(sheet_probe(cx, &nav).3, format!("Edit {name}"));
+    assert_eq!(hint(cx), "Empty: keep the saved password");
+    assert!(cx.debug_bounds("clear-password").is_some());
+    std::fs::remove_dir_all(file.parent().expect("dir")).expect("remove");
+}
+
+/// "Choose file…" and the file picker. A draft with changes stays as it is, also when the change
+/// is a wrong number that reads as the saved value.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn an_import_keeps_a_changed_draft_and_choose_file_opens_the_picker(cx: &mut TestAppContext) {
+    let name = format!("imp-{}", rid());
+    let file = explorer_file(&name);
+    let (mut cx, nav) = open_empty(cx);
+    let cx = &mut cx;
+    nav.update(cx, |v, _| v.explorer_paths = vec![file.clone()]);
+    let count = |cx: &mut VisualTestContext| nav.read_with(cx, |v, _| v.settings.profiles.len());
+    let pick = |cx: &mut VisualTestContext, want: usize| {
+        let file = file.clone();
+        cx.simulate_path_prompt_response(move |_| Some(vec![file]));
+        wait(cx, "the import", |cx| count(cx) == want);
+        settle_dialog(cx);
+    };
+
+    // A tall window: the keep alive field is in view without a scroll.
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(1600.)));
+    // A new connection with a keep alive of 0, saved.
+    click(cx, "new-connection");
+    settle_dialog(cx);
+    fill_field(cx, "field:name", "mine");
+    click(cx, "sheet-advanced");
+    settle_dialog(cx);
+    fill_field(cx, "field:keepalive", "0");
+    click(cx, "sheet-save");
+    cx.run_until_parked();
+    settle_dialog(cx);
+    click(cx, "connection-menu");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end up up enter");
+    settle_dialog(cx);
+    click(cx, "sheet-advanced");
+    settle_dialog(cx);
+    // "x" reads as 0, the saved value.
+    fill_field(cx, "field:keepalive", "x");
+
+    import_from_explorer(cx);
+    wait(cx, "the question", |cx| {
+        draw_twice(cx);
+        cx.debug_bounds("explorer-choose").is_some()
+    });
+    settle_dialog(cx);
+    click(cx, "explorer-choose");
+    cx.run_until_parked();
+    pick(cx, 3);
+    assert_eq!(sheet_probe(cx, &nav).3, "Edit mine");
+
+    // No known file: the picker opens at once. A second import gives new names.
+    nav.update(cx, |v, _| v.explorer_paths = Vec::new());
+    fill_field(cx, "field:name", "changed");
+    import_from_explorer(cx);
+    assert!(cx.debug_bounds("explorer-path").is_none());
+    pick(cx, 5);
+    assert_eq!(sheet_probe(cx, &nav).3, "Edit mine");
+    let names: Vec<String> = nav.read_with(cx, |v, _| {
+        v.settings.profiles.iter().map(|p| p.name.clone()).collect()
+    });
+    assert!(names.contains(&format!("{name} (2)")), "{names:?}");
+    std::fs::remove_dir_all(file.parent().expect("dir")).expect("remove");
+}
+
 /// Follow with real messages: a scroll at the top keeps it on, a scroll down turns it off and
 /// shows "Jump to newest", a pause keeps its state, and a click on the button returns to the top.
 #[cfg(feature = "broker-tests")]

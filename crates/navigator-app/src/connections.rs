@@ -2,7 +2,7 @@
 //! presses Save. The sheet reads no file: it only keeps the paths. The core reads them at connect.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -12,6 +12,7 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants, Toggle,
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{Field, field, v_form};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
@@ -100,6 +101,7 @@ pub enum SheetEvent {
     Delete(Uuid),
     Export,
     Import,
+    ImportExplorer,
 }
 
 /// Which certificate file a picker sets.
@@ -204,6 +206,13 @@ pub struct ConnectionSheet {
     origin: Profile,
     /// What `read` gave right after the load. A different value means unsaved changes.
     baseline: Profile,
+    /// The text of each input right after the load. It finds edits that `baseline` misses: a
+    /// wrong number, or text in a field that is not in use.
+    baseline_texts: Vec<SharedString>,
+    /// Imported connections whose password the user has not saved yet.
+    needs_password: HashSet<Uuid>,
+    /// The "Import" menu button. A menu and a dialog return the focus to it.
+    import_focus: FocusHandle,
     is_new: bool,
     transport: Transport,
     verify_tls: bool,
@@ -367,6 +376,9 @@ impl ConnectionSheet {
             profiles,
             origin: draft.clone(),
             baseline: draft,
+            baseline_texts: Vec::new(),
+            needs_password: HashSet::new(),
+            import_focus: cx.focus_handle(),
             is_new: true,
             transport: Transport::Tls,
             verify_tls: true,
@@ -430,6 +442,7 @@ impl ConnectionSheet {
             }
             let on_close = entity.clone();
             let title = entity.read(cx).title();
+            let import_focus = entity.read(cx).import_focus.clone();
             sheet
                 .title(title)
                 .size(crate::ui::ui(540.))
@@ -442,7 +455,7 @@ impl ConnectionSheet {
                         entity.update(cx, |s, cx| s.dismissed(&entity, window, cx));
                     });
                 })
-                .footer(Self::footer(&entity))
+                .footer(Self::footer(&entity, import_focus))
                 .child(entity.clone())
         });
     }
@@ -460,6 +473,7 @@ impl ConnectionSheet {
             ("name", &self.name),
             ("host", &self.host),
             ("port", &self.port),
+            ("password", &self.password),
             ("will.delay_secs", &self.will_delay),
         ]
         .into_iter()
@@ -529,7 +543,7 @@ impl ConnectionSheet {
         }
     }
 
-    fn footer(entity: &Entity<Self>) -> impl IntoElement + use<> {
+    fn footer(entity: &Entity<Self>, import_focus: FocusHandle) -> impl IntoElement + use<> {
         let button = |id: &'static str,
                       label: &'static str,
                       f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
@@ -555,12 +569,7 @@ impl ConnectionSheet {
                         })
                         .ghost(),
                     )
-                    .child(
-                        button("import", "Import…", |_, _, cx| {
-                            cx.emit(SheetEvent::Import)
-                        })
-                        .ghost(),
-                    ),
+                    .child(Self::import_menu(entity, import_focus)),
             )
             .child(button("cancel", "Cancel", |s, window, cx| {
                 s.guard(Act::Close, window, cx)
@@ -574,6 +583,83 @@ impl ConnectionSheet {
                 })
                 .primary(),
             )
+    }
+
+    fn import_menu(entity: &Entity<Self>, focus: FocusHandle) -> impl IntoElement + use<> {
+        let entity = entity.clone();
+        Button::new("import")
+            .debug_selector(|| "sheet-import".into())
+            .small()
+            .ghost()
+            .label("Import")
+            .dropdown_caret(true)
+            .track_focus(&focus)
+            // The button is at the bottom of the window: the menu opens above it.
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                let item = |label: &'static str, event: fn() -> SheetEvent| {
+                    let (entity, focus) = (entity.clone(), focus.clone());
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        // A dialog gives the focus back to the element that had it. The menu
+                        // is still open now, so focus the trigger first.
+                        focus.focus(window, cx);
+                        entity.update(cx, |_, cx| cx.emit(event()));
+                    })
+                };
+                menu.action_context(focus.clone())
+                    .item(item("Import Navigator connections…", || {
+                        SheetEvent::Import
+                    }))
+                    .item(item("Import from MQTT Explorer…", || {
+                        SheetEvent::ImportExplorer
+                    }))
+            })
+    }
+
+    /// The imported connections that have no saved password.
+    pub fn set_needs_password(
+        &mut self,
+        ids: HashSet<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.needs_password = ids;
+        self.refresh_secret_hints(window, cx);
+        cx.notify();
+    }
+
+    /// After an import: shows the first of `ids` that has a user name, with the focus in the
+    /// password field. A draft with changes stays.
+    pub fn show_imported(&mut self, ids: &[Uuid], window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty(cx) || self.texts(cx) != self.baseline_texts {
+            return;
+        }
+        let first = ids
+            .iter()
+            .filter_map(|id| self.profiles.iter().find(|p| p.id == *id))
+            .find(|p| p.username.is_some())
+            .cloned();
+        if let Some(p) = first {
+            self.load(p, false, window, cx);
+            self.focus_field(Some("password"), window, cx);
+        }
+    }
+
+    fn texts(&self, cx: &App) -> Vec<SharedString> {
+        [
+            &self.name,
+            &self.host,
+            &self.port,
+            &self.username,
+            &self.client_id,
+            &self.ws_path,
+            &self.session_expiry,
+            &self.keepalive,
+            &self.will_topic,
+            &self.will_payload,
+            &self.will_delay,
+        ]
+        .map(|i| i.read(cx).value())
+        .to_vec()
     }
 
     /// The saved profiles changed (a delete or an import). The draft stays.
@@ -654,6 +740,7 @@ impl ConnectionSheet {
         self.is_new = is_new;
         self.origin = p;
         self.baseline = self.read(cx).0;
+        self.baseline_texts = self.texts(cx);
         self.refresh_secret_hints(window, cx);
         cx.notify();
     }
@@ -662,6 +749,7 @@ impl ConnectionSheet {
     fn refresh_secret_hints(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let password = match (self.is_new, self.clear_password) {
             (true, _) => "Optional",
+            (false, _) if self.needs_password.contains(&self.origin.id) => "Type the password",
             (false, true) => "Empty: remove the saved password",
             (false, false) => "Empty: keep the saved password",
         };
@@ -1274,9 +1362,11 @@ impl Render for ConnectionSheet {
                         .gap_1()
                         .child(Input::new(&self.password).small().mask_toggle())
                         .children(self.error_text("password", cx))
-                        .when(!self.is_new, |d| {
-                            d.child(self.clear_secret_box(Secret::Password, cx))
-                        }),
+                        // An imported connection has no saved password to remove yet.
+                        .when(
+                            !self.is_new && !self.needs_password.contains(&self.origin.id),
+                            |d| d.child(self.clear_secret_box(Secret::Password, cx)),
+                        ),
                 ),
             );
 
@@ -1480,6 +1570,7 @@ impl Render for ConnectionSheet {
             .child(
                 h_flex().child(
                     Button::new("advanced")
+                        .debug_selector(|| "sheet-advanced".into())
                         .small()
                         .ghost()
                         .icon(disclosure_icon(self.advanced))
