@@ -1018,7 +1018,7 @@ pub struct Navigator {
     /// Where "Import from MQTT Explorer" looks. The window tests replace it, so they never read
     /// a file of the user.
     explorer_paths: Vec<std::path::PathBuf>,
-    /// Imported connections with a user name and no saved password yet. It lasts for this run.
+    /// Imported connections with no saved password yet. It lasts for this run.
     needs_password: HashSet<Uuid>,
     writer: Option<Writer>,
     secrets: Secrets,

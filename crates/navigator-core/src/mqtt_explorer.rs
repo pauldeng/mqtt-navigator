@@ -1,6 +1,6 @@
 //! Reads the connections of the `settings.json` file of MQTT Explorer. The file holds passwords
 //! in clear text. No password goes into the result, and no error has text from the file.
-//! The format is in docs/plans/2026-12-28-explorer-import-json-error.md, section C.
+//! The key `ConnectionManager_connections` holds an object: one connection for each ID.
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
