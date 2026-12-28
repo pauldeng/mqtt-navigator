@@ -1,5 +1,5 @@
 //! Delete the retained messages below a topic: the header "Message actions" menu, the question,
-//! the paced batch and its status bar item (docs/plans/2026-12-26-clear-retained-below.md).
+//! the paced batch and its status bar item.
 
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
