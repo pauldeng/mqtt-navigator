@@ -631,10 +631,12 @@ fn a_found_mqtt_explorer_file_is_imported_and_the_typed_password_connects(cx: &m
     import_from_explorer(cx);
     wait(cx, "the question", |cx| {
         draw_twice(cx);
-        cx.debug_bounds("explorer-import").is_some()
+        cx.debug_bounds("explorer-path").is_some()
     });
     settle_dialog(cx);
-    click(cx, "explorer-import");
+    // Tab from Cancel past "Choose file…" to Import: Enter runs the button.
+    cx.simulate_keystrokes("tab tab");
+    press(cx, "enter");
     wait(cx, "the import", |cx| count(cx) == 2);
     settle_dialog(cx);
     let (focused, _, _, title) = sheet_probe(cx, &nav);
@@ -656,6 +658,19 @@ fn a_found_mqtt_explorer_file_is_imported_and_the_typed_password_connects(cx: &m
     assert_eq!(sheet_probe(cx, &nav).3, format!("Edit {name}"));
     assert_eq!(hint(cx), "Empty: keep the saved password");
     assert!(cx.debug_bounds("clear-password").is_some());
+    // The imported connection with no user name has no saved password either. It is the row
+    // above this one in the list.
+    let other: &'static str = nav
+        .read_with(cx, |v, _| {
+            let p = v.settings.profiles.iter().find(|p| p.name != name);
+            format!("profile-row-{}", p.expect("the other connection").id)
+        })
+        .leak();
+    click(cx, other);
+    settle_dialog(cx);
+    assert_eq!(sheet_probe(cx, &nav).3, format!("Edit {name}-z"));
+    assert_eq!(hint(cx), "Type the password");
+    assert!(cx.debug_bounds("clear-password").is_none());
     std::fs::remove_dir_all(file.parent().expect("dir")).expect("remove");
 }
 
@@ -1333,6 +1348,57 @@ fn the_composer_says_that_an_empty_retained_message_clears(cx: &mut TestAppConte
         [kept(&control, "control")]
     );
     clear_kept(cx, &nav, &[&control]);
+}
+
+/// JSON mode: the editor underlines the place of the error. The message shows on hover, and the
+/// mark goes with a mode change and with the fix. It needs no broker.
+#[gpui_kit::test]
+fn the_composer_underlines_the_json_error(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::RopeExt as _;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    let payload = nav.read_with(cx, |v, c| v.comp.read(c).payload.clone());
+    // The marked byte ranges of the payload editor.
+    let marks = |cx: &mut VisualTestContext| {
+        draw_twice(cx);
+        payload.read_with(cx, |e, _| {
+            let set = e.diagnostics().expect("a code editor");
+            set.range(0..e.text().len() + 1)
+                .map(|d| (d.range.start, d.range.end))
+                .collect::<Vec<_>>()
+        })
+    };
+    let popover =
+        |cx: &mut VisualTestContext| payload.read_with(cx, |e, _| e.diagnostic_popover().is_some());
+
+    cx.simulate_keystrokes("secondary-shift-n");
+    click_at(cx, "payload-mode", 5. / 6.);
+    // "é" is two bytes: the mark is on the "x", at byte 9.
+    compose_in_open_composer(cx, "j/t", "{\"é\": 1x}", true);
+    wait(cx, "the mark", |cx| marks(cx) == [(8, 9)]);
+    assert!(cx.debug_bounds("json-warning").is_some());
+
+    click_at(cx, "payload-mode", 1. / 6.);
+    wait(cx, "no mark in Text mode", |cx| marks(cx).is_empty());
+    click_at(cx, "payload-mode", 5. / 6.);
+    wait(cx, "the mark again", |cx| marks(cx) == [(8, 9)]);
+
+    // The pointer on the underline opens the message.
+    let at = payload
+        .read_with(cx, |e, _| e.range_to_bounds(&(8..9)))
+        .expect("the mark is in view")
+        .center();
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    wait(cx, "the message", popover);
+    assert!(
+        payload.read_with(cx, |e, _| e.text().offset_to_position(8).character == 7),
+        "the column counts characters"
+    );
+
+    // The fix takes the mark and the open message away.
+    compose_in_open_composer(cx, "j/t", "{\"é\": 1}", false);
+    wait(cx, "no mark", |cx| marks(cx).is_empty() && !popover(cx));
+    assert!(cx.debug_bounds("json-warning").is_none());
 }
 
 /// The Tree marks a topic with a retained message with "R". The **Retained** toggle of the header shows

@@ -257,13 +257,55 @@ impl io::Write for Capped<'_> {
     }
 }
 
-/// `Ok` when `text` is one valid JSON value. `Err` has the reason for the user. It builds no
-/// value, so it is cheap. It skips nested values without recursion, so it has no depth limit:
-/// deep JSON is valid here, and [`json`] (Beautify, Minify) still refuses more than 127 levels.
-pub fn json_valid(text: &[u8]) -> Result<(), String> {
+/// Why a text is not valid JSON.
+#[derive(Debug)]
+pub struct JsonError {
+    /// The reason for the user.
+    pub message: String,
+    /// The place that `serde_json` reports: the line (from 1) and the column in bytes (from 1,
+    /// or 0 directly after a line break).
+    pub line: usize,
+    pub column: usize,
+}
+
+/// `Ok` when `text` is one valid JSON value. It builds no value, so it is cheap. It skips nested
+/// values without recursion, so it has no depth limit: deep JSON is valid here, and [`json`]
+/// (Beautify, Minify) still refuses more than 127 levels.
+pub fn json_valid(text: &[u8]) -> Result<(), JsonError> {
     serde_json::from_slice::<serde::de::IgnoredAny>(text)
         .map(|_| ())
-        .map_err(|e| format!("The payload is not valid JSON: {e}."))
+        .map_err(|e| JsonError {
+            message: format!("The payload is not valid JSON: {e}."),
+            line: e.line(),
+            column: e.column(),
+        })
+}
+
+/// The character of `text` to mark for `error`: the line and the column in characters, both from
+/// 0. It is never white space: an error at a line break or at the end marks the last visible
+/// character before it. `None`: there is no such character.
+pub fn json_error_spot(text: &str, error: &JsonError) -> Option<(u32, u32)> {
+    let line_start = text
+        .split_inclusive('\n')
+        .take(error.line.saturating_sub(1))
+        .map(str::len)
+        .sum::<usize>();
+    // Column 0: the byte before the line.
+    let mut at = (line_start + error.column)
+        .saturating_sub(1)
+        .min(text.len());
+    // The column counts bytes: it can be inside a character.
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let visible = |c: &char| !c.is_whitespace();
+    if !text[at..].chars().next().is_some_and(|c| visible(&c)) {
+        at = text[..at].char_indices().rfind(|(_, c)| visible(c))?.0;
+    }
+    let before = &text[..at];
+    let line = before.matches('\n').count();
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count());
+    Some((u32::try_from(line).ok()?, u32::try_from(column).ok()?))
 }
 
 /// The payload as JSON text: `pretty` (beautify, two-space indent) or compact (minify). The key
@@ -697,6 +739,30 @@ mod tests {
                 .contains("not valid JSON")
         );
         assert!(run(Decoder::Json, b"").error.is_some());
+    }
+
+    #[test]
+    fn json_error_spot_is_one_visible_character() {
+        let spot = |text: &str| {
+            let error = json_valid(text.as_bytes()).expect_err(text);
+            json_error_spot(text, &error)
+        };
+        // The wrong character itself.
+        assert_eq!(spot("{\"a\":x}"), Some((0, 5)));
+        // serde_json counts bytes: "é€" is 5 bytes and 2 characters.
+        assert_eq!(spot("{\"é€\":x}"), Some((0, 6)));
+        assert_eq!(spot("[1,\r\n2,\r\n x]"), Some((2, 1)));
+        // The end of the text, also with white space after it.
+        assert_eq!(spot("{"), Some((0, 0)));
+        assert_eq!(spot("{\"a\": 1  \n\n"), Some((0, 6)));
+        // Column 0: the last character before the reported line.
+        let error = json_valid(b"tru\n").expect_err("tru");
+        assert_eq!((error.line, error.column), (2, 0));
+        assert_eq!(spot("tru\n"), Some((0, 2)));
+        // The error is inside a wide character.
+        assert_eq!(spot("é"), Some((0, 0)));
+        assert_eq!(spot(""), None);
+        assert_eq!(spot("  \n "), None);
     }
 
     #[test]
