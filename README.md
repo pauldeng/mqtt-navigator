@@ -2,6 +2,10 @@
 
 MQTT Navigator is a fast native desktop app to inspect MQTT traffic. It shows a live topic tree, message values and history. It supports MQTT 3.1.1 and MQTT 5. It publishes messages with MQTT 5 properties. It runs on Windows 10 or later, Ubuntu 24.04 and macOS 15 or later.
 
+![MQTT Navigator, dark theme: the topic tree with a selected temperature topic, and its JSON value in the details pane.](assets/screenshots/main-dark.png)
+
+![MQTT Navigator, light theme: the topic tree, and the message history of the selected topic.](assets/screenshots/main-light.png)
+
 > Status: version 0.2.17 is released (MQTT 3.1.1 and MQTT 5). See [the changelog](CHANGELOG.md).
 
 ## Features
