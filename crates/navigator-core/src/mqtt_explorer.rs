@@ -119,16 +119,15 @@ fn profile_of(c: Connection) -> Option<(Profile, bool)> {
             Subscription::Filter(f) => (f, 0),
             Subscription::WithQos { topic, qos } => (topic, qos),
         };
-        let qos = match qos {
-            0 => Qos::AtMostOnce,
-            1 => Qos::AtLeastOnce,
-            2 => {
-                lowered = true;
-                Qos::AtLeastOnce
-            }
+        let (qos, is_lowered) = match qos {
+            0 => (Qos::AtMostOnce, false),
+            1 => (Qos::AtLeastOnce, false),
+            2 => (Qos::AtLeastOnce, true),
             _ => return None,
         };
+        // A repeated filter is dropped, so its QoS is not reported.
         if seen.insert(filter.clone()) {
+            lowered |= is_lowered;
             p.subscriptions.push((filter, qos));
         }
     }
@@ -308,6 +307,21 @@ mod tests {
         assert_eq!(imported.profiles[0].subscriptions[0].1, Qos::AtLeastOnce);
         assert_eq!(imported.without_certificates, [imported.profiles[0].id]);
         assert_eq!(imported.profiles[0].client_key, None);
+    }
+
+    #[test]
+    fn a_dropped_duplicate_does_not_report_a_lowered_qos() {
+        for (first, second, qos, lowered) in [
+            (0, 2, Qos::AtMostOnce, false),
+            (2, 0, Qos::AtLeastOnce, true),
+        ] {
+            let c = connection(&format!(
+                r#","subscriptions":[{{"topic":"a","qos":{first}}},{{"topic":"a","qos":{second}}}]"#
+            ));
+            let imported = import(&file(&[&c]), &[]).expect("import");
+            assert_eq!(imported.profiles[0].subscriptions, [("a".into(), qos)]);
+            assert_eq!(imported.qos_lowered, lowered);
+        }
     }
 
     #[test]

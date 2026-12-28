@@ -607,7 +607,7 @@ fn a_found_mqtt_explorer_file_is_imported_and_the_typed_password_connects(cx: &m
     let file = explorer_file(&name);
     let (mut cx, nav) = open_empty(cx);
     let cx = &mut cx;
-    nav.update(cx, |v, _| v.explorer_paths = vec![file.clone()]);
+    nav.update(cx, |v, _| v.explorer_paths = Some(vec![file.clone()]));
     let count = |cx: &mut VisualTestContext| nav.read_with(cx, |v, _| v.settings.profiles.len());
     let hint = |cx: &mut VisualTestContext| {
         let sheet = open_sheet(cx, &nav);
@@ -683,7 +683,7 @@ fn an_import_keeps_a_changed_draft_and_choose_file_opens_the_picker(cx: &mut Tes
     let file = explorer_file(&name);
     let (mut cx, nav) = open_empty(cx);
     let cx = &mut cx;
-    nav.update(cx, |v, _| v.explorer_paths = vec![file.clone()]);
+    nav.update(cx, |v, _| v.explorer_paths = Some(vec![file.clone()]));
     let count = |cx: &mut VisualTestContext| nav.read_with(cx, |v, _| v.settings.profiles.len());
     let pick = |cx: &mut VisualTestContext, want: usize| {
         let file = file.clone();
@@ -725,7 +725,7 @@ fn an_import_keeps_a_changed_draft_and_choose_file_opens_the_picker(cx: &mut Tes
     assert_eq!(sheet_probe(cx, &nav).3, "Edit mine");
 
     // No known file: the picker opens at once. A second import gives new names.
-    nav.update(cx, |v, _| v.explorer_paths = Vec::new());
+    nav.update(cx, |v, _| v.explorer_paths = Some(Vec::new()));
     fill_field(cx, "field:name", "changed");
     import_from_explorer(cx);
     assert!(cx.debug_bounds("explorer-path").is_none());
@@ -1399,6 +1399,44 @@ fn the_composer_underlines_the_json_error(cx: &mut TestAppContext) {
     compose_in_open_composer(cx, "j/t", "{\"é\": 1}", false);
     wait(cx, "no mark", |cx| marks(cx).is_empty() && !popover(cx));
     assert!(cx.debug_bounds("json-warning").is_none());
+}
+
+/// The result of a JSON check for an old text or an old mode sets no mark. It needs no broker.
+#[gpui_kit::test]
+fn a_stale_json_check_sets_no_diagnostic(cx: &mut TestAppContext) {
+    use crate::composer::PayloadMode;
+    let (mut cx, nav) = open(cx);
+    let cx = &mut cx;
+    let comp = nav.read_with(cx, |v, _| v.comp.clone());
+    let payload = comp.read_with(cx, |c, _| c.payload.clone());
+    // Starts a check of bad JSON and changes the state before the result, with no new check.
+    let check = |cx: &mut VisualTestContext, then: Option<PayloadMode>, text: &'static str| {
+        cx.update(|window, cx| {
+            comp.update(cx, |c, cx| {
+                c.mode = PayloadMode::Json;
+                // `set_value` sends no Change event.
+                let set = |text, window: &mut _, cx: &mut _| {
+                    payload.update(cx, |e, cx| e.set_value(text, window, cx));
+                };
+                set("{x", window, cx);
+                c.check_json(cx);
+                set(text, window, cx);
+                if let Some(mode) = then {
+                    c.mode = mode;
+                }
+            });
+        });
+        cx.run_until_parked();
+        payload.read_with(cx, |e, _| {
+            let set = e.diagnostics().expect("a code editor");
+            set.range(0..e.text().len() + 1).count()
+        })
+    };
+    assert_eq!(check(cx, None, "{x"), 1, "a current result marks");
+    // Drop the mark of the control.
+    cx.update(|_, cx| comp.update(cx, |c, cx| c.mark_json_error(None, cx)));
+    assert_eq!(check(cx, None, "{}"), 0, "old text");
+    assert_eq!(check(cx, Some(PayloadMode::Text), "{x"), 0, "old mode");
 }
 
 /// The Tree marks a topic with a retained message with "R". The **Retained** toggle of the header shows

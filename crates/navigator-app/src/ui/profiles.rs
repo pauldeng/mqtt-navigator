@@ -52,7 +52,8 @@ fn explorer_candidates(os: &str, config: Option<PathBuf>, home: Option<PathBuf>)
         .collect()
 }
 
-pub(super) fn explorer_paths() -> Vec<PathBuf> {
+/// The system calls for the folders can block: call this in the background only.
+fn explorer_paths() -> Vec<PathBuf> {
     explorer_candidates(std::env::consts::OS, dirs::config_dir(), dirs::home_dir())
 }
 
@@ -1096,7 +1097,10 @@ impl Navigator {
         cx.spawn_in(window, async move |this, cx| {
             let found = cx
                 .background_executor()
-                .spawn(async move { paths.into_iter().find(|p| p.is_file()) })
+                .spawn(async move {
+                    let paths = paths.unwrap_or_else(explorer_paths);
+                    paths.into_iter().find(|p| p.is_file())
+                })
                 .await;
             cx.update(|window, cx| {
                 this.update(cx, |v, cx| match found {
