@@ -1689,10 +1689,7 @@ impl TopicStore {
         // A repeated `op_id` points to the newest row.
         self.ops.insert(op_id, id);
         if retain {
-            if self.pending_retained.len() >= MAX_PENDING_RETAINED {
-                self.pending_retained.pop_front();
-            }
-            self.pending_retained.push_back(PendingRetained {
+            self.push_pending(PendingRetained {
                 op_id,
                 topic: Arc::from(topic),
                 qos,
@@ -1701,6 +1698,25 @@ impl TopicStore {
             });
         }
         Insert::Recorded(id)
+    }
+
+    fn push_pending(&mut self, p: PendingRetained) {
+        if self.pending_retained.len() >= MAX_PENDING_RETAINED {
+            self.pending_retained.pop_front();
+        }
+        self.pending_retained.push_back(p);
+    }
+
+    /// Remembers a QoS 1 delete of a retained message (an empty retained publish) that has no
+    /// list row. Its acknowledgement changes the retained state as for a sent row.
+    pub fn note_retained_clear(&mut self, op_id: u64, topic: &str) {
+        self.push_pending(PendingRetained {
+            op_id,
+            topic: Arc::from(topic),
+            qos: Qos::AtLeastOnce,
+            delete: true,
+            until: None,
+        });
     }
 
     /// Changes the status of the sent message with this `op_id`. Returns false if the row is
@@ -1854,6 +1870,31 @@ impl TopicStore {
         self.live(id)
             .and_then(|n| n.retained)
             .is_some_and(|r| r.until.is_none_or(|t| now < t))
+    }
+
+    /// True if the topic has a child in the live tree (not the filtered or paused view).
+    pub fn has_live_children(&self, id: NodeId) -> bool {
+        self.live(id).is_some_and(|n| !n.children.is_empty())
+    }
+
+    /// The topics strictly below `id` that have a live retained message at `now`, depth first
+    /// by name. The filter and Pause have no effect. O(nodes below `id`).
+    // ponytail: one walk on a user click, not time-sliced. Slice it if a profile shows a stall.
+    pub fn retained_below(&self, id: NodeId, now: SystemTime) -> Vec<String> {
+        let mut topics = Vec::new();
+        let Some(node) = self.live(id) else {
+            return topics;
+        };
+        let mut stack: Vec<NodeId> = node.children.values().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            if self.has_retained_at(id, now) {
+                topics.push(self.path(id));
+            }
+            if let Some(n) = self.live(id) {
+                stack.extend(n.children.values().rev().copied());
+            }
+        }
+        topics
     }
 
     /// Adds a "Reconnected" marker row to the list. The marker has a small fixed charge and it
@@ -7803,6 +7844,47 @@ mod tests {
         s.insert(retained_msg("u", b"v2", true, None));
         assert_eq!(s.next_retained_expiry(), None);
         audit(&s);
+    }
+
+    #[test]
+    fn retained_below_returns_only_the_live_retained_descendants() {
+        let mut s = TopicStore::new(big());
+        for (topic, retain, expiry) in [
+            ("site/a", true, None),
+            ("site/a/pump/state", true, None),
+            ("site/a/pump", true, None),
+            ("site/a/live", false, None),
+            ("site/a/old", true, Some(1)),
+            ("site/ab", true, None),
+            ("site/ab/x", true, None),
+        ] {
+            s.insert(retained_msg(topic, b"v", retain, expiry));
+        }
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let a = s.find("site/a").expect("node");
+        // The filter and Pause change the view only.
+        s.set_tree_filter(retained_tree());
+        s.set_paused(true);
+        assert!(s.has_live_children(a));
+        assert_eq!(
+            s.retained_below(a, later),
+            ["site/a/pump", "site/a/pump/state"]
+        );
+        let leaf = s.find("site/a/live").expect("node");
+        assert!(!s.has_live_children(leaf));
+        assert!(s.retained_below(leaf, later).is_empty());
+    }
+
+    #[test]
+    fn a_noted_retained_delete_ends_the_retained_state_without_a_row() {
+        let mut s = TopicStore::new(big());
+        let id = stored(s.insert(retained_msg("t", b"kept", true, None)));
+        let rows = s.list_len();
+        s.note_retained_clear(5, "t");
+        assert!(s.has_retained(id));
+        s.set_send_status(5, SendStatus::Acknowledged);
+        assert!(!s.has_retained(id));
+        assert_eq!(s.list_len(), rows);
     }
 
     #[test]
