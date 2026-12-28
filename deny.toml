@@ -6,6 +6,10 @@ version = 2
 yanked = "deny"
 # Unmaintained transitive crates come from gpui; we cannot replace them. Direct dependencies are checked.
 unmaintained = "workspace"
+# zbus 5.19.1 has the fix (its release notes name RUSTSEC-2026-0724), but the advisory lists only
+# >=6.9.0 as patched. gpui 0.3.0 (accesskit_unix, ashpd) needs zbus 5. Remove this entry when the
+# advisory lists 5.19.1.
+ignore = [{ id = "RUSTSEC-2026-0724", reason = "fixed in zbus 5.19.1; the advisory lists only 6.9.0" }]
 
 [licenses]
 version = 2

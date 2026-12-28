@@ -290,7 +290,7 @@ fn a_message_goes_through_the_broker_and_comes_back_as_received_and_in_the_pane(
     click(cx, "details-more");
     cx.run_until_parked();
     draw_twice(cx);
-    cx.simulate_keystrokes("up enter");
+    cx.simulate_keystrokes("end enter");
     cx.run_until_parked();
     draw_twice(cx);
     assert!(
@@ -309,7 +309,7 @@ fn a_message_goes_through_the_broker_and_comes_back_as_received_and_in_the_pane(
     click(cx, "details-more");
     cx.run_until_parked();
     draw_twice(cx);
-    cx.simulate_keystrokes("up enter");
+    cx.simulate_keystrokes("end enter");
     cx.run_until_parked();
     draw_twice(cx);
     cx.simulate_keystrokes("tab");
@@ -485,7 +485,7 @@ fn a_connection_is_made_in_the_sheet_edited_saved_and_used_with_the_broker(
     // Edit the saved profile: the connection menu, "Edit…" (the third item from the end).
     click(cx, "connection-menu");
     cx.run_until_parked();
-    cx.simulate_keystrokes("up up up enter");
+    cx.simulate_keystrokes("end up up enter");
     settle_dialog(cx);
     let renamed = format!("{name}-b");
     fill_field(cx, "field:name", &renamed);
@@ -506,7 +506,7 @@ fn a_connection_is_made_in_the_sheet_edited_saved_and_used_with_the_broker(
     click(cx, sub_row_menu("#"));
     cx.run_until_parked();
     draw_twice(cx);
-    cx.simulate_keystrokes("up enter");
+    cx.simulate_keystrokes("end enter");
     wait(cx, "the removal of #", |cx| {
         nav.read_with(cx, |v, _| v.subs.rows.iter().all(|s| &*s.filter != "#"))
     });
@@ -885,7 +885,7 @@ fn the_composer_sends_hex_json_and_a_retained_qos_1_message_and_a_failed_connect
     });
     click(cx, "connection-menu");
     cx.run_until_parked();
-    cx.simulate_keystrokes("up up up enter");
+    cx.simulate_keystrokes("end up up enter");
     settle_dialog(cx);
     fill_field(cx, "field:port", "18831");
     fill_field(cx, "field:username", "test");
@@ -904,7 +904,7 @@ fn the_composer_sends_hex_json_and_a_retained_qos_1_message_and_a_failed_connect
     // A TLS server that the app does not trust (the test CA is not a root of the system).
     click(cx, "connection-menu");
     cx.run_until_parked();
-    cx.simulate_keystrokes("up up up enter");
+    cx.simulate_keystrokes("end up up enter");
     settle_dialog(cx);
     click(cx, "transport-TLS");
     fill_field(cx, "field:port", "18836");
@@ -1108,7 +1108,7 @@ fn clear_retained_in_the_details_menu_clears_the_topic_at_the_broker(cx: &mut Te
     cx.run_until_parked();
     draw_twice(cx);
     // "Clear retained…" is the last item.
-    cx.simulate_keystrokes("up enter");
+    cx.simulate_keystrokes("end enter");
     cx.run_until_parked();
     draw_twice(cx);
     // Cancel has the focus. Tab goes to "Clear retained message".
@@ -1538,7 +1538,7 @@ fn a_click_on_a_parent_topic_opens_the_pane_and_a_double_click_still_toggles_it(
     click(cx, "details-more");
     cx.run_until_parked();
     draw_twice(cx);
-    cx.simulate_keystrokes("up enter");
+    cx.simulate_keystrokes("end enter");
     cx.run_until_parked();
     draw_twice(cx);
     let wide = pane_widths(cx).0;
@@ -3146,7 +3146,7 @@ fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_butto
 ) {
     use gpui_kit::component::WindowExt as _;
     // The last row is "Manage connections…", the third from the end is "Edit…".
-    for (ups, title) in [("up up up", "Edit"), ("up", "Manage")] {
+    for (ups, title) in [("end up up", "Edit"), ("end", "Manage")] {
         click(cx, "connection-menu");
         cx.run_until_parked();
         cx.simulate_keystrokes(ups);
@@ -3187,7 +3187,7 @@ fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_butto
     // the field: it goes to the name field of the sheet.
     click(cx, "connection-menu");
     cx.run_until_parked();
-    cx.simulate_keystrokes("up up up enter");
+    cx.simulate_keystrokes("end up up enter");
     cx.run_until_parked();
     let sheet = open_sheet(cx, nav);
     cx.update(|w, cx| sheet.update(cx, |s, cx| s.make_invalid(true, w, cx)));
@@ -3217,7 +3217,7 @@ fn escape_and_discard_in_the_sheet_from_the_connection_menu_focus_the_menu_butto
     // sheet: the focus goes to the sheet (the name field), so Escape still closes the sheet.
     click(cx, "connection-menu");
     cx.run_until_parked();
-    cx.simulate_keystrokes("up up up enter");
+    cx.simulate_keystrokes("end up up enter");
     cx.run_until_parked();
     draw_twice(cx);
     click(cx, "sheet-delete");
@@ -4613,7 +4613,7 @@ fn a_scheduled_job_publishes_at_its_interval_waits_through_a_reconnect_and_stops
     click(cx, sub_row_menu(&topic));
     cx.run_until_parked();
     draw_twice(cx);
-    cx.simulate_keystrokes("up up enter");
+    cx.simulate_keystrokes("end up enter");
     cx.run_until_parked();
     draw_twice(cx);
     assert!(
@@ -5484,12 +5484,13 @@ fn tree_topics(cx: &mut VisualTestContext, nav: &Entity<Navigator>) -> Vec<Strin
     })
 }
 
-/// Opens the Sort menu with the pointer and chooses item `k` (0 based) with the keyboard.
+/// Opens the Sort menu with the pointer and chooses item `k` (0 based) with the keyboard. The menu
+/// opens on the current choice, so Home goes to the first item.
 fn choose_sort(cx: &mut VisualTestContext, k: usize) {
     click(cx, "sort-topics");
     cx.run_until_parked();
     draw_twice(cx);
-    cx.simulate_keystrokes(&format!("{}enter", "down ".repeat(k + 1)));
+    cx.simulate_keystrokes(&format!("home {}enter", "down ".repeat(k)));
     cx.run_until_parked();
     // A live sort is a held walk: it publishes in a frame that the merge reserved.
     wait(cx, "the sort to publish", |cx| {
@@ -5622,7 +5623,8 @@ fn the_sort_menu_orders_the_tree_and_a_paused_choice_waits_for_resume(app: &mut 
 }
 
 /// The Sort menu opens with the pointer and with the keyboard in a small window at 150 % zoom.
-/// It chooses the first and the last item, and Escape closes it and returns the focus.
+/// It chooses an item with Home and Down, then the first item with Up from the current choice.
+/// Escape closes it and returns the focus.
 #[gpui_kit::test]
 fn the_sort_menu_works_with_pointer_and_keyboard_in_a_narrow_window(cx: &mut TestAppContext) {
     use navigator_core::store::TreeSort;
@@ -5650,18 +5652,19 @@ fn the_sort_menu_works_with_pointer_and_keyboard_in_a_narrow_window(cx: &mut Tes
         cx.update(|w, _| focus.is_focused(w)),
         "no focus after Escape"
     );
-    // Keyboard: the last item, then the first item, each time from the button.
+    // Keyboard: the fourth item, then the first item, each time from the button. The second time
+    // the menu opens on the current choice, and the arrows start there.
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     draw_twice(cx);
-    cx.simulate_keystrokes("down down down down enter");
+    cx.simulate_keystrokes("home down down down enter");
     cx.run_until_parked();
     assert_eq!(sort(cx), TreeSort::NameDesc);
     cx.update(|w, cx| focus.focus(w, cx));
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     draw_twice(cx);
-    cx.simulate_keystrokes("down enter");
+    cx.simulate_keystrokes("up up up enter");
     cx.run_until_parked();
     assert_eq!(sort(cx), TreeSort::NewAtTop);
     // Keyboard: open and close with Escape.
@@ -6498,7 +6501,7 @@ fn the_reorder_submenu_shows_for_the_recency_sorts_only(cx: &mut TestAppContext)
     let ms = |cx: &mut VisualTestContext| nav.read_with(cx, |v, _| v.settings.ui.reorder_ms);
     // A static sort: the item after the last sort is not there. The keys go to the first item.
     open_menu(cx);
-    cx.simulate_keystrokes("down down down down down down down enter");
+    cx.simulate_keystrokes("home down down down down down down enter");
     cx.run_until_parked();
     assert_ne!(ms(cx), 3000, "the static sort has a Reorder item");
     assert_ne!(
@@ -6507,10 +6510,10 @@ fn the_reorder_submenu_shows_for_the_recency_sorts_only(cx: &mut TestAppContext)
     );
     nav.update(cx, |v, cx| v.set_tree_sort(TreeSort::RecentFirst, cx));
     draw_twice(cx);
-    // A recency sort: the 7th item is "Reorder". Its first item has the focus when it opens, so
+    // A recency sort: the last item is "Reorder". Its first item has the focus when it opens, so
     // three more steps reach 3 s (Instant, 1 s, 2 s, 3 s, 5 s). Choose it with the keyboard.
     open_menu(cx);
-    cx.simulate_keystrokes("down down down down down down down enter");
+    cx.simulate_keystrokes("end enter");
     cx.run_until_parked();
     draw_twice(cx);
     cx.simulate_keystrokes("down down down enter");
@@ -7279,7 +7282,7 @@ fn log_dialog_from_sub_menu(cx: &mut VisualTestContext, filter: &str) {
     click(cx, sub_row_menu(filter));
     cx.run_until_parked();
     draw_twice(cx);
-    cx.simulate_keystrokes("down down enter");
+    cx.simulate_keystrokes("home down enter");
     cx.run_until_parked();
     draw_twice(cx);
     assert!(
@@ -7370,7 +7373,8 @@ fn a_log_starts_from_the_subscription_menu_and_the_popover_switch_controls_it(
 }
 
 /// Opens the `⋯` menu of a log row. The pointer goes away from the menu, so that no item is
-/// selected by the pointer: "down" then starts at the first item and "up" at the last.
+/// selected by the pointer. The menu has no checked item: "down" then starts at the first item and
+/// "up" at the last.
 #[cfg(feature = "broker-tests")]
 fn open_log_menu(cx: &mut VisualTestContext, filter: &str) {
     click(cx, Box::leak(format!("log-menu-{filter}").into_boxed_str()));
@@ -7639,7 +7643,7 @@ fn also_subscribe_adds_the_subscription_and_the_retained_message_reaches_the_fil
     cx.run_until_parked();
     draw_twice(cx);
     open_log_menu(cx, &topic);
-    cx.simulate_keystrokes("up enter");
+    cx.simulate_keystrokes("end enter");
     cx.run_until_parked();
     draw_twice(cx);
     cx.simulate_keystrokes("tab");
@@ -7688,7 +7692,7 @@ fn log_to_file_from_the_details_menu_of_a_parent_topic_logs_the_topic_and_its_ch
     cx.run_until_parked();
     draw_twice(cx);
     // Copy topic, (Copy payload: a parent has no payload), Publish to this topic, Log to file…
-    cx.simulate_keystrokes("down down down enter");
+    cx.simulate_keystrokes("home down down enter");
     cx.run_until_parked();
     draw_twice(cx);
     assert!(cx.debug_bounds("log-start").is_some(), "no dialog");
