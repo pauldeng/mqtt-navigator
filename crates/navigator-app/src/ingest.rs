@@ -415,7 +415,7 @@ mod tests {
         drop(fut);
         // A closed queue ends the loop.
         drop(tx);
-        let mut fut = Box::pin(next_first(&mut rx, &mut kick, false));
+        let mut fut = std::pin::pin!(next_first(&mut rx, &mut kick, false));
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(None)));
     }
 
