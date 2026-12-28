@@ -1096,6 +1096,8 @@ pub struct Navigator {
     actions_focus: FocusHandle,
     /// The running delete of retained messages (see `ui/retained.rs`).
     clear_batch: Option<retained::ClearBatch>,
+    #[cfg(test)]
+    last_delete_report: String,
     /// The message log writer (see `logs.rs`).
     logs: crate::logwriter::LogWriter,
     /// The last snapshot of the writer.
@@ -1474,6 +1476,8 @@ impl Navigator {
             sort_focus: cx.focus_handle(),
             actions_focus: cx.focus_handle(),
             clear_batch: None,
+            #[cfg(test)]
+            last_delete_report: String::new(),
             tz,
             logs,
             log_snap: crate::logwriter::Snapshot::default(),

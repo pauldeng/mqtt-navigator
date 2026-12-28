@@ -308,7 +308,7 @@ To delete the retained messages below a topic:
 2. Open **⋯** (**Message actions**) and choose **Delete retained below "site/a"…**. The command palette has **Broker: Delete retained below…**. A search for "clear retained" also finds it.
 3. Read the count and the first five topics. Press **Tab** and then **Enter**, or select **Delete from broker**. The delete cannot be undone.
 
-The app sends an empty retained message at QoS 1 to each topic. The status bar shows the progress and a **Cancel** button. **Cancel** stops the sends. Requests that are on their way still finish. A delete adds no rows to the message list. A notification shows the result.
+The app sends an empty retained message at QoS 1 to each topic. The status bar shows the progress and a **Cancel** button. **Cancel** stops the sends. Requests that are on their way still finish. A delete adds no sent rows to the message list. The list can still show received copies: the broker sends each empty message back to a matching subscription. A notification shows the result.
 
 Limits:
 
@@ -316,7 +316,8 @@ Limits:
 - It deletes the topics strictly below the selected topic. The selected topic keeps its retained message.
 - The filter and **Pause** do not change the set. A topic that only you published to, and that no subscription matches, is not included.
 - The app does not continue the delete after a reconnect.
-- The app reads the list when you open the question. If a device publishes a new retained value to a listed topic while the delete runs, the delete removes that value too.
+- The app reads the list when you open the question. If a device publishes a new retained value to a listed topic, and the broker receives it before the delete of that topic, the delete removes that value too.
+- MQTT 3.1.1: a broker can acknowledge a publish that your user has no permission for, and not apply it (MQTT 3.1.1, section 3.3.5). The notification then says "The broker acknowledged N delete requests.", not "Deleted". The **R** marks go also in this case. To check, subscribe to the topics again.
 
 ### Details pane
 
