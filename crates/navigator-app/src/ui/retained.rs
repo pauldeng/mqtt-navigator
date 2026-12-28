@@ -74,13 +74,17 @@ impl ClearBatch {
         }
     }
 
-    /// Sends until `cap` deletes are in flight. `send` gives the op id. `None`: the batch goes
-    /// on.
+    /// Sends until `cap` deletes are in flight. `live` is the `(generation, attempt)` of the
+    /// connection now, if it is up. `send` gives the op id. `None`: the batch goes on.
     fn refill(
         &mut self,
+        live: Option<(u64, u64)>,
         cap: usize,
         mut send: impl FnMut(&str) -> Result<u64, SendFail>,
     ) -> Option<End> {
+        if live != Some(self.wave) {
+            return Some(End::ConnectionEnded);
+        }
         while self.in_flight.len() < cap
             && let Some(topic) = self.todo.pop_front()
         {
@@ -306,6 +310,7 @@ impl Navigator {
                 .description(body.clone())
                 .child(
                     v_flex()
+                        .debug_selector(move || format!("delete-below-{total}"))
                         .w_full()
                         .min_w_0()
                         .text_sm()
@@ -338,10 +343,7 @@ impl Navigator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let live = {
-            let s = self.net.status.borrow();
-            (s.state == ConnState::Connected).then_some((s.generation, s.attempt))
-        };
+        let live = self.live_wave();
         let why = match live {
             _ if self.clear_batch.is_some() => "A retained delete is running.",
             None => "Not connected.",
@@ -357,19 +359,19 @@ impl Navigator {
         self.notify(Notification::error(why).autohide(false), window, cx);
     }
 
-    /// The connection of the batch is the live one. The cached status can be old.
-    fn batch_live(&self, wave: (u64, u64)) -> bool {
+    /// `(generation, attempt)` of the connection, if it is up now. The cached status can be old.
+    fn live_wave(&self) -> Option<(u64, u64)> {
         let s = self.net.status.borrow();
-        s.state == ConnState::Connected && (s.generation, s.attempt) == wave
+        (s.state == ConnState::Connected).then_some((s.generation, s.attempt))
     }
 
     /// Most deletes in flight: half of the broker window, at most 32.
     fn delete_cap(&self) -> usize {
         match self.details.current(&self.status) {
-            Some(d) => d
-                .v5
-                .as_ref()
-                .map_or(16, |v| usize::from(v.receive_max / 2).clamp(1, 32)),
+            Some(d) => {
+                d.v5.as_ref()
+                    .map_or(16, |v| usize::from(v.receive_max / 2).clamp(1, 32))
+            }
             None if self.conn_protocol == Protocol::V311 => 16,
             // MQTT 5: the CONNACK facts have not come yet.
             None => 1,
@@ -413,12 +415,8 @@ impl Navigator {
         let Some(mut b) = self.clear_batch.take() else {
             return;
         };
-        let end = if self.batch_live(b.wave) {
-            let cap = self.delete_cap();
-            b.refill(cap, |topic| self.send_retained_delete(topic))
-        } else {
-            Some(End::ConnectionEnded)
-        };
+        let (live, cap) = (self.live_wave(), self.delete_cap());
+        let end = b.refill(live, cap, |topic| self.send_retained_delete(topic));
         if self.store.has_work() {
             self.kick_work();
         }
@@ -506,7 +504,7 @@ mod tests {
 
     /// One refill with a fake send: the op ids count up from `next`, or each send fails.
     fn refill(b: &mut ClearBatch, next: &mut u64, fail: Option<fn() -> SendFail>) -> Option<End> {
-        b.refill(3, |_| match fail {
+        b.refill(Some((1, 0)), 3, |_| match fail {
             Some(f) => Err(f()),
             None => {
                 *next += 1;
@@ -536,6 +534,23 @@ mod tests {
         b.on_result(4, &PublishResult::Rejected("no".into()));
         assert_eq!(refill(&mut b, &mut op, None), Some(End::Done));
         assert_eq!((op, b.done, b.failed), (4, 3, 1));
+    }
+
+    #[test]
+    fn a_batch_ends_with_its_connection() {
+        let (mut b, mut op) = (batch(5), 0);
+        assert_eq!(refill(&mut b, &mut op, None), None);
+        b.on_result(1, &PublishResult::Acknowledged);
+        b.on_result(2, &PublishResult::LostOnDisconnect);
+        // Another attempt, or no connection: nothing more goes out.
+        for live in [Some((1, 1)), None] {
+            let end = b.refill(live, 3, |_| unreachable!("no send"));
+            assert_eq!(end, Some(End::ConnectionEnded));
+        }
+        assert_eq!(
+            (b.done, b.unknown, b.failed, b.in_flight.len()),
+            (1, 1, 0, 1)
+        );
     }
 
     #[test]

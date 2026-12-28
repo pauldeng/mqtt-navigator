@@ -1301,6 +1301,147 @@ fn clear_retained_in_the_details_menu_clears_the_topic_at_the_broker(cx: &mut Te
     clear_kept(cx, &nav, &[&control]);
 }
 
+/// Connects to `port`, subscribes below a new root and publishes "v" with Retain and QoS 1 to
+/// each leaf below `<root>/x` and to the sibling `<root>/xy`. Then it selects `<root>/x` in the
+/// Tree. Retain and QoS 1 stay on. Returns the window, `<root>/x` and `<root>/xy`.
+#[cfg(feature = "broker-tests")]
+fn start_below(
+    cx: &mut TestAppContext,
+    port: u16,
+    leaves: &[String],
+) -> (VisualTestContext, Entity<Navigator>, String, String) {
+    let (mut window, nav) = start_on(cx, port, port == 18860);
+    let cx = &mut window;
+    let root = format!("rd{}", rid());
+    let (branch, sibling) = (format!("{root}/x"), format!("{root}/xy"));
+    subscribe(cx, &nav, &format!("{root}/#"));
+    cx.simulate_keystrokes("secondary-shift-n");
+    click_at(cx, "qos", 0.75);
+    click(cx, "retain");
+    let topics = leaves.iter().map(|l| format!("{branch}/{l}"));
+    for (i, topic) in topics.chain([sibling.clone()]).enumerate() {
+        send_composed(cx, &topic, "v", i == 0);
+        wait_live(cx, &nav, &topic, "v");
+    }
+    click_at(cx, "view-switch", 0.75);
+    draw_twice(cx);
+    let key = key_of(cx, &nav, &root);
+    double_click_dynamic(cx, format!("tree-{key}"));
+    draw_twice(cx);
+    let key = key_of(cx, &nav, &branch);
+    click(cx, format!("tree-{key}").leak());
+    draw_twice(cx);
+    (window, nav, branch, sibling)
+}
+
+/// "Delete retained below…", the last item of the header "⋯" menu.
+#[cfg(feature = "broker-tests")]
+fn choose_delete_below(cx: &mut VisualTestContext) {
+    click(cx, "message-actions");
+    cx.run_until_parked();
+    draw_twice(cx);
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+}
+
+#[cfg(feature = "broker-tests")]
+fn sent_count(cx: &mut VisualTestContext, nav: &Entity<Navigator>) -> usize {
+    nav.read_with(cx, |v, _| {
+        rows(v).iter().filter(|r| r.0 == Direction::Sent).count()
+    })
+}
+
+/// The header menu deletes the retained messages strictly below the selected topic. The broker
+/// keeps the sibling with the same prefix, also after "Clear local messages…". The delete adds
+/// no row to the message list.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn delete_below_clears_the_retained_messages_at_the_broker_only_below(cx: &mut TestAppContext) {
+    let leaves = ["1", "2/s", "3"].map(str::to_owned);
+    let (mut cx, nav, _, sibling) = start_below(cx, 18830, &leaves);
+    let cx = &mut cx;
+    click(cx, "retained-only");
+    draw_twice(cx);
+    let sent = sent_count(cx, &nav);
+    let actions = nav.read_with(cx, |v, _| v.actions_focus.clone());
+    // Cancel has the focus: Enter keeps everything, and so does Escape.
+    for key in ["escape", "enter"] {
+        choose_delete_below(cx);
+        assert!(cx.debug_bounds("delete-below-3").is_some(), "no question");
+        settle_dialog(cx);
+        press(cx, key);
+        settle_dialog(cx);
+        assert!(!cx.update(|w, cx| w.has_active_dialog(cx)), "{key}");
+        assert!(cx.update(|w, _| actions.is_focused(w)), "{key}: no focus");
+        assert!(nav.read_with(cx, |v, _| v.clear_batch.is_none()));
+    }
+    let notes = cx.update(|w, cx| w.notifications(cx).len());
+    choose_delete_below(cx);
+    confirm_question(cx);
+    wait(cx, "the result of the delete", |cx| {
+        nav.read_with(cx, |v, _| v.clear_batch.is_none())
+            && cx.update(|w, cx| w.notifications(cx).len()) > notes
+    });
+    assert_eq!(sent_count(cx, &nav), sent);
+    choose_clear_local(cx);
+    confirm_question(cx);
+    wait(cx, "Clear local", |cx| {
+        nav.read_with(cx, |v, _| v.store.list_len() == 0)
+    });
+    assert_eq!(
+        kept_after_reconnect(cx, &nav, &sibling),
+        [kept(&sibling, "v")]
+    );
+    // The filter hides the live copy of an empty message.
+    click(cx, "retained-only");
+    clear_kept(cx, &nav, &[&sibling]);
+}
+
+/// The status bar shows the progress of a delete. Cancel stops the sends: the broker keeps the
+/// rest. The broker on 18860 allows one delete in flight, so the delete is still running.
+#[cfg(feature = "broker-tests")]
+#[gpui_kit::test]
+fn cancel_in_the_status_bar_stops_the_delete(cx: &mut TestAppContext) {
+    let leaves: Vec<String> = (0..4).map(|i| i.to_string()).collect();
+    let (mut cx, nav, branch, sibling) = start_below(cx, 18860, &leaves);
+    let cx = &mut cx;
+    let sent = sent_count(cx, &nav);
+    choose_delete_below(cx);
+    assert!(cx.debug_bounds("delete-below-4").is_some(), "no question");
+    confirm_question(cx);
+    draw_twice(cx);
+    assert!(
+        cx.debug_bounds("retained-progress").is_some(),
+        "no progress"
+    );
+    click(cx, "retained-cancel");
+    wait(cx, "the end of the delete", |cx| {
+        nav.read_with(cx, |v, _| v.clear_batch.is_none())
+    });
+    draw_twice(cx);
+    assert!(cx.debug_bounds("retained-progress").is_none());
+    assert_eq!(sent_count(cx, &nav), sent);
+    let left = nav.read_with(cx, |v, _| {
+        let id = v.store.find(&branch).expect("node");
+        v.store.retained_below(id, std::time::SystemTime::now())
+    });
+    assert!(!left.is_empty() && left.len() < 4, "left {}", left.len());
+    let mut want: Vec<_> = left.iter().map(|t| kept(t, "v")).collect();
+    want.push(kept(&sibling, "v"));
+    want.sort();
+    // The result covers the Connect button until it hides.
+    for _ in 0..8 {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        draw_twice(cx);
+    }
+    assert_eq!(kept_after_reconnect(cx, &nav, &sibling), want);
+    let mut topics: Vec<&str> = left.iter().map(String::as_str).collect();
+    topics.push(&sibling);
+    clear_kept(cx, &nav, &topics);
+}
+
 /// The composer says that an empty payload with Retain clears the retained message. The hint
 /// follows the payload, the mode and the switch, and the result of the clear shows beside it.
 #[cfg(feature = "broker-tests")]
