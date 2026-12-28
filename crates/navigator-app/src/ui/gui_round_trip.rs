@@ -5528,8 +5528,8 @@ fn a_cron_job_every_second_publishes_about_once_a_second(cx: &mut TestAppContext
     nav.read_with(cx, |v, _| assert!(v.sched.task.is_none()));
 }
 
-/// The focus returns to the list when a confirm dialog closes: one dialog, two in a row, and one
-/// from the palette. One window. It needs no broker.
+/// A closed confirm dialog gives the focus back: to "⋯" for the header menu (one dialog, then two
+/// in a row), and to the list for the palette. One window. It needs no broker.
 #[gpui_kit::test]
 fn a_confirm_dialog_gives_the_focus_back_in_every_flow(cx: &mut TestAppContext) {
     let (mut cx, nav) = open(cx);
@@ -5618,7 +5618,7 @@ fn back_to_back_confirm_dialogs_give_the_focus_back_to_the_menu_button(
     );
 }
 
-/// The command palette runs "Messages: Clear…". The question gives the focus back to the list
+/// The command palette runs "Messages: Clear local…". The question gives the focus back to the list
 /// that had it before the palette. It needs no broker.
 fn clear_from_the_palette_gives_the_focus_back_to_the_list(
     cx: &mut VisualTestContext,
