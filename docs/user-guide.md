@@ -37,8 +37,8 @@ Copy the app to `/Applications` before you start it. An app that runs from the d
 
 Your system needs Vulkan (`libvulkan1`) and a Wayland or X11 session.
 
-- **AppImage:** run `chmod +x MQTT-Navigator-*.AppImage`. Then start the file. The AppImage updates itself.
-- **deb:** run `sudo apt install ./mqtt-navigator_*.deb`. The deb does not update itself. See [Updates](#updates).
+- **AppImage:** run `chmod +x mqtt-navigator-*-x86_64-unknown-linux-gnu.AppImage`. Then start the file. The AppImage updates itself.
+- **deb:** run `sudo apt install ./mqtt-navigator-*-x86_64-unknown-linux-gnu.deb`. The deb does not update itself. See [Updates](#updates).
 
 **App menu and dock icon.** On first start, the AppImage and the bare program add themselves to your app menu. This lets the dock and the task bar show the icon. The app writes `~/.local/share/applications/io.github.pauldeng.mqtt-navigator.desktop` and the icons `~/.local/share/icons/hicolor/<size>/apps/io.github.pauldeng.mqtt-navigator.png` (48, 128, 256 and 512 px). The entry starts the AppImage file, or else the program itself. The app does this once, in the background. If the `.deb` is installed, the app does not add an entry. It removes the entry and the icons that it added before, because the `.deb` has its own. If you move or rename the AppImage, the next start of the moved file repairs the entry. The app never changes an entry that starts another program. The app adds no entry if the path has a `%` character, because GNOME cannot start such a path from an entry.
 
