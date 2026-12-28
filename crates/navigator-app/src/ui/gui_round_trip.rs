@@ -1383,6 +1383,12 @@ fn delete_below_clears_the_retained_messages_at_the_broker_only_below(cx: &mut T
         nav.read_with(cx, |v, _| v.clear_batch.is_none())
             && cx.update(|w, cx| w.notifications(cx).len()) > notes
     });
+    // The test profile uses the default protocol.
+    let want = nav.read_with(cx, |v, _| match v.conn_protocol {
+        navigator_core::net::Protocol::V311 => "The broker acknowledged 3 delete requests.",
+        navigator_core::net::Protocol::V5 => "Deleted 3 retained messages.",
+    });
+    assert_eq!(nav.read_with(cx, |v, _| v.last_delete_report.clone()), want);
     assert_eq!(sent_count(cx, &nav), sent);
     choose_clear_local(cx);
     confirm_question(cx);
@@ -1421,6 +1427,12 @@ fn cancel_in_the_status_bar_stops_the_delete(cx: &mut TestAppContext) {
     });
     draw_twice(cx);
     assert!(cx.debug_bounds("retained-progress").is_none());
+    // MQTT 5 on this port.
+    let report = nav.read_with(cx, |v, _| v.last_delete_report.clone());
+    assert!(
+        report.starts_with("Deleted ") && report.ends_with(" of 4 retained messages. Cancelled."),
+        "{report}"
+    );
     assert_eq!(sent_count(cx, &nav), sent);
     let left = nav.read_with(cx, |v, _| {
         let id = v.store.find(&branch).expect("node");

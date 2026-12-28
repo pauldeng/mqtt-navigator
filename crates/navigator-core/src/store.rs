@@ -7862,13 +7862,20 @@ mod tests {
         }
         let later = SystemTime::now() + Duration::from_secs(60);
         let a = s.find("site/a").expect("node");
-        // The filter and Pause change the view only.
-        s.set_tree_filter(retained_tree());
+        // The filter and Pause change the view only. The live state counts.
+        s.set_tree_sort(TreeSort::NameAsc);
+        s.set_tree_filter(TreeFilter {
+            text: "live".into(),
+            ..TreeFilter::default()
+        });
+        drain(&mut s);
+        assert!(!row_paths(&mut s).iter().any(|p| p.contains("pump")));
         s.set_paused(true);
+        s.insert(retained_msg("site/a/new", b"v", true, None));
         assert!(s.has_live_children(a));
         assert_eq!(
             s.retained_below(a, later),
-            ["site/a/pump", "site/a/pump/state"]
+            ["site/a/new", "site/a/pump", "site/a/pump/state"]
         );
         let leaf = s.find("site/a/live").expect("node");
         assert!(!s.has_live_children(leaf));

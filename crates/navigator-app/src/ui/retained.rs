@@ -6,7 +6,7 @@ use std::collections::{HashSet, VecDeque};
 
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::notification::Notification;
+use gpui_kit::component::notification::{Notification, NotificationType};
 use navigator_core::net::PublishResult;
 
 use super::*;
@@ -25,10 +25,13 @@ pub(super) struct ClearBatch {
     in_flight: HashSet<u64>,
     done: usize,
     failed: usize,
-    /// Results that the end of the connection cut off: the broker may have deleted these.
+    /// Results with no answer (a timeout or the end of the connection): the broker may have
+    /// deleted these.
     unknown: usize,
     first_error: Option<String>,
     total: usize,
+    /// MQTT 3.1.1: an acknowledgement does not show that the broker deleted the message.
+    ack_only: bool,
     /// `(generation, attempt)` of the connection at the start.
     wave: (u64, u64),
     cancelled: bool,
@@ -58,7 +61,7 @@ enum End {
 }
 
 impl ClearBatch {
-    fn new(topics: Vec<String>, wave: (u64, u64)) -> Self {
+    fn new(topics: Vec<String>, wave: (u64, u64), ack_only: bool) -> Self {
         Self {
             total: topics.len(),
             todo: topics.into(),
@@ -67,6 +70,7 @@ impl ClearBatch {
             failed: 0,
             unknown: 0,
             first_error: None,
+            ack_only,
             wave,
             cancelled: false,
             shown: 0,
@@ -82,7 +86,8 @@ impl ClearBatch {
         cap: usize,
         mut send: impl FnMut(&str) -> Result<u64, SendFail>,
     ) -> Option<End> {
-        if live != Some(self.wave) {
+        // An unknown result ends the connection, also before the status shows it.
+        if live != Some(self.wave) || self.unknown > 0 {
             return Some(End::ConnectionEnded);
         }
         while self.in_flight.len() < cap
@@ -120,7 +125,8 @@ impl ClearBatch {
         }
         match result {
             PublishResult::Sent | PublishResult::Acknowledged => self.done += 1,
-            PublishResult::LostOnDisconnect => self.unknown += 1,
+            // A timeout also ends the session.
+            PublishResult::TimedOut | PublishResult::LostOnDisconnect => self.unknown += 1,
             other => self.fail(status_text(&status_from_result(other.clone()))),
         }
     }
@@ -137,24 +143,26 @@ impl ClearBatch {
         self.count();
     }
 
-    /// The one notification at the end.
-    fn report(&self, end: &End) -> Notification {
+    /// The type and the text of the one notification at the end.
+    fn report(&self, end: &End) -> (NotificationType, String) {
         let (done, total) = (self.done, self.total);
-        let noun = |n| {
-            if n == 1 {
-                "retained message"
-            } else {
-                "retained messages"
-            }
+        let count = |n: usize, what: &str| {
+            let s = if n == 1 { "" } else { "s" };
+            format!("{n} {what}{s}")
         };
-        let deleted = format!("Deleted {done} of {total} {}.", noun(total));
+        let requests = count(total, "delete request");
+        let deleted = if self.ack_only {
+            format!("The broker acknowledged {done} of {requests}.")
+        } else {
+            format!("Deleted {done} of {}.", count(total, "retained message"))
+        };
         let cancelled = if self.cancelled { " Cancelled." } else { "" };
-        let error = |text: String| Notification::error(text).autohide(false);
-        let lost = *end == End::ConnectionEnded || self.unknown > 0;
+        let error = |text: String| (NotificationType::Error, text);
+        let lost = self.unknown > 0 || (*end == End::ConnectionEnded && !self.in_flight.is_empty());
         match end {
-            _ if lost && (self.unknown > 0 || !self.in_flight.is_empty()) => error(format!(
-                "The broker acknowledged {done} of {total} delete requests. The connection \
-                 ended. Other requests may have succeeded."
+            _ if lost => error(format!(
+                "The broker acknowledged {done} of {requests}. The connection ended. Other \
+                 requests may have succeeded."
             )),
             End::ConnectionEnded => error(format!("{deleted} The connection ended.")),
             End::Stopped(why) => error(format!("{deleted} {why}")),
@@ -166,8 +174,15 @@ impl ClearBatch {
                     .unwrap_or_default()
                     .trim_end_matches('.'),
             )),
-            End::Done if done < total => Notification::info(format!("{deleted}{cancelled}")),
-            End::Done => Notification::success(format!("Deleted {done} {}.", noun(done))),
+            End::Done if done < total => (NotificationType::Info, format!("{deleted}{cancelled}")),
+            End::Done => (
+                NotificationType::Success,
+                if self.ack_only {
+                    format!("The broker acknowledged {}.", count(done, "delete request"))
+                } else {
+                    format!("Deleted {}.", count(done, "retained message"))
+                },
+            ),
         }
     }
 }
@@ -274,7 +289,8 @@ impl Navigator {
         } else {
             "retained messages"
         };
-        let title = format!("Delete {total} {noun} below \"{safe}\"?");
+        // The topic has its own line, so it does not wrap in the middle.
+        let title = format!("Delete {total} {noun} below\n\"{safe}\"?");
         let mut body = format!(
             "The broker deletes these retained messages. Only topics known to this app are \
              included. To include more, subscribe to {safe}/# first."
@@ -353,7 +369,8 @@ impl Navigator {
                 if self.sheet_open {
                     self.close_details_sheet(window, cx);
                 }
-                self.clear_batch = Some(ClearBatch::new(topics, wave));
+                let ack_only = self.conn_protocol == Protocol::V311;
+                self.clear_batch = Some(ClearBatch::new(topics, wave, ack_only));
                 self.batch_flush(cx);
                 cx.notify();
                 return;
@@ -442,8 +459,18 @@ impl Navigator {
         }
     }
 
-    fn batch_report(&self, b: &ClearBatch, end: &End, cx: &mut Context<Self>) {
-        let note = b.report(end);
+    fn batch_report(&mut self, b: &ClearBatch, end: &End, cx: &mut Context<Self>) {
+        let (kind, text) = b.report(end);
+        // A test cannot read the text of a notification.
+        #[cfg(test)]
+        {
+            self.last_delete_report = text.clone();
+        }
+        let mut note = Notification::new().message(text).with_type(kind);
+        // Errors stay until the user closes them.
+        if matches!(kind, NotificationType::Error) {
+            note = note.autohide(false);
+        }
         let window = self.window_handle;
         // The event and status handlers have no window.
         cx.defer(move |cx| {
@@ -477,9 +504,13 @@ impl Navigator {
                     "Deleting retained"
                 })
                 .child(
-                    div()
-                        .font_family(mono)
-                        .child(format!("{} / {}", b.shown, b.total)),
+                    // The count has the width of the total: the label does not move.
+                    div().font_family(mono).child(format!(
+                        "{:>w$} / {}",
+                        b.shown,
+                        b.total,
+                        w = b.total.to_string().len()
+                    )),
                 )
                 .when(!b.cancelled, |d| {
                     d.child(
@@ -498,11 +529,11 @@ impl Navigator {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClearBatch, End, SendFail};
+    use super::{ClearBatch, End, NotificationType, SendFail};
     use navigator_core::net::PublishResult;
 
     fn batch(n: usize) -> ClearBatch {
-        ClearBatch::new((0..n).map(|i| format!("t/{i}")).collect(), (1, 0))
+        ClearBatch::new((0..n).map(|i| format!("t/{i}")).collect(), (1, 0), false)
     }
 
     /// One refill with a fake send: the op ids count up from `next`, or each send fails.
@@ -553,6 +584,51 @@ mod tests {
         assert_eq!(
             (b.done, b.unknown, b.failed, b.in_flight.len()),
             (1, 1, 0, 1)
+        );
+    }
+
+    #[test]
+    fn a_timeout_or_a_lost_result_stops_the_batch_before_the_status_changes() {
+        for result in [PublishResult::TimedOut, PublishResult::LostOnDisconnect] {
+            let (mut b, mut op) = (batch(5), 0);
+            assert_eq!(refill(&mut b, &mut op, None), None);
+            b.on_result(1, &PublishResult::Acknowledged);
+            b.on_result(2, &result);
+            // The same live connection: nothing more goes out.
+            assert_eq!(refill(&mut b, &mut op, None), Some(End::ConnectionEnded));
+            assert_eq!((op, b.failed), (3, 0));
+            let (kind, text) = b.report(&End::ConnectionEnded);
+            assert!(matches!(kind, NotificationType::Error));
+            assert_eq!(
+                text,
+                "The broker acknowledged 1 of 5 delete requests. The connection ended. Other \
+                 requests may have succeeded."
+            );
+        }
+    }
+
+    #[test]
+    fn an_mqtt_3_1_1_report_says_acknowledged_and_not_deleted() {
+        let report = |ack_only, ok: u64| {
+            let mut b = ClearBatch::new(vec!["a".into(), "b".into()], (1, 0), ack_only);
+            let mut op = 0;
+            assert_eq!(refill(&mut b, &mut op, None), None);
+            for id in 1..=ok {
+                b.on_result(id, &PublishResult::Acknowledged);
+            }
+            for id in ok + 1..=2 {
+                b.on_result(id, &PublishResult::Rejected("no".into()));
+            }
+            b.report(&End::Done).1
+        };
+        assert_eq!(report(false, 2), "Deleted 2 retained messages.");
+        assert_eq!(
+            report(true, 2),
+            "The broker acknowledged 2 delete requests."
+        );
+        assert_eq!(
+            report(true, 1),
+            "The broker acknowledged 1 of 2 delete requests. 1 failed: Rejected: no."
         );
     }
 
