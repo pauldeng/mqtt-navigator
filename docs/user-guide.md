@@ -145,6 +145,10 @@ QoS 1 does not guarantee that the app shows each message. If the app queue or th
 - **Export…** saves the connection profiles as JSON. The file has no secrets.
 - **Import > Import Navigator connections…** reads such a file. The app never overwrites a connection. It adds a suffix such as " (2)" to a name that exists.
 - **Import > Import from MQTT Explorer…** reads the connections of MQTT Explorer. See below.
+- **Delete connection…** also removes the saved password.
+- If you save a connection that is active, the status bar shows "Reconnect to apply your changes." Select **Reconnect**.
+- If you choose another connection while you are not connected, the app only selects it. Select **Connect** to connect. If you choose another connection while connected, the app asks first. Messages of the old connection are removed.
+- The app reconnects by itself after a lost connection ("Reconnecting (3)…"). The wait grows: the base doubles from 1 s to 30 s, and the real wait is 0.8 s to 36 s. It also retries when the broker is not reachable or answers with one of these reasons: the server is not available, the server is busy, a quota is exceeded, or the connection rate is exceeded. It does not retry for a wrong user name or password, a client that is not authorized, a ban, a host name that is not found, or a certificate error.
 
 ### Import from MQTT Explorer
 
@@ -156,10 +160,6 @@ The import takes the name, host, port, transport, WebSocket path, certificate ch
 - Certificate and key files are not imported. A notification names these connections. Add the files again.
 - A QoS 2 subscription becomes QoS 1.
 - A connection that is not valid is skipped, and the notification says so.
-- **Delete connection…** also removes the saved password.
-- If you save a connection that is active, the status bar shows "Reconnect to apply your changes." Select **Reconnect**.
-- If you choose another connection while you are not connected, the app only selects it. Select **Connect** to connect. If you choose another connection while connected, the app asks first. Messages of the old connection are removed.
-- The app reconnects by itself after a lost connection ("Reconnecting (3)…"). The wait grows: the base doubles from 1 s to 30 s, and the real wait is 0.8 s to 36 s. It also retries when the broker is not reachable or answers with one of these reasons: the server is not available, the server is busy, a quota is exceeded, or the connection rate is exceeded. It does not retry for a wrong user name or password, a client that is not authorized, a ban, a host name that is not found, or a certificate error.
 
 ## Subscribe
 

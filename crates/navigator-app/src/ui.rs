@@ -1017,7 +1017,7 @@ pub struct Navigator {
     read_only: bool,
     /// Where "Import from MQTT Explorer" looks. The window tests replace it, so they never read
     /// a file of the user.
-    explorer_paths: Vec<std::path::PathBuf>,
+    explorer_paths: Option<Vec<std::path::PathBuf>>,
     /// Imported connections with no saved password yet. It lasts for this run.
     needs_password: HashSet<Uuid>,
     writer: Option<Writer>,
@@ -1436,7 +1436,7 @@ impl Navigator {
             step: step::StepState::default(),
             choose_focus: cx.focus_handle(),
             banner_closed: false,
-            explorer_paths: profiles::explorer_paths(),
+            explorer_paths: None,
             needs_password: HashSet::new(),
             sheet: None,
             resize_settled_at: None,

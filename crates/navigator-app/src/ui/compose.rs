@@ -740,7 +740,7 @@ impl ComposerPane {
     /// JSON mode: checks the payload in the background. Valid JSON gets highlighting. Invalid
     /// JSON gets a warning, and Publish still sends it. A result for text that changed since is
     /// dropped. Other modes: no warning and no highlighting.
-    fn check_json(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn check_json(&mut self, cx: &mut Context<Self>) {
         if self.mode != PayloadMode::Json {
             self.json_task = None;
             self.json_warning = None;
@@ -778,7 +778,11 @@ impl ComposerPane {
 
     /// Underlines the character of a JSON error in the editor, with `message` on pointer hover.
     /// `None` removes the mark. An open hover message of the old mark goes too.
-    fn mark_json_error(&mut self, error: Option<((u32, u32), String)>, cx: &mut Context<Self>) {
+    pub(super) fn mark_json_error(
+        &mut self,
+        error: Option<((u32, u32), String)>,
+        cx: &mut Context<Self>,
+    ) {
         self.payload.update(cx, |e, cx| {
             e.clear_diagnostic_popover(cx);
             let Some(diagnostics) = e.diagnostics_mut() else {
