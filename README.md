@@ -34,7 +34,7 @@ MQTT Navigator is a fast native desktop app to inspect MQTT traffic. It shows a 
 
 - QoS 0 and QoS 1 only. The app does not support QoS 2.
 - MQTT 3.1.1 has no message properties, no reason codes, no subscription options and no session expiry. A message that you publish with MQTT 3.1.1 can be at most 1 MiB.
-- The largest incoming packet is 1 MiB. The app closes the connection if a packet is larger.
+- The incoming packet limit is 1 MiB. See [Limits](docs/user-guide.md#limits) for the MQTT 3.1.1 exception.
 - One connection at a time.
 - Keep alive 0 turns off the detection of a silent broker, unless an MQTT 5 broker sets its own keep alive.
 - After a very high message rate, the app can keep more memory than at a normal rate until it exits. The memory stays bounded.
